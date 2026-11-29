@@ -12,7 +12,7 @@ struct DiscoveredHost: Identifiable, Hashable {
 
     var id: String { isAddressed ? "address:\(name)" : name }
 
-    static func addressed(_ address: String) -> DiscoveredHost {
+    nonisolated static func addressed(_ address: String) -> DiscoveredHost {
         DiscoveredHost(name: address, endpoint: .hostPort(host: NWEndpoint.Host(address), port: PadBridgeService.port), isAddressed: true)
     }
 }
