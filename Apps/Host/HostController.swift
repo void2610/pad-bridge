@@ -28,6 +28,10 @@ final class HostController {
     private(set) var launchesAtLogin = SMAppService.mainApp.status == .enabled
 
     private static let logger = Logger(subsystem: "dev.void2610.padbridge.host", category: "app")
+    /// 常駐させる Mac に置く LaunchAgent のラベル (`Config/LaunchAgent.plist`)。
+    static let launchAgentLabel = "dev.void2610.padbridge.host"
+    /// LaunchAgent から起動されたか。そうなら、ログイン時の起動も再起動も launchd に任せる。
+    let isRunByLaunchAgent = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == HostController.launchAgentLabel
     private var server: HostServer?
     private var permissionTimer: Timer?
 
@@ -74,6 +78,14 @@ final class HostController {
 
     /// 画面収録の許可は、プロセスを再起動するまで反映されないことがあるため用意する。
     func relaunch() {
+        if isRunByLaunchAgent {
+            // open で開き直すと launchd の管理から外れ、異常終了しても起動し直されなくなる
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            process.arguments = ["kickstart", "-k", "gui/\(getuid())/\(Self.launchAgentLabel)"]
+            try? process.run()
+            return
+        }
         // 新旧が同時に動くと Bonjour 名が「(2)」付きに変わり、iPad が名前で記憶している接続先から外れるため、終了してから起動し直す
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")

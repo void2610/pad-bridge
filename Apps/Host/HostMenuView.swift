@@ -64,10 +64,17 @@ struct HostMenuView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Toggle(isOn: Binding(get: { controller.launchesAtLogin }, set: { controller.setLaunchesAtLogin($0) })) {
+            if controller.isRunByLaunchAgent {
                 VStack(alignment: .leading) {
-                    Text("ログイン時に起動")
-                    Text("Mac を再起動しても、蓋を閉じたまま iPad から接続できます").font(.caption).foregroundStyle(.secondary)
+                    Text("LaunchAgent で常駐中")
+                    Text("ログイン時に起動し、異常終了しても起動し直します").font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Toggle(isOn: Binding(get: { controller.launchesAtLogin }, set: { controller.setLaunchesAtLogin($0) })) {
+                    VStack(alignment: .leading) {
+                        Text("ログイン時に起動")
+                        Text("Mac を再起動しても、蓋を閉じたまま iPad から接続できます").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
 

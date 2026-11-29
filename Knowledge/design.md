@@ -583,6 +583,12 @@
 
 - Host は macOS 15 以降で動く。Tailscale でつながった macOS 15.6.1 の Mac (m1server) でも動かすため、26 から下げた。下限を 15 にして Host と補助アプリをビルドしても、可用性のエラーも警告も出ない (macOS 26 でしか使えない API を使っていない)。プロセスタップ (`CATapDescription`) は macOS 14.2 から使える。
 
+## 別の Mac に常駐させる
+
+- Xcode のない Mac (macOS 15.6.1 の m1server) にも Host を置く。この Mac でビルドした Host を ssh で送り、LaunchAgent (`Config/LaunchAgent.plist`、`just deploy-remote-host`) で常駐させる。ログインしている間は起動し、異常終了したら起動し直す (`KeepAlive` の `SuccessfulExit = false`。メニューの「終了」では起動し直さない)。
+- メニューの「再起動」は、もともと終了してから `open` で開き直す。LaunchAgent の下でこれを使うと、開き直した Host は launchd の管理の外で動き、異常終了しても起動し直されない (2026-11-29 に m1server で起きた。launchd の Host の終了から 3 秒後に LaunchServices から新しい Host が起動していた)。LaunchAgent から起動した Host は `launchctl kickstart -k` で起動し直す。どちらから起動したかは `XPC_SERVICE_NAME` で分かる。launchd からはラベル (`dev.void2610.padbridge.host`)、`open` からは `application.dev.void2610.padbridge.host.…` になることを m1server とこの Mac で確かめた。
+- LaunchAgent の Host では「ログイン時に起動」(`SMAppService`) を出さない。オンにすると二重に起動し、2 つ目はポートを取れずに待ち受けを作り直し続ける。
+
 ## 権限
 
 - Mac 側に必要なのは、アプリ単位の許可 3 つ (ローカルネットワーク・画面収録・アクセシビリティ) だけ。
