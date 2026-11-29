@@ -40,6 +40,10 @@ run-host: build-host
 deploy-host: build-host
     Scripts/deploy-host.sh "{{derived_data}}/Build/Products/Debug/PadBridge Host.app"
 
+# ssh で入れる別の Mac (例: m1server の Tailscale のアドレス) に Host を置き、LaunchAgent で常駐させる
+deploy-remote-host remote: build-host
+    Scripts/deploy-remote-host.sh {{remote}} "{{derived_data}}/Build/Products/Debug/PadBridge Host.app"
+
 # iPad アプリを実機向けにビルドする。端末の ID を渡すと、その端末を宛先にする (宛先が generic のまま署名のプロファイルが作り直されると、そのとき Mac から見えていない iPad が対象から外れ、インストールできなくなる)
 build-pad device="": generate
     xcodebuild -project PadBridge.xcodeproj -scheme PadBridge -configuration Debug -destination {{ if device == "" { "generic/platform=iOS" } else { "id=" + shell('Scripts/device-udid.sh "$1"', device) } }} -derivedDataPath {{derived_data}} -allowProvisioningUpdates PADBRIDGE_COMMIT={{commit}} build
