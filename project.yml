@@ -3,7 +3,7 @@ options:
   bundleIdPrefix: dev.void2610.padbridge
   deploymentTarget:
     iOS: "26.0"
-    macOS: "26.0"
+    macOS: "15.0"
   createIntermediateGroups: true
   developmentLanguage: ja
 configFiles:

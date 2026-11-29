@@ -13,7 +13,7 @@ Mac にドライバや追加の設定は不要です。Mac 側で必要なのは
 
 ## 必要なもの
 
-- macOS 26 以降の Apple Silicon Mac と、iPadOS 26 以降の iPad
+- macOS 15 以降の Apple Silicon Mac と、iPadOS 26 以降の iPad
 - Mac の [Typeless](https://www.typeless.com/) (音声入力に使う場合)
 - Xcode 26
 - [Nix](https://nixos.org/) (flake で XcodeGen をこのリポジトリ内だけに用意します)
