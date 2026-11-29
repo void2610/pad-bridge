@@ -392,6 +392,11 @@ nonisolated final class HostServer: @unchecked Sendable {
     }
 
     private func accept(_ connection: NWConnection) {
+        guard PeerAddressPolicy.isAllowed(connection.endpoint, localAddresses: PeerAddressPolicy.currentLocalAddresses()) else {
+            Self.logger.notice("LAN と Tailscale の外からの接続を断った: \(String(describing: connection.endpoint), privacy: .public)")
+            connection.cancel()
+            return
+        }
         let channel = MessageChannel(connection: connection, queue: queue)
         let id = ObjectIdentifier(channel)
         pending[id] = channel
