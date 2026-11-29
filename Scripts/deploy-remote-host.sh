@@ -5,7 +5,7 @@ remote="$1"
 app="$2"
 here=$(cd "$(dirname "$0")" && pwd)
 label=dev.void2610.padbridge.host
-tar -C "$(dirname "$app")" -cf - "$(basename "$app")" | ssh -o BatchMode=yes "$remote" "mkdir -p ~/Library/Caches/padbridge-deploy && rm -rf ~/Library/Caches/padbridge-deploy/* && tar -xf - -C ~/Library/Caches/padbridge-deploy"
+tar -C "$(dirname "$app")" -cf - "$(basename "$app")" | ssh -o BatchMode=yes "$remote" "rm -rf ~/Library/Caches/padbridge-deploy && mkdir -p ~/Library/Caches/padbridge-deploy && tar -xf - -C ~/Library/Caches/padbridge-deploy"
 ssh -o BatchMode=yes "$remote" "cat > ~/Library/LaunchAgents/$label.plist" < "$here/../Config/LaunchAgent.plist"
 ssh -o BatchMode=yes "$remote" bash -s "$label" <<'REMOTE'
 set -euo pipefail
