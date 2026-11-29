@@ -23,6 +23,39 @@ struct ChannelLoopbackTests {
         #expect(await iterator.next() == .videoFrame(big))
     }
 
+    /// iPad のマイクの声を Opus にして実際の接続で送り、受けた側でデコードしても大きさが保たれる (0.25 の正弦波の実効値 0.177)。
+    @Test func padMicrophoneOpusSurvivesTheWire() async throws {
+        let server = try await LoopbackServer()
+        defer { server.stop() }
+        let client = MessageChannel(connection: NWConnection(to: server.endpoint, using: .padBridge()), queue: .global())
+        let replies = AsyncStream.makeStream(of: WireMessage.self)
+        client.start(onStateChange: { _ in }, onMessage: { replies.continuation.yield($0) })
+        defer { client.cancel() }
+
+        let encoder = try #require(OpusEncoder.padMicrophone())
+        let decoder = try #require(OpusDecoder.padMicrophone())
+        let tapFrames = PadAudio.sampleRate / 10
+        var sent = 0
+        for chunk in 0 ..< 10 {
+            let wave = (0 ..< tapFrames).map { Float(sin(2 * Double.pi * 300 * Double(chunk * tapFrames + $0) / Double(PadAudio.sampleRate)) * 0.25) }
+            for packet in encoder.encode(wave.withUnsafeBufferPointer { PadAudio.encode($0) }) {
+                client.send(.audioOpus(packet))
+                sent += 1
+            }
+        }
+        var decoded: [Int16] = []
+        var iterator = replies.stream.makeAsyncIterator()
+        for _ in 0 ..< sent {
+            guard case let .audioOpus(packet) = await iterator.next() else { Issue.record("Opus 以外が届いた"); return }
+            let pcm = try #require(decoder.decode(packet))
+            decoded += pcm.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        }
+        #expect(sent == 50)
+        let steady = decoded.dropFirst(tapFrames)
+        let rms = sqrt(steady.reduce(0) { $0 + pow(Double($1) / Double(Int16.max), 2) } / Double(steady.count))
+        #expect(abs(rms - 0.177) < 0.03, "実効値 \(rms)")
+    }
+
     /// Mac と iPad の片方だけが新しいビルドのとき、未知のメッセージで接続を閉じて再接続を繰り返さない。
     @Test func skipsMessagesFromNewerBuild() async throws {
         let server = try await LoopbackServer()
