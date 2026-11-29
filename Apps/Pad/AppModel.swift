@@ -26,15 +26,20 @@ final class AppModel {
     /// iPad の設定でこのアプリにローカルネットワークが許可されておらず、Mac を探索できない。
     private(set) var isLocalNetworkDenied = false
 
-    private static let lastHostKey = "lastHostName"
     private static let addressesKey = "hostAddresses"
     private var browser: NWBrowser?
     // ユーザーが自分で切断したあとは、見つかった Mac に勝手に再接続しない
     private var isAutoConnectSuppressed = false
+    // 起動直後は Bonjour の結果が出そろうまで待つ。先に見つかった 1 台へ、ほかの候補を見せる前に接続しない
+    private var isGatheringCandidates = true
 
     init() {
         startBrowsing()
-        autoConnectIfPossible()
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            self?.isGatheringCandidates = false
+            self?.autoConnectIfPossible()
+        }
     }
 
     func select(_ host: DiscoveredHost) {
@@ -79,7 +84,6 @@ final class AppModel {
     private func connect(to host: DiscoveredHost) {
         session?.close()
         isAutoConnectSuppressed = false
-        UserDefaults.standard.set(host.id, forKey: Self.lastHostKey)
         let session = HostSession(host: host)
         self.session = session
         session.start()
@@ -87,14 +91,14 @@ final class AppModel {
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
+    /// 候補が 1 台だけなら接続する。2 台以上あれば毎回選んでもらい、選んでいる途中で 1 台に減っても勝手に接続しない。
     private func autoConnectIfPossible() {
-        guard session == nil, !isAutoConnectSuppressed, let host = preferredHost() else { return }
+        let candidates = hosts + addressedHosts
+        if candidates.count >= 2 {
+            isAutoConnectSuppressed = true
+        }
+        guard !isGatheringCandidates, session == nil, !isAutoConnectSuppressed, candidates.count == 1, let host = candidates.first else { return }
         connect(to: host)
-    }
-
-    private func preferredHost() -> DiscoveredHost? {
-        let lastID = UserDefaults.standard.string(forKey: Self.lastHostKey)
-        return (hosts + addressedHosts).first { $0.id == lastID } ?? (hosts.count == 1 ? hosts.first : nil)
     }
 
     private func startBrowsing() {
