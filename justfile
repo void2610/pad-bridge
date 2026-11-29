@@ -15,9 +15,10 @@ test:
     swift test --package-path Packages/PadBridgeKit
 
 # 変更後の確認をまとめて行う: 共通ライブラリのテスト (macOS・Thread Sanitizer・iOS シミュレータ) と、Mac 側と iPad アプリのビルド (コードの警告があれば失敗。前回のビルドが残っていると変更していないファイルの警告が出ないので、毎回クリーンビルドする)
+# 署名はしない。証明書が失効していると署名の段階でコンパイルより先に止まり、コードの誤りを見逃すため
 check: generate test test-tsan test-ios
-    Scripts/check-warnings.sh xcodebuild -project PadBridge.xcodeproj -scheme PadBridgeHost -configuration Debug -derivedDataPath build/CheckDerivedData PADBRIDGE_COMMIT={{commit}} clean build
-    Scripts/check-warnings.sh xcodebuild -project PadBridge.xcodeproj -scheme PadBridge -configuration Debug -destination generic/platform=iOS -derivedDataPath build/CheckDerivedData PADBRIDGE_COMMIT={{commit}} clean build
+    Scripts/check-warnings.sh xcodebuild -project PadBridge.xcodeproj -scheme PadBridgeHost -configuration Debug -derivedDataPath build/CheckDerivedData CODE_SIGNING_ALLOWED=NO PADBRIDGE_COMMIT={{commit}} clean build
+    Scripts/check-warnings.sh xcodebuild -project PadBridge.xcodeproj -scheme PadBridge -configuration Debug -destination generic/platform=iOS -derivedDataPath build/CheckDerivedData CODE_SIGNING_ALLOWED=NO PADBRIDGE_COMMIT={{commit}} clean build
 
 # 共通ライブラリのテストを Thread Sanitizer 付きで実行する (送受信やサウンドの再生など、複数のスレッドから使う部品のデータ競合を検出する)
 test-tsan:
