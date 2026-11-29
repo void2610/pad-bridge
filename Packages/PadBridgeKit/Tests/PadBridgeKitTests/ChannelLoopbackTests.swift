@@ -51,7 +51,6 @@ struct ChannelLoopbackTests {
 
     /// 相手が閉じたら、こちらもすぐ閉じて切断を検知する (Mac はこれで iPad の切断を知る)。キープアライブによる検知を待たない。
     @Test func closesWhenPeerCloses() async throws {
-        let started = ContinuousClock.now
         let listener = try NWListener(using: .padBridge(), on: .any)
         let ready = AsyncStream.makeStream(of: NWListener.State.self)
         listener.stateUpdateHandler = { ready.continuation.yield($0) }
@@ -67,6 +66,7 @@ struct ChannelLoopbackTests {
             if case .ready = state { break }
         }
 
+        let started = ContinuousClock.now
         let client = MessageChannel(connection: NWConnection(to: .hostPort(host: "127.0.0.1", port: listener.port!), using: .padBridge()), queue: .global())
         let closed = AsyncStream.makeStream(of: Void.self)
         client.start(
@@ -82,7 +82,8 @@ struct ChannelLoopbackTests {
 
         var iterator = closed.stream.makeAsyncIterator()
         #expect(await iterator.next() != nil)
-        #expect(ContinuousClock.now - started < .seconds(2))
+        // キープアライブでの検知は 2 秒の無通信のあと 2 秒おきに 4 回なので、10 秒より十分短ければよい。テストを並行して走らせると 2 秒を超えることがある
+        #expect(ContinuousClock.now - started < .seconds(5))
     }
 }
 
