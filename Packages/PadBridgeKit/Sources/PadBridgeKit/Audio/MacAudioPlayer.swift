@@ -8,7 +8,7 @@ public final class MacAudioPlayer: @unchecked Sendable {
     public let format = AVAudioFormat(standardFormatWithSampleRate: Double(MacAudio.sampleRate), channels: AVAudioChannelCount(MacAudio.channelCount))!
     private let state = State()
     private let decoderLock = NSLock()
-    private var decoder = MacAudioDecoder()
+    private var decoder = OpusDecoder.macAudio()
     /// Opus をデコードできるか。できなければ、Mac に無圧縮で送ってもらう。
     public var canDecodeOpus: Bool {
         decoderLock.withLock { decoder != nil }
@@ -46,7 +46,7 @@ public final class MacAudioPlayer: @unchecked Sendable {
     public func reset() {
         state.lock.withLock { state.buffer.removeAll() }
         // 次に再生するときは前の音の続きではないのでデコーダも作り直すが、作れなければ前のものを使う (Mac にはもう Opus を要求していて、なくすと無音になる)
-        decoderLock.withLock { decoder = MacAudioDecoder() ?? decoder }
+        decoderLock.withLock { decoder = OpusDecoder.macAudio() ?? decoder }
     }
 
     private static func renderBlock(state: State) -> AVAudioSourceNodeRenderBlock {

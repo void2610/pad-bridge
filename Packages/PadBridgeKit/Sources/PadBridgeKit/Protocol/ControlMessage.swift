@@ -51,19 +51,23 @@ public struct HostStatus: Codable, Sendable, Equatable {
     /// iPad から音声入力を開始したのに、Typeless が「PadBridge iPad マイク」以外のマイクで録音していた。
     /// このデバイスは Mac の既定の入力になれないので、Typeless のマイクが「自動検出」なら Host が選び直す。
     public var typelessUsesOtherMicrophone: Bool
+    /// iPad のマイクの音声を Opus (`WireMessage.audioOpus`) で受け付けるか。古い Host からは届かないので、そのときは無圧縮で送る。
+    public var acceptsOpusMicrophone: Bool?
 
     public init(
         canCaptureScreen: Bool,
         canControlInput: Bool,
         canRelayMicrophone: Bool = true,
         typelessCannotReadPadMicrophone: Bool = false,
-        typelessUsesOtherMicrophone: Bool = false
+        typelessUsesOtherMicrophone: Bool = false,
+        acceptsOpusMicrophone: Bool? = nil
     ) {
         self.canCaptureScreen = canCaptureScreen
         self.canControlInput = canControlInput
         self.canRelayMicrophone = canRelayMicrophone
         self.typelessCannotReadPadMicrophone = typelessCannotReadPadMicrophone
         self.typelessUsesOtherMicrophone = typelessUsesOtherMicrophone
+        self.acceptsOpusMicrophone = acceptsOpusMicrophone
     }
 }
 

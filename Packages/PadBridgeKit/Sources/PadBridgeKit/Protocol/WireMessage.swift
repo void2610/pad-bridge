@@ -48,6 +48,8 @@ public enum WireMessage: Sendable, Equatable {
     case macAudio(Data)
     /// Mac で再生中のサウンドを Opus にした 1 パケット (20ms)。iPad が `macAudioCodec(.opus)` で要求したときだけ送る。
     case macAudioOpus(Data)
+    /// iPad のマイクの音声を Opus にした 1 パケット (20ms)。Host が `HostStatus.acceptsOpusMicrophone` で受け付けると伝えたときだけ送る。
+    case audioOpus(Data)
 
     enum Kind: UInt32 {
         case control = 1
@@ -56,6 +58,7 @@ public enum WireMessage: Sendable, Equatable {
         case audio = 4
         case macAudio = 5
         case macAudioOpus = 6
+        case audioOpus = 7
     }
 
     public func encoded() throws -> (type: UInt32, payload: Data) {
@@ -87,6 +90,8 @@ public enum WireMessage: Sendable, Equatable {
             return (Kind.macAudio.rawValue, samples)
         case let .macAudioOpus(packet):
             return (Kind.macAudioOpus.rawValue, packet)
+        case let .audioOpus(packet):
+            return (Kind.audioOpus.rawValue, packet)
         }
     }
 
@@ -116,6 +121,8 @@ public enum WireMessage: Sendable, Equatable {
             self = .macAudio(payload)
         case .macAudioOpus:
             self = .macAudioOpus(payload)
+        case .audioOpus:
+            self = .audioOpus(payload)
         case nil:
             throw WireError.unknownMessageType(type)
         }

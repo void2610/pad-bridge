@@ -1,8 +1,10 @@
 import Foundation
 
-/// iPad のマイクから Mac へ送る音声の形式。変換コストと遅延を減らすため、無圧縮の 48kHz・モノラル・16 ビットにする (約 768kbps)。
+/// iPad のマイクから Mac へ送る音声の形式。48kHz・モノラル・16 ビットで、Host が受け付ければ 20ms ごとの Opus にして送る (無圧縮では約 768kbps)。
 public enum PadAudio {
     public static let sampleRate = 48_000
+    /// Opus の 1 パケットの長さ (20ms)。
+    public static let opusPacketFrames = sampleRate / 50
 
     /// 振幅を、画面に表示する音量 (0...1) にする。話し声で見て分かるよう、-50dB〜-10dB を 0〜1 に割り当てる。
     public static func level(peak: Float) -> Float {

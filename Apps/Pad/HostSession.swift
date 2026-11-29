@@ -328,7 +328,12 @@ final class HostSession {
             case .granted:
                 microphoneNotice = nil
                 if !microphone.isRunning, let channel = control {
-                    microphone.start { samples in channel.send(.audio(samples)) }
+                    // Tailscale の中継などの細い回線でも、無圧縮の 768 kbps が映像の帯域を食わないように
+                    if hostStatus?.acceptsOpusMicrophone == true, let encoder = OpusEncoder.padMicrophone() {
+                        microphone.start { samples in encoder.encode(samples).forEach { channel.send(.audioOpus($0)) } }
+                    } else {
+                        microphone.start { samples in channel.send(.audio(samples)) }
+                    }
                     // iPad のスピーカーで再生した Mac のオーディオを、マイクから Typeless に入れない
                     BackgroundAudio.shared.macAudio.setSuppressed(microphone.isRunning)
                     if !microphone.isRunning {

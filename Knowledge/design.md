@@ -18,7 +18,10 @@
 
 - Mac の蓋を閉じたまま iPad から操作すると、Typeless が「マイクがない」と表示して録音が始まらない (2026-10-17 の報告)。Apple silicon と T2 搭載のノート Mac は、蓋を閉じると内蔵マイクをハードウェアで切り離し、root 権限のソフトウェアでも復帰できない ([Apple Platform Security](https://support.apple.com/guide/security/hardware-microphone-disconnect-secbbd20b00b/web))。このとき、この Mac の入力デバイスは内蔵マイクしかなかった。
 - ユーザーが選んだのは、iPad のマイク音声を「Host が動いている間だけの一時的なマイク」として Mac に見せる方式 (2026-10-17)。ドライバ (HAL プラグイン) は入れない。
-  - iPad は Typeless のボタンを押している間だけマイク音声をキャプチャし、48kHz・モノラル・16 ビットのまま操作用の接続で送る (`WireMessage.audio`)。
+  - iPad は Typeless のボタンを押している間だけマイク音声をキャプチャし、48kHz・モノラル・16 ビットにして操作用の接続で送る。Host が受け付けると伝えていれば (`HostStatus.acceptsOpusMicrophone`)、20ms ごとの Opus (64 kbps、`WireMessage.audioOpus`) にし、Host がデコードして無圧縮に戻してからヘルパーアプリに渡す。無圧縮 (`WireMessage.audio`、約 768 kbps) は古い Host 向けに残している。Tailscale の中継や外の回線でも、映像の帯域を食わないようにするため。
+    - エンコーダは、20ms ちょうどずつに区切って AVAudioConverter に渡す。タップの 100ms をまとめて渡すと、コンバータが数パケット分を持ち越して不規則に出し (100ms ごとに 4, 4, 4, 7, …)、その分だけ遅れた。区切って渡すと 100ms ごとに必ず 5 つ出ることを単体テストで確かめた。
+    - デコーダは音声入力の開始 (`voiceInput(isActive: true)`) ごとに作り直す。iPad はマイクを開始するたびに新しいエンコーダで始めるため。iPad はマイクを開始してから開始を送り、最初の音声はタップの 100ms 後に届くので、作り直しが先になる。
+    - 64 kbps のモノラルの Opus で、0.25 の正弦波の実効値はデコード後も 0.177 のまま戻り、1 パケットは平均 160 バイトほどになる (単体テスト)。Typeless の無音判定のしきい値 (-42dBFS) は、話し声 (最大 0.12〜0.25) より十分低い。
   - Mac では、届いた音声を自プロセスで再生し、自プロセスの出力だけを取り出すミュートのプロセスタップ (`CATapDescription`、`muteBehavior = .muted`) を作る。タップだけを入力に持つ機器セット「PadBridge iPad マイク」を作ると、他のアプリから入力デバイスとして見える。出力のサブデバイスを入れると、出力デバイスとしても一覧に表示されてしまう。
   - **このデバイスは Mac の既定の入力になれない**。タップだけの機器セットは `kAudioDevicePropertyDeviceCanBeDefaultDevice` が 0 で、既定の入力に設定しても、ほかのアプリからは内蔵マイクのままに見える (2026-10-17 に確認した)。既定の入力は切り替えない。
   - ユーザーに Typeless の設定を変更させる作りは「ゴミ仕様」「こっちに指示を出すな」と否定された (2026-10-17)。そこで Host が、iPad が接続した 5 秒後に、Typeless の `selectedMicrophoneDevice` をこのデバイスに設定する (`TypelessMicrophoneSetup`)。

@@ -55,6 +55,8 @@ nonisolated final class HostServer: @unchecked Sendable {
     private var videoRegion = VideoRegion.full
     private var typeless: TypelessMonitor?
     private var microphone: MicrophoneRelay?
+    // iPad のマイクの Opus は音声入力ごとに新しいエンコーダで始まるので、デコーダも音声入力ごとに作り直す
+    private var microphoneDecoder: OpusDecoder?
     // iPad がリクエストしている間だけ、Mac で再生中のサウンドを iPad へ送る
     private var macAudio: MacAudioCapture?
     private var screenLockMonitor: ScreenLockMonitor?
@@ -430,6 +432,12 @@ nonisolated final class HostServer: @unchecked Sendable {
             }
             return
         }
+        if case let .audioOpus(packet) = message {
+            if channel === control, let samples = microphoneDecoder?.decode(packet) {
+                microphone?.feed(samples)
+            }
+            return
+        }
         guard case let .control(message) = message else { return }
         if case let .hello(role, deviceName, maxWidth, maxHeight) = message {
             pending[ObjectIdentifier(channel)] = nil
@@ -461,6 +469,8 @@ nonisolated final class HostServer: @unchecked Sendable {
             let requestCount = voiceInputRequests.receive(isActive: isActive)
             listeningRequest = isActive ? requestCount : nil
             if isActive {
+                // iPad はマイクを開始してからこれを送り、最初の音声は 100ms 後に届くので、その前に作り直せる
+                microphoneDecoder = OpusDecoder.padMicrophone()
                 // Typeless が録音を始める前に、iPad の音声を流す準備をしておく
                 microphone?.beginListening { [weak self, inputQueue, injector] isUsingPadMicrophone in
                     // ヘルパーアプリの応答を待つ間に iPad で停止した (または切断した) ときは、もう開始しない
@@ -519,7 +529,7 @@ nonisolated final class HostServer: @unchecked Sendable {
     private func setMacAudio(_ isEnabled: Bool, on channel: MessageChannel) {
         if isEnabled, macAudio == nil {
             // チャンクはキャプチャのキューから順に届くので、エンコードもその上で順に行う
-            let encoder = macAudioCodec == .opus ? MacAudioEncoder() : nil
+            let encoder = macAudioCodec == .opus ? OpusEncoder.macAudio() : nil
             Self.logger.notice("Mac のサウンドの形式: \(encoder == nil ? "非圧縮" : "Opus", privacy: .public)")
             let capture = MacAudioCapture(send: { [weak channel] samples in
                 // 未送信のまま滞留している間は破棄し、再接続したときにまとめて再生されて遅延しないようにする
@@ -944,7 +954,8 @@ nonisolated final class HostServer: @unchecked Sendable {
             canControlInput: AXIsProcessTrusted(),
             canRelayMicrophone: !(microphone?.isKnownUnauthorized ?? false),
             typelessCannotReadPadMicrophone: typelessCannotReadPadMicrophone,
-            typelessUsesOtherMicrophone: typelessUsesOtherMicrophone
+            typelessUsesOtherMicrophone: typelessUsesOtherMicrophone,
+            acceptsOpusMicrophone: OpusDecoder.padMicrophone() != nil
         )
     }
 }

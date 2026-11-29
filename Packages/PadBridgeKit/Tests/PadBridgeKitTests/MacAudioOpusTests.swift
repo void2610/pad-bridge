@@ -5,8 +5,8 @@ import Testing
 struct MacAudioOpusTests {
     /// 左だけに 440Hz を入れた 1 秒を、送信単位のチャンクごとにエンコードし、デコードして戻す。
     private func roundTrip() throws -> (packets: [Data], decoded: [Int16]) {
-        let encoder = try #require(MacAudioEncoder())
-        let decoder = try #require(MacAudioDecoder())
+        let encoder = try #require(OpusEncoder.macAudio())
+        let decoder = try #require(OpusDecoder.macAudio())
         var packets: [Data] = []
         var decoded: [Int16] = []
         for chunkIndex in 0 ..< 50 {

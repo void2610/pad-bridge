@@ -1,6 +1,6 @@
 import Foundation
 
-/// Mac で再生中のサウンドのチャンク形式。48kHz・ステレオ・16 ビットのリトルエンディアンで、左右を交互に並べる (無圧縮のまま送ると約 1.5Mbps)。iPad が要求すれば、チャンクごとに Opus にエンコードして送る (`MacAudioEncoder`)。
+/// Mac で再生中のサウンドのチャンク形式。48kHz・ステレオ・16 ビットのリトルエンディアンで、左右を交互に並べる (無圧縮のまま送ると約 1.5Mbps)。iPad が要求すれば、チャンクごとに Opus にエンコードして送る (`OpusEncoder.macAudio()`)。
 public enum MacAudio {
     public static let sampleRate = 48_000
     public static let channelCount = 2

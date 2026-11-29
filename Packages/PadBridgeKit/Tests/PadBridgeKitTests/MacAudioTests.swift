@@ -88,7 +88,7 @@ struct MacAudioTests {
         let player = MacAudioPlayer()
         #expect(player.canDecodeOpus)
         let engine = try Self.offlineEngine(playing: player)
-        let encoder = try #require(MacAudioEncoder())
+        let encoder = try #require(OpusEncoder.macAudio())
         var chunkIndex = 0
         // 左にだけ 440Hz・0.5 の正弦波を入れた 20ms のチャンクを、Opus にエンコードして渡す
         func feedChunks(_ count: Int) {

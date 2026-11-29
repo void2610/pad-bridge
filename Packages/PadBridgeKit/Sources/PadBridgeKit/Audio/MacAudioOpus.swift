@@ -7,52 +7,91 @@ extension MacAudio {
         case pcm
         case opus
     }
+}
 
-    /// 無圧縮の形式 (左右を交互に並べた 16 ビット)。
-    static func makePCMFormat() -> AVAudioFormat? {
-        AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(sampleRate), channels: AVAudioChannelCount(channelCount), interleaved: true)
+/// 48kHz・16 ビットのリトルエンディアンで、チャンネルを交互に並べた音声と、1 パケット 20ms の Opus の形式。
+struct OpusLayout: Sendable {
+    let channelCount: Int
+    let framesPerPacket: Int
+
+    /// Mac のサウンド (ステレオ)。
+    static let macAudio = OpusLayout(channelCount: MacAudio.channelCount, framesPerPacket: MacAudio.chunkFrames)
+    /// iPad のマイク (モノラル)。
+    static let padMicrophone = OpusLayout(channelCount: 1, framesPerPacket: PadAudio.opusPacketFrames)
+
+    var bytesPerFrame: Int { channelCount * 2 }
+
+    func makePCMFormat() -> AVAudioFormat? {
+        AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(PadAudio.sampleRate), channels: AVAudioChannelCount(channelCount), interleaved: true)
     }
 
-    /// 1 パケットを 1 チャンク (20ms) にした Opus。
-    static func makeOpusFormat() -> AVAudioFormat? {
+    func makeOpusFormat() -> AVAudioFormat? {
         var description = AudioStreamBasicDescription(
-            mSampleRate: Double(sampleRate), mFormatID: kAudioFormatOpus, mFormatFlags: 0, mBytesPerPacket: 0,
-            mFramesPerPacket: UInt32(chunkFrames), mBytesPerFrame: 0, mChannelsPerFrame: UInt32(channelCount), mBitsPerChannel: 0, mReserved: 0
+            mSampleRate: Double(PadAudio.sampleRate), mFormatID: kAudioFormatOpus, mFormatFlags: 0, mBytesPerPacket: 0,
+            mFramesPerPacket: UInt32(framesPerPacket), mBytesPerFrame: 0, mChannelsPerFrame: UInt32(channelCount), mBitsPerChannel: 0, mReserved: 0
         )
         return AVAudioFormat(streamDescription: &description)
     }
 }
 
-/// Mac のサウンドのチャンクを Opus にエンコードする。無圧縮 (約 1.5 Mbps) だと、遅い回線で映像の帯域を圧迫し、到着までの遅延もたまる。
+/// 無圧縮の音声を Opus のパケットにする。無圧縮のままだと、遅い回線や Tailscale の中継で映像の帯域を圧迫し、到着までの遅延もたまる。
 /// 1 つのキューから順に呼ぶ。
-public final class MacAudioEncoder: @unchecked Sendable {
-    /// 音楽でも違いが分かりにくい、ステレオの Opus のビットレート。
-    public static let bitRate = 128_000
+public final class OpusEncoder: @unchecked Sendable {
+    /// Mac のサウンド。音楽でも違いが分かりにくい、ステレオの Opus のビットレート。
+    public static let macAudioBitRate = 128_000
+    /// iPad のマイク。Typeless に渡す話し声で、無圧縮 (768 kbps) と聞き分けにくいモノラルの Opus のビットレート。
+    public static let padMicrophoneBitRate = 64000
 
+    private let layout: OpusLayout
     private let converter: AVAudioConverter
     private let pcmFormat: AVAudioFormat
     private let opusFormat: AVAudioFormat
+    // 1 パケットに満たない端数
+    private var pending = Data()
 
-    public init?() {
-        guard let pcmFormat = MacAudio.makePCMFormat(), let opusFormat = MacAudio.makeOpusFormat(),
+    init?(layout: OpusLayout, bitRate: Int) {
+        guard let pcmFormat = layout.makePCMFormat(), let opusFormat = layout.makeOpusFormat(),
               let converter = AVAudioConverter(from: pcmFormat, to: opusFormat)
         else { return nil }
-        converter.bitRate = Self.bitRate
+        converter.bitRate = bitRate
+        self.layout = layout
         self.converter = converter
         self.pcmFormat = pcmFormat
         self.opusFormat = opusFormat
     }
 
-    /// 送信形式のチャンク (`MacAudio.chunkFrames` フレーム) を Opus のパケットにする。通常は 1 つ返る。
+    /// Mac のサウンドのエンコーダ。
+    public static func macAudio() -> OpusEncoder? {
+        OpusEncoder(layout: .macAudio, bitRate: macAudioBitRate)
+    }
+
+    /// iPad のマイクのエンコーダ。
+    public static func padMicrophone() -> OpusEncoder? {
+        OpusEncoder(layout: .padMicrophone, bitRate: padMicrophoneBitRate)
+    }
+
+    /// 無圧縮の音声を Opus のパケットにする。1 パケットに満たない端数は、次に渡した音声と合わせてパケットにする。
     public func encode(_ chunk: Data) -> [Data] {
-        let frames = chunk.count / (MacAudio.channelCount * 2)
-        guard frames > 0, let input = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(frames)),
+        pending.append(chunk)
+        let packetBytes = layout.framesPerPacket * layout.bytesPerFrame
+        var packets: [Data] = []
+        // コンバータにまとめて渡すと、数パケット分を内部に持ち越して不規則に出し、その分だけ遅れる。ちょうど 1 パケット分ずつ渡すと 1 つずつ出る
+        while pending.count >= packetBytes {
+            packets += encodePacket(pending.prefix(packetBytes))
+            pending.removeFirst(packetBytes)
+        }
+        return packets
+    }
+
+    private func encodePacket(_ slice: Data) -> [Data] {
+        let frames = layout.framesPerPacket
+        guard let input = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(frames)),
               let samples = input.int16ChannelData
         else { return [] }
         input.frameLength = AVAudioFrameCount(frames)
-        chunk.withUnsafeBytes { raw in
+        slice.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
-            memcpy(samples[0], base, frames * MacAudio.channelCount * 2)
+            memcpy(samples[0], base, frames * layout.bytesPerFrame)
         }
         let output = AVAudioCompressedBuffer(format: opusFormat, packetCapacity: 4, maximumPacketSize: max(converter.maximumOutputPacketSize, 1))
         nonisolated(unsafe) var supplied = false
@@ -74,19 +113,31 @@ public final class MacAudioEncoder: @unchecked Sendable {
     }
 }
 
-/// iPad 側で、Opus のパケットをデコードして送信形式 (左右を交互に並べた 16 ビット) に戻す。1 つのキューから順に呼ぶ。
-public final class MacAudioDecoder: @unchecked Sendable {
+/// Opus のパケットをデコードして、無圧縮の音声 (16 ビット、チャンネルを交互に並べたもの) に戻す。1 つのキューから順に呼ぶ。
+public final class OpusDecoder: @unchecked Sendable {
+    private let layout: OpusLayout
     private let converter: AVAudioConverter
     private let pcmFormat: AVAudioFormat
     private let opusFormat: AVAudioFormat
 
-    public init?() {
-        guard let pcmFormat = MacAudio.makePCMFormat(), let opusFormat = MacAudio.makeOpusFormat(),
+    init?(layout: OpusLayout) {
+        guard let pcmFormat = layout.makePCMFormat(), let opusFormat = layout.makeOpusFormat(),
               let converter = AVAudioConverter(from: opusFormat, to: pcmFormat)
         else { return nil }
+        self.layout = layout
         self.converter = converter
         self.pcmFormat = pcmFormat
         self.opusFormat = opusFormat
+    }
+
+    /// Mac のサウンドのデコーダ (iPad で使う)。
+    public static func macAudio() -> OpusDecoder? {
+        OpusDecoder(layout: .macAudio)
+    }
+
+    /// iPad のマイクのデコーダ (Mac で使う)。
+    public static func padMicrophone() -> OpusDecoder? {
+        OpusDecoder(layout: .padMicrophone)
     }
 
     public func decode(_ packet: Data) -> Data? {
@@ -100,7 +151,7 @@ public final class MacAudioDecoder: @unchecked Sendable {
         input.packetCount = 1
         input.packetDescriptions?[0] = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(packet.count))
         // 1 パケットは 20ms だが、デコーダがためた分を一緒に出しても収まるようにする
-        guard let output = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(MacAudio.chunkFrames * 2)) else { return nil }
+        guard let output = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(layout.framesPerPacket * 2)) else { return nil }
         nonisolated(unsafe) var supplied = false
         var error: NSError?
         let status = converter.convert(to: output, error: &error) { _, inputStatus in
@@ -113,6 +164,6 @@ public final class MacAudioDecoder: @unchecked Sendable {
             return input
         }
         guard status != .error, output.frameLength > 0, let samples = output.int16ChannelData else { return nil }
-        return Data(bytes: samples[0], count: Int(output.frameLength) * MacAudio.channelCount * 2)
+        return Data(bytes: samples[0], count: Int(output.frameLength) * layout.bytesPerFrame)
     }
 }
