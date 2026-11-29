@@ -7,18 +7,27 @@ import UIKit
 struct DiscoveredHost: Identifiable, Hashable {
     let name: String
     let endpoint: NWEndpoint
+    /// Bonjour で見つけたのではなく、アドレスを入力した Mac か。Tailscale など Bonjour の届かない経路で使う。
+    var isAddressed = false
 
-    var id: String { name }
+    var id: String { isAddressed ? "address:\(name)" : name }
+
+    static func addressed(_ address: String) -> DiscoveredHost {
+        DiscoveredHost(name: address, endpoint: .hostPort(host: NWEndpoint.Host(address), port: PadBridgeService.port), isAddressed: true)
+    }
 }
 
 @Observable
 final class AppModel {
     private(set) var hosts: [DiscoveredHost] = []
+    /// アドレスを入力して保存した Mac。
+    private(set) var addressedHosts: [DiscoveredHost] = (UserDefaults.standard.stringArray(forKey: AppModel.addressesKey) ?? []).map(DiscoveredHost.addressed)
     private(set) var session: HostSession?
     /// iPad の設定でこのアプリにローカルネットワークが許可されておらず、Mac を探索できない。
     private(set) var isLocalNetworkDenied = false
 
     private static let lastHostKey = "lastHostName"
+    private static let addressesKey = "hostAddresses"
     private var browser: NWBrowser?
     // ユーザーが自分で切断したあとは、見つかった Mac に勝手に再接続しない
     private var isAutoConnectSuppressed = false
@@ -30,6 +39,26 @@ final class AppModel {
 
     func select(_ host: DiscoveredHost) {
         connect(to: host)
+    }
+
+    func addAddress(_ text: String) {
+        let address = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !address.isEmpty else { return }
+        let host = DiscoveredHost.addressed(address)
+        if !addressedHosts.contains(host) {
+            addressedHosts.append(host)
+            saveAddresses()
+        }
+        connect(to: host)
+    }
+
+    func removeAddressedHosts(at offsets: IndexSet) {
+        addressedHosts.remove(atOffsets: offsets)
+        saveAddresses()
+    }
+
+    private func saveAddresses() {
+        UserDefaults.standard.set(addressedHosts.map(\.name), forKey: Self.addressesKey)
     }
 
     func disconnect() {
@@ -50,7 +79,7 @@ final class AppModel {
     private func connect(to host: DiscoveredHost) {
         session?.close()
         isAutoConnectSuppressed = false
-        UserDefaults.standard.set(host.name, forKey: Self.lastHostKey)
+        UserDefaults.standard.set(host.id, forKey: Self.lastHostKey)
         let session = HostSession(host: host)
         self.session = session
         session.start()
@@ -64,8 +93,8 @@ final class AppModel {
     }
 
     private func preferredHost() -> DiscoveredHost? {
-        let lastName = UserDefaults.standard.string(forKey: Self.lastHostKey)
-        return hosts.first { $0.name == lastName } ?? (hosts.count == 1 ? hosts.first : nil)
+        let lastID = UserDefaults.standard.string(forKey: Self.lastHostKey)
+        return (hosts + addressedHosts).first { $0.id == lastID } ?? (hosts.count == 1 ? hosts.first : nil)
     }
 
     private func startBrowsing() {
@@ -109,7 +138,7 @@ final class AppModel {
 
     /// 接続中の Mac の名前が消え、同名に「 (2)」が付いた別名が現れたら、そちらへ再接続する (前の Host の登録が残っている間に再起動すると名前が変わる)。
     private func followRenamedHost() {
-        guard let session, session.phase != .connected, !hosts.contains(where: { $0.name == session.host.name }) else { return }
+        guard let session, !session.host.isAddressed, session.phase != .connected, !hosts.contains(where: { $0.name == session.host.name }) else { return }
         let base = PadBridgeService.baseName(session.host.name)
         guard let renamed = hosts.first(where: { PadBridgeService.baseName($0.name) == base }) else { return }
         connect(to: renamed)

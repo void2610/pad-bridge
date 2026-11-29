@@ -232,7 +232,7 @@ nonisolated final class HostServer: @unchecked Sendable {
 
     private func startListener() {
         do {
-            let listener = try NWListener(using: .padBridge())
+            let listener = try NWListener(using: .padBridge(), on: PadBridgeService.port)
             listener.service = NWListener.Service(name: hostName, type: PadBridgeService.type)
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 Self.logger.info("listener: \(String(describing: state), privacy: .public)")

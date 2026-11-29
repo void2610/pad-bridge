@@ -127,6 +127,11 @@
 - 最初は TLS-PSK (Mac が発行する 10 文字のペアリングコード) で、暗号化と相互認証をしていた。
 - ユーザーから「ペアリングコードは邪魔」と言われ、廃止した (2026-10-17)。認証の鍵をリポジトリに埋め込んでも公開リポジトリでは意味がないので、TLS ごと外して素の TCP にしている。**同じ LAN の誰でも Mac を操作できる**ことは README に明記した。
 - Mac は Bonjour (`_padbridge._tcp`) で広告する。iPad は、前回接続した Mac か、見つかった Mac が 1 台だけならそこへ自動で接続する。
+- Tailscale など、別のネットワークからも接続できる。手持ちの機器がすべて Tailscale に入っているというユーザーの環境に合わせた。
+  - mDNS はマルチキャストなので Tailscale を越えない。iPad では、Mac の端末名 (MagicDNS) か `100.x.y.z` を入力して保存し、`.hostPort` で接続する。保存したアドレスの Mac は名前が変わらないので、Bonjour の名前の追跡 (`followRenamedHost`) はしない。
+  - Bonjour を使わない接続にはポートを伝える手段がないので、Host は 39610 番で待ち受ける (`PadBridgeService.port`)。終了した Host の接続が TIME_WAIT で残っていても、`NWListener` はすぐ同じポートで待ち受け直せる。2 つ目の Host は `EADDRINUSE` で失敗するので、前の Host が終了するまで 2 秒おきに作り直す。どちらも使い捨てのプログラムで確かめた。
+  - iPad のローカルネットワークの許可は、Tailscale の宛先には関係しない。宛先は `utun` を通り、TN3179 はローカルネットワークを「ブロードキャストできるインターフェースに属する IP ネットワーク。Wi-Fi と Ethernet を含み、セルラーと VPN は含まない」と定義している。
+  - Tailscale で届く接続は WireGuard で暗号化され、相手も tailnet の機器に限られる。認証をしない代わりに、Host は相手のアドレスで受け付けるかを決める (`PeerAddressPolicy`)。受け付けるのは、ループバック、リンクローカル (AWDL を含む)、Mac の 1 対 1 でないインターフェースのネットワーク内のアドレス、Tailscale の範囲 (100.64.0.0/10・fd7a:115c:a1e0::/48) だけ。Tailscale の範囲は、Mac 自身が Tailscale のアドレスを持っているときだけ受け付ける (100.64.0.0/10 は携帯回線の CGNAT にも使われる)。ポート転送や他の VPN からの接続は断る。同じ LAN の誰でも操作できることは変わらない。
 - iPad でこのアプリにローカルネットワークが許可されていないと、`NWBrowser` は `.waiting(.dns(kDNSServiceErr_PolicyDenied))` で停止し、Mac が 1 台も見つからない。そのときは「Mac が見つかりません」(Mac 側を疑わせる文) ではなく、許可が必要なことと iPad の設定を開くボタンを表示する。
   - 判定は [TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) の `NWBrowser` の例と同じ。あとで許可されると、システムが自動でやり直す。初回の許可ダイアログを表示している間も、応答を待たずに拒否することがあるとされているので、そのときはダイアログの後ろにこの通知が表示され、許可すると消える。
   - 判定は `LocalNetworkAccess` にまとめ、TN3179 の値 (-65570) で停止したときだけ許可がないとみなすことを単体テストで確認した。値を別のエラーに変えるとテストが失敗する。

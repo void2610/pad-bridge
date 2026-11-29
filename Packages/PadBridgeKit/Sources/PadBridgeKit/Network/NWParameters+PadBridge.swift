@@ -3,6 +3,8 @@ import Network
 
 public enum PadBridgeService {
     public static let type = "_padbridge._tcp"
+    /// Bonjour の届かない Tailscale などから、アドレスだけで接続できるように固定する。
+    public static let port: NWEndpoint.Port = 39610
 
     /// Bonjour が名前の重複を避けて付けた「 (2)」などを除いた名前。前の Host の登録が残っている間に再起動すると、同じ Mac がこの形の別名で現れる。
     public static func baseName(_ name: String) -> String {
