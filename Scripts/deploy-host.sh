@@ -2,6 +2,8 @@
 # Host を新しいビルドに更新する。音声入力中に終了させるとその音声入力が無駄になり、iPad が接続中なら操作が途切れるので、その間は更新しない
 set -euo pipefail
 app="$1"
+# 署名の証明書が失効した Host は、macOS が録音などの許可を出さず、iPad のマイクが Typeless に届かない
+codesign --verify --deep --strict "$app" || { echo "Host の署名が無効です。just build-host で署名し直してください" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 swift "$here/TypelessIdle.swift" || { echo "更新を中止しました" >&2; exit 1; }
 if "$here/pad-connected.sh"; then
