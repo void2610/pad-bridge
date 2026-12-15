@@ -31,6 +31,14 @@ public enum PeerAddressPolicy {
         }
     }
 
+    /// TCP ポートは操作と映像で異なるため、接続元のアドレスだけを比べる。
+    public static func isSamePeer(_ first: NWEndpoint, _ second: NWEndpoint) -> Bool {
+        guard case let .hostPort(firstHost, _) = first,
+              case let .hostPort(secondHost, _) = second
+        else { return false }
+        return firstHost == secondHost
+    }
+
     public static func isAllowed(address rawAddress: [UInt8], localAddresses: [LocalAddress]) -> Bool {
         let address = unmapped(rawAddress)
         let isIPv4 = address.count == 4

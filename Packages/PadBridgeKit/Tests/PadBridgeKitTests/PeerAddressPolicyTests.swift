@@ -3,6 +3,14 @@ import Network
 import Testing
 
 struct PeerAddressPolicyTests {
+    @Test func comparesPeerAddressNotPort() {
+        let control = NWEndpoint.hostPort(host: "192.0.2.10", port: 50000)
+        let sameDeviceVideo = NWEndpoint.hostPort(host: "192.0.2.10", port: 50001)
+        let otherDeviceVideo = NWEndpoint.hostPort(host: "192.0.2.11", port: 50001)
+        #expect(PeerAddressPolicy.isSamePeer(control, sameDeviceVideo))
+        #expect(!PeerAddressPolicy.isSamePeer(control, otherDeviceVideo))
+    }
+
     // この Mac の実際の構成に合わせた例: Wi-Fi 192.168.1.10/24、IPv6 の LAN 2400:1::10/64、Tailscale の utun 100.115.169.55/32
     static let local: [PeerAddressPolicy.LocalAddress] = [
         .init(address: [192, 168, 1, 10], prefixLength: 24, isPointToPoint: false),

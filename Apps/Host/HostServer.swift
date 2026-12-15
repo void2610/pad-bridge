@@ -595,8 +595,11 @@ nonisolated final class HostServer: @unchecked Sendable {
     }
 
     private func beginSession(on channel: MessageChannel, deviceName: String) {
-        // 新しい iPad が接続したら古いセッションは破棄する。同時に操作されると入力が混ざるため
-        closeSession()
+        // 別端末の再接続で、使用中の端末を切断しない。
+        guard control == nil else {
+            if channel !== control { channel.cancel() }
+            return
+        }
         control = channel
         isUsingPadMicrophone = false
         listeningRequest = nil
@@ -632,7 +635,8 @@ nonisolated final class HostServer: @unchecked Sendable {
     }
 
     private func beginVideo(on channel: MessageChannel, maxWidth: Int, maxHeight: Int) {
-        guard control != nil else {
+        // 操作中でない端末の映像リクエストで、表示中の映像を止めない。
+        guard let control, PeerAddressPolicy.isSamePeer(control.connection.endpoint, channel.connection.endpoint) else {
             channel.cancel()
             return
         }
@@ -645,7 +649,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         isVideoQualityReduced = false
         let status = currentStatus()
         Self.logger.info("映像のリクエスト: \(maxWidth)x\(maxHeight)、画面収録=\(status.canCaptureScreen)、アクセシビリティ=\(status.canControlInput)")
-        control?.send(.control(.hostStatus(status)))
+        control.send(.control(.hostStatus(status)))
         guard status.canCaptureScreen else { return }
         // スリープ中のディスプレイはキャプチャできないことがあるので、開始前に復帰させる。開始できずに接続の張り直しが続くときは、iPad が張り直す間隔を延ばしていく
         keepDisplayAwake(true)
