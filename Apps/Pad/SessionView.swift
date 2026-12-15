@@ -69,8 +69,10 @@ struct SessionView: View {
     private func connectingView(_ title: String) -> some View {
         VStack(spacing: 10) {
             ProgressView(title)
-            if session.isUnreachable {
-                Text("Mac に接続できません。Mac がスリープしていないか、Mac で PadBridge Host が起動しているかを確認してください。")
+            if session.isHostBusy || session.isUnreachable {
+                Text(session.isHostBusy
+                    ? "別の端末が接続中です。その端末で PadBridge を切断すると、接続できます。"
+                    : "Mac に接続できません。Mac がスリープしていないか、Mac で PadBridge Host が起動しているかを確認してください。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

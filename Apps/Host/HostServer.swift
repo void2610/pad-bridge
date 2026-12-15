@@ -521,7 +521,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         case .key:
             // 押したキーは記録に残さない (パスワードも入力するため)
             inputQueue.async { [injector] in injector.handle(message) }
-        case .hello, .welcome, .hostStatus, .voiceInputState, .displays, .macInputMode, .acknowledgeVideoFrames, .videoFrameReceived, .videoQuality, .videoStats, .macScreenLocked, .microphoneRelayHello, .microphoneRelay, .microphoneRelayReady, .microphoneRelayStatus, .microphoneRelayFinish, .microphoneRelayFinished:
+        case .hello, .welcome, .hostBusy, .hostStatus, .voiceInputState, .displays, .macInputMode, .acknowledgeVideoFrames, .videoFrameReceived, .videoQuality, .videoStats, .macScreenLocked, .microphoneRelayHello, .microphoneRelay, .microphoneRelayReady, .microphoneRelayStatus, .microphoneRelayFinish, .microphoneRelayFinished:
             break
         }
     }
@@ -597,7 +597,11 @@ nonisolated final class HostServer: @unchecked Sendable {
     private func beginSession(on channel: MessageChannel, deviceName: String) {
         // 別端末の再接続で、使用中の端末を切断しない。
         guard control == nil else {
-            if channel !== control { channel.cancel() }
+            guard channel !== control else { return }
+            // 拒否の理由が送信される前に TCP を閉じない。対応端末は受信後に閉じ、
+            // 旧クライアントは accept の期限で閉じられる。
+            pending[ObjectIdentifier(channel)] = channel
+            channel.send(.control(.hostBusy))
             return
         }
         control = channel

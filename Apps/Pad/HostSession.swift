@@ -30,6 +30,8 @@ final class HostSession {
     }
     /// 接続を試みてしばらくたっても接続できない。「接続中…」が続くだけで理由が分からないので、確認すべきことを通知する。
     private(set) var isUnreachable = false
+    private(set) var isHostBusy = false
+    private var busyNoticeExpiry: Task<Void, Never>?
     private var reachabilityTask: Task<Void, Never>?
     private(set) var hostStatus: HostStatus?
     private(set) var videoSize = CGSize.zero
@@ -365,6 +367,7 @@ final class HostSession {
         // 次に接続したセッションのマイクや「届かない」の表示に、前のセッションの予約が影響しないように
         microphoneStopTask?.cancel()
         reachabilityTask?.cancel()
+        busyNoticeExpiry?.cancel()
         replaceControl(with: nil)
         stopVideo()
         clearNotices()
@@ -483,7 +486,21 @@ final class HostSession {
         }
         guard case let .control(message) = message else { return }
         switch message {
+        case .hostBusy:
+            isHostBusy = true
+            busyNoticeExpiry?.cancel()
+            // 最大 5 秒間隔の再接続中も表示を維持する。ただし Host が見えなくなれば
+            // 古い「使用中」を残さず、通常の接続エラーに戻す。
+            busyNoticeExpiry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(12))
+                guard let self, !Task.isCancelled else { return }
+                isHostBusy = false
+            }
+            connectionLost()
         case let .welcome(_, status):
+            isHostBusy = false
+            busyNoticeExpiry?.cancel()
+            busyNoticeExpiry = nil
             // ロックされていれば、続けて Mac が通知する
             isMacScreenLocked = false
             if let commit = BuildCommit.current() {

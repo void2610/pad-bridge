@@ -74,6 +74,8 @@ public struct HostStatus: Codable, Sendable, Equatable {
 public enum ControlMessage: Codable, Sendable, Equatable {
     case hello(role: ConnectionRole, deviceName: String, maxVideoWidth: Int, maxVideoHeight: Int)
     case welcome(hostName: String, status: HostStatus)
+    /// Host が別の端末に操作用の接続を割り当て済み。
+    case hostBusy
     case hostStatus(HostStatus)
     case mouseMove(NormalizedPoint)
     case mouseButton(MouseButton, isDown: Bool, at: NormalizedPoint)

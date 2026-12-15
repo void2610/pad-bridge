@@ -27,6 +27,7 @@ struct WireMessageTests {
         .selectDisplay(id: 16),
         .moveFrontWindow(toDisplay: 15),
         .showDock,
+        .hostBusy,
         .releaseHeldInput,
         .microphoneRelayHello(token: "abc"),
         .microphoneRelay(isListening: true),
