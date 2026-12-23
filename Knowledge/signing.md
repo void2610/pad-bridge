@@ -36,7 +36,8 @@ Mac ごとに Xcode が証明書を作ると、古い証明書が失効し、失
 ## 見張り
 
 - `Scripts/check-signing.sh` が、キーチェーンの証明書と Host の署名の証明書の失効 (OCSP) と期限 (30 日前から)、PadBridge のプロファイルの期限を見て、問題があれば通知を出す。
-- `Config/LaunchAgent.check-signing.plist` を `~/Library/LaunchAgents/dev.void2610.padbridge.check-signing.plist` として両 Mac に入れ、毎日実行する。ログは `~/Library/Logs/padbridge-check-signing.log`。
+- 両 Mac で、`Scripts/check-signing.sh` を `~/.local/share/padbridge/check-signing.sh` に、`Config/LaunchAgent.check-signing.plist` を `~/Library/LaunchAgents/dev.void2610.padbridge.check-signing.plist` に写し、毎日実行する。ログは `~/Library/Logs/padbridge-check-signing.log`。スクリプトを変えたら写し直す。
+- リポジトリの中のスクリプトを直接は指さない。launchd から動かす bash は、Mac によっては「書類」フォルダを読めず、終了コード 126 (Operation not permitted) で毎回失敗する。
 
 ## してはいけないこと
 

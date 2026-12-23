@@ -7,7 +7,8 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/bin/bash</string>
-		<string>/Users/shuya/Documents/GitHub/pad-bridge/Scripts/check-signing.sh</string>
+		<!-- launchd から動かす bash は「書類」フォルダを読めないことがあるので、リポジトリの外に写したものを指す -->
+		<string>/Users/shuya/.local/share/padbridge/check-signing.sh</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
