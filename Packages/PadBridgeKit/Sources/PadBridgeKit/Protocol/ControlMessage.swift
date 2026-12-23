@@ -76,6 +76,10 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case welcome(hostName: String, status: HostStatus)
     /// Host が別の端末に操作用の接続を割り当て済み。
     case hostBusy
+    /// 接続中の端末の名前。これを知らない版は読み飛ばして `hostBusy` だけを受け取るので、`hostBusy` の直前に送る。
+    case hostBusyBy(deviceName: String)
+    /// ユーザーが「この端末に切り替える」を押したときだけ、`hello` の代わりに送る。
+    case takeOver(deviceName: String)
     case hostStatus(HostStatus)
     case mouseMove(NormalizedPoint)
     case mouseButton(MouseButton, isDown: Bool, at: NormalizedPoint)

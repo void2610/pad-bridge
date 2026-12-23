@@ -28,6 +28,7 @@ nonisolated final class HostServer: @unchecked Sendable {
     private var isServing = false
     private var pending: [ObjectIdentifier: MessageChannel] = [:]
     private var control: MessageChannel?
+    private var controlDeviceName: String?
     private var video: MessageChannel?
     private var streamer: ScreenStreamer?
     // 映像リクエストで受け取った、iPad が表示できる最大サイズ。ディスプレイ構成の変更でキャプチャを作り直すときにも使う
@@ -447,6 +448,11 @@ nonisolated final class HostServer: @unchecked Sendable {
             }
             return
         }
+        if case let .takeOver(deviceName) = message {
+            pending[ObjectIdentifier(channel)] = nil
+            beginSession(on: channel, deviceName: deviceName, takingOver: true)
+            return
+        }
         if case let .videoFrameReceived(presentationTimeMicros) = message {
             if channel === video {
                 streamer?.frameReceived(presentationTimeMicros: presentationTimeMicros)
@@ -521,7 +527,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         case .key:
             // 押したキーは記録に残さない (パスワードも入力するため)
             inputQueue.async { [injector] in injector.handle(message) }
-        case .hello, .welcome, .hostBusy, .hostStatus, .voiceInputState, .displays, .macInputMode, .acknowledgeVideoFrames, .videoFrameReceived, .videoQuality, .videoStats, .macScreenLocked, .microphoneRelayHello, .microphoneRelay, .microphoneRelayReady, .microphoneRelayStatus, .microphoneRelayFinish, .microphoneRelayFinished:
+        case .hello, .welcome, .hostBusy, .hostBusyBy, .takeOver, .hostStatus, .voiceInputState, .displays, .macInputMode, .acknowledgeVideoFrames, .videoFrameReceived, .videoQuality, .videoStats, .macScreenLocked, .microphoneRelayHello, .microphoneRelay, .microphoneRelayReady, .microphoneRelayStatus, .microphoneRelayFinish, .microphoneRelayFinished:
             break
         }
     }
@@ -594,17 +600,27 @@ nonisolated final class HostServer: @unchecked Sendable {
         }
     }
 
-    private func beginSession(on channel: MessageChannel, deviceName: String) {
-        // 別端末の再接続で、使用中の端末を切断しない。
-        guard control == nil else {
-            guard channel !== control else { return }
-            // 拒否の理由が送信される前に TCP を閉じない。対応端末は受信後に閉じ、
-            // 旧クライアントは accept の期限で閉じられる。
-            pending[ObjectIdentifier(channel)] = channel
-            channel.send(.control(.hostBusy))
-            return
+    private func beginSession(on channel: MessageChannel, deviceName: String, takingOver: Bool = false) {
+        if let current = control {
+            guard channel !== current else { return }
+            // 回線が変わった端末は、前の接続が切れたと Mac が気付く前につなぎ直してくる。自分の前の接続に締め出さない
+            let isReconnecting = PeerAddressPolicy.isSamePeer(current.connection.endpoint, channel.connection.endpoint)
+            // 別端末の再接続で、使用中の端末を切断しない。
+            guard takingOver || isReconnecting else {
+                // 拒否の理由が送信される前に TCP を閉じない。対応端末は受信後に閉じ、
+                // 旧クライアントは accept の期限で閉じられる。
+                pending[ObjectIdentifier(channel)] = channel
+                if let controlDeviceName {
+                    channel.send(.control(.hostBusyBy(deviceName: controlDeviceName)))
+                }
+                channel.send(.control(.hostBusy))
+                return
+            }
+            Self.logger.notice("\(takingOver ? "切り替えの要求" : "同じ端末の再接続", privacy: .public)により、前の接続を閉じる")
+            closeSession()
         }
         control = channel
+        controlDeviceName = deviceName
         isUsingPadMicrophone = false
         listeningRequest = nil
         videoFrameRate = PreferredFrameRate.normal
@@ -906,6 +922,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         Self.logger.notice("切断")
         control.cancel()
         self.control = nil
+        controlDeviceName = nil
         // 押し直しやヘルパーアプリの応答を待っているリクエストが、切断後に Typeless を開始しないようにする
         voiceInputRequests.cancelAll()
         onShownDisplayChange(nil)

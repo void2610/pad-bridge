@@ -71,16 +71,27 @@ struct SessionView: View {
             ProgressView(title)
             if session.isHostBusy || session.isUnreachable {
                 Text(session.isHostBusy
-                    ? "別の端末が接続中です。その端末で PadBridge を切断すると、接続できます。"
+                    ? busyMessage
                     : "Mac に接続できません。Mac がスリープしていないか、Mac で PadBridge Host が起動しているかを確認してください。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 360)
+                if session.isHostBusy, session.busyDeviceName != nil {
+                    Button("この端末に切り替える") { session.takeOver() }
+                        .buttonStyle(.borderedProminent)
+                }
             }
         }
         .padding()
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var busyMessage: String {
+        guard let name = session.busyDeviceName else {
+            return "別の端末が接続中です。その端末で PadBridge を切断すると、接続できます。"
+        }
+        return "\(name) が接続中です。\n切り替えると、\(name) は切断されます。"
     }
 
     private var permissionNotice: String? {

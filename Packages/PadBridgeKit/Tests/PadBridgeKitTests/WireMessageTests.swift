@@ -28,6 +28,8 @@ struct WireMessageTests {
         .moveFrontWindow(toDisplay: 15),
         .showDock,
         .hostBusy,
+        .hostBusyBy(deviceName: "iPad"),
+        .takeOver(deviceName: "iPhone"),
         .releaseHeldInput,
         .microphoneRelayHello(token: "abc"),
         .microphoneRelay(isListening: true),

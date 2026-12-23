@@ -31,6 +31,8 @@ final class HostSession {
     /// 接続を試みてしばらくたっても接続できない。「接続中…」が続くだけで理由が分からないので、確認すべきことを通知する。
     private(set) var isUnreachable = false
     private(set) var isHostBusy = false
+    /// Mac に接続中の端末の名前。届いていれば、この端末に切り替えられる。
+    private(set) var busyDeviceName: String?
     private var busyNoticeExpiry: Task<Void, Never>?
     private var reachabilityTask: Task<Void, Never>?
     private(set) var hostStatus: HostStatus?
@@ -87,6 +89,7 @@ final class HostSession {
     private var video: MessageChannel?
     private var isClosed = false
     private var isForeground = true
+    private var isWaitingForForeground = false
     // iPad から開始した音声入力か。バックグラウンドに移るときに、Mac で直接開始した音声入力まで止めないために保持する
     private var isVoiceInputStartedHere = false
     private let microphone = MicrophoneStreamer()
@@ -376,13 +379,27 @@ final class HostSession {
         BackgroundAudio.shared.stop()
     }
 
+    /// 「この端末に切り替える」を押した。Mac は接続中の端末を切断し、この端末とつなぐ。
+    func takeOver() {
+        guard !isClosed else { return }
+        retryTask?.cancel()
+        retryTask = nil
+        connectControl(takingOver: true)
+    }
+
     /// バックグラウンドに移っている間は操作用の接続だけ保ち、映像は止めてバッテリーと通信量を抑える。
     func setForeground(_ isForeground: Bool) {
         self.isForeground = isForeground
         if playsMacAudio {
             updateMacAudio()
         }
-        if isForeground {
+        if isForeground, isWaitingForForeground {
+            isWaitingForForeground = false
+            BackgroundAudio.shared.start()
+            watchReachability()
+            retryDelay = .milliseconds(500)
+            connectControl()
+        } else if isForeground {
             // バックグラウンドにいる間に無音の再生が止まっていたら再生し直す。止まったままだと、次にバックグラウンドに移ったときに iPadOS に停止されて接続が切れる
             BackgroundAudio.shared.resumeIfNeeded()
             startVideoIfNeeded()
@@ -405,14 +422,14 @@ final class HostSession {
 
     // MARK: - 操作用の接続
 
-    private func connectControl() {
+    private func connectControl(takingOver: Bool = false) {
         let channel = MessageChannel(connection: NWConnection(to: host.endpoint, using: .padBridge()), queue: .main)
         replaceControl(with: channel)
         channel.start(
             onStateChange: { [weak self, weak channel] state in
                 MainActor.assumeIsolated {
                     guard let self, let channel, channel === self.control else { return }
-                    self.controlStateChanged(state)
+                    self.controlStateChanged(state, takingOver: takingOver)
                 }
             },
             onMessage: { [weak self, weak channel] message in
@@ -431,10 +448,11 @@ final class HostSession {
         old?.cancel()
     }
 
-    private func controlStateChanged(_ state: NWConnection.State) {
+    private func controlStateChanged(_ state: NWConnection.State, takingOver: Bool) {
         switch state {
         case .ready:
-            send(.hello(role: .control, deviceName: UIDevice.current.name, maxVideoWidth: 0, maxVideoHeight: 0))
+            let deviceName = UIDevice.current.name
+            send(takingOver ? .takeOver(deviceName: deviceName) : .hello(role: .control, deviceName: deviceName, maxVideoWidth: 0, maxVideoHeight: 0))
         case let .waiting(error), let .failed(error):
             Self.logger.info("接続できない: \(error, privacy: .public)")
             connectionLost()
@@ -447,6 +465,29 @@ final class HostSession {
 
     private func connectionLost() {
         guard !isClosed, retryTask == nil else { return }
+        dropConnection()
+        let delay = retryDelay
+        retryDelay = min(retryDelay * 2, .seconds(5))
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            retryTask = nil
+            connectControl()
+        }
+    }
+
+    /// バックグラウンドにいる間に接続を手放した。フォアグラウンドに戻るまで再接続しない。
+    private func waitForForeground() {
+        isWaitingForForeground = true
+        dropConnection()
+        // アプリを動かし続けるための再生なので、保つ接続が無い間は要らない
+        BackgroundAudio.shared.stop()
+        // 戻った直後に、離れていた間の時間で「接続できません」を表示しない
+        reachabilityTask?.cancel()
+        isUnreachable = false
+    }
+
+    private func dropConnection() {
         // 接続が切れた時点で Mac 側は iPad が開始した音声入力を停止する。再接続したら Mac から実際の状態が届く
         isVoiceInputActive = false
         isVoiceInputStartedHere = false
@@ -458,14 +499,6 @@ final class HostSession {
         replaceControl(with: nil)
         stopVideo()
         phase = .reconnecting
-        let delay = retryDelay
-        retryDelay = min(retryDelay * 2, .seconds(5))
-        retryTask = Task { [weak self] in
-            try? await Task.sleep(for: delay)
-            guard let self, !Task.isCancelled else { return }
-            retryTask = nil
-            connectControl()
-        }
     }
 
     private func handleControl(_ message: WireMessage) {
@@ -486,7 +519,14 @@ final class HostSession {
         }
         guard case let .control(message) = message else { return }
         switch message {
+        case let .hostBusyBy(deviceName):
+            busyDeviceName = deviceName
         case .hostBusy:
+            // 使っていない端末が再接続を試し続けると、使用中の端末の回線が切れた隙に接続を奪う
+            guard isForeground else {
+                waitForForeground()
+                break
+            }
             isHostBusy = true
             busyNoticeExpiry?.cancel()
             // 最大 5 秒間隔の再接続中も表示を維持する。ただし Host が見えなくなれば
@@ -495,10 +535,12 @@ final class HostSession {
                 try? await Task.sleep(for: .seconds(12))
                 guard let self, !Task.isCancelled else { return }
                 isHostBusy = false
+                busyDeviceName = nil
             }
             connectionLost()
         case let .welcome(_, status):
             isHostBusy = false
+            busyDeviceName = nil
             busyNoticeExpiry?.cancel()
             busyNoticeExpiry = nil
             // ロックされていれば、続けて Mac が通知する
