@@ -7,7 +7,7 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/bin/bash</string>
-		<string>/Users/shuya/Documents/GitHub/ipad-work/Scripts/check-signing.sh</string>
+		<string>/Users/shuya/Documents/GitHub/pad-bridge/Scripts/check-signing.sh</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

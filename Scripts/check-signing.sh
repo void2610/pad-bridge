@@ -76,7 +76,7 @@ if [ -d "$profile_dir" ]; then
 fi
 
 # インストール済み Host の署名の証明書
-for app in "/Applications/PadBridge Host.app" ~/Documents/GitHub/ipad-work/build/DerivedData/Build/Products/Debug/"PadBridge Host.app"; do
+for app in "/Applications/PadBridge Host.app" ~/Documents/GitHub/pad-bridge/build/DerivedData/Build/Products/Debug/"PadBridge Host.app"; do
     [ -d "$app" ] || continue
     rm -rf "$work/leaf" && mkdir -p "$work/leaf"
     (cd "$work/leaf" && codesign -d --extract-certificates "$app" >/dev/null 2>&1)
