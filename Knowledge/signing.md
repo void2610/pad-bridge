@@ -23,6 +23,7 @@ Mac ごとに Xcode が証明書を作ると、古い証明書が失効し、失
 
 ## 確認のしかた
 
+- 署名するビルド (`just build-host`・`just build-pad`) は、Mac の画面にログインしたセッションのターミナルから実行する。ssh で入ったシェルからは証明書が 1 つも見えず (`0 valid identities found`)、証明書が正常でも `No signing certificate` で失敗する。
 - 証明書は期限ではなく失効を見る。`security find-identity -v` は失効を見ず、失効した証明書も valid と出す (2026-12-02 に m1server で失効済みの 5 枚が valid と出た)。
 - 失効は OCSP で見る: 証明書を PEM で書き出して `security verify-cert -c <pem> -p codeSign -R online`。`CSSMERR_TP_CERT_REVOKED` が失効。
 - アプリ側は `spctl -a -vvv -t exec <app>` で同じ失効が出る。開発署名のアプリは公証されていないため `rejected` と出るのが通常で、失効とは別。
