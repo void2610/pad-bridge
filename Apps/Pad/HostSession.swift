@@ -538,6 +538,12 @@ final class HostSession {
                 busyDeviceName = nil
             }
             connectionLost()
+        case .sessionIdleTimeout:
+            if isForeground {
+                connectionLost()
+            } else {
+                waitForForeground()
+            }
         case let .welcome(_, status):
             isHostBusy = false
             busyDeviceName = nil

@@ -80,6 +80,8 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case hostBusyBy(deviceName: String)
     /// ユーザーが「この端末に切り替える」を押したときだけ、`hello` の代わりに送る。
     case takeOver(deviceName: String)
+    /// 使われないまま時間がたったので、Host が接続を切る。バックグラウンドの端末は、これを受け取ったらフォアグラウンドに戻るまで再接続しない。
+    case sessionIdleTimeout
     case hostStatus(HostStatus)
     case mouseMove(NormalizedPoint)
     case mouseButton(MouseButton, isDown: Bool, at: NormalizedPoint)

@@ -30,6 +30,7 @@ struct WireMessageTests {
         .hostBusy,
         .hostBusyBy(deviceName: "iPad"),
         .takeOver(deviceName: "iPhone"),
+        .sessionIdleTimeout,
         .releaseHeldInput,
         .microphoneRelayHello(token: "abc"),
         .microphoneRelay(isListening: true),

@@ -27,9 +27,18 @@ nonisolated final class HostServer: @unchecked Sendable {
     // start から stop までの間か。停止後にリスナーを再作成しない
     private var isServing = false
     private var pending: [ObjectIdentifier: MessageChannel] = [:]
-    private var control: MessageChannel?
+    private var control: MessageChannel? {
+        didSet { restartIdleTimer() }
+    }
+
     private var controlDeviceName: String?
-    private var video: MessageChannel?
+    private var video: MessageChannel? {
+        didSet { restartIdleTimer() }
+    }
+
+    // バックグラウンドに置いたままの端末が、ほかの端末を締め出し続けないようにする
+    private static let idleTimeout: TimeInterval = 15 * 60
+    private var idleRelease: DispatchWorkItem?
     private var streamer: ScreenStreamer?
     // 映像リクエストで受け取った、iPad が表示できる最大サイズ。ディスプレイ構成の変更でキャプチャを作り直すときにも使う
     private var videoMaxSize = (width: 0, height: 0)
@@ -460,6 +469,9 @@ nonisolated final class HostServer: @unchecked Sendable {
             return
         }
         guard channel === control else { return }
+        if video == nil {
+            restartIdleTimer()
+        }
         switch message {
         case .requestKeyFrame:
             streamer?.requestKeyFrame()
@@ -527,7 +539,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         case .key:
             // 押したキーは記録に残さない (パスワードも入力するため)
             inputQueue.async { [injector] in injector.handle(message) }
-        case .hello, .welcome, .hostBusy, .hostBusyBy, .takeOver, .hostStatus, .voiceInputState, .displays, .macInputMode, .acknowledgeVideoFrames, .videoFrameReceived, .videoQuality, .videoStats, .macScreenLocked, .microphoneRelayHello, .microphoneRelay, .microphoneRelayReady, .microphoneRelayStatus, .microphoneRelayFinish, .microphoneRelayFinished:
+        case .hello, .welcome, .hostBusy, .hostBusyBy, .takeOver, .sessionIdleTimeout, .hostStatus, .voiceInputState, .displays, .macInputMode, .acknowledgeVideoFrames, .videoFrameReceived, .videoQuality, .videoStats, .macScreenLocked, .microphoneRelayHello, .microphoneRelay, .microphoneRelayReady, .microphoneRelayStatus, .microphoneRelayFinish, .microphoneRelayFinished:
             break
         }
     }
@@ -933,6 +945,27 @@ nonisolated final class HostServer: @unchecked Sendable {
         scheduleMicrophoneStop(after: 60)
         inputQueue.async { [injector] in injector.releaseAll() }
         onClientChange(nil)
+    }
+
+    /// 端末がフォアグラウンドにいる間は映像を送っているので、映像が無いまま操作も届かない時間だけを数える。
+    private func restartIdleTimer() {
+        idleRelease?.cancel()
+        idleRelease = nil
+        guard control != nil, video == nil else { return }
+        let release = DispatchWorkItem { [weak self] in self?.releaseIdleSession() }
+        idleRelease = release
+        queue.asyncAfter(deadline: .now() + Self.idleTimeout, execute: release)
+    }
+
+    private func releaseIdleSession() {
+        guard let control else { return }
+        Self.logger.notice("\(Int(Self.idleTimeout / 60)) 分使われていないので、接続を手放す")
+        control.send(.control(.sessionIdleTimeout))
+        // 理由が送信される前に TCP を閉じない
+        queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.control === control else { return }
+            closeSession()
+        }
     }
 
     private func keepDisplayAwake(_ isAwake: Bool) {

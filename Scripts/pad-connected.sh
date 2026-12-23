@@ -5,7 +5,7 @@ pids=("$@")
 [ ${#pids[@]} -eq 0 ] && pids=($(pgrep -x "PadBridge Host"))
 for pid in "${pids[@]}"; do
     # Network.framework が受け付けた接続は lsof に TCP として表示されないことがあり、22:05 から接続していた iPad を見落として更新してしまった。Host のログの接続と切断の記録で判定する
-    # バックグラウンドの iPad は何日も接続したままでいられるので、固定の期間ではなく Host の起動時刻からログを読む (終了したプロセスを渡したときは直近 24 時間)
+    # 映像を見ている iPad は何時間でも接続したままなので、固定の期間ではなく Host の起動時刻からログを読む (終了したプロセスを渡したときは直近 24 時間)
     started=$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//')
     if [ -n "$started" ]; then
         range=(--start "$(date -j -f "%a %b %d %T %Y" "$started" "+%Y-%m-%d %H:%M:%S")")
