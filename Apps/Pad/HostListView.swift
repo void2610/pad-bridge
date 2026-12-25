@@ -42,7 +42,7 @@ struct HostListView: View {
                         Label("アドレスを追加", systemImage: "plus")
                     }
                 } header: {
-                    Text("アドレスで接続する接続先")
+                    Text("アドレスで追加した接続先")
                 } footer: {
                     Text("Tailscale など、別のネットワークにある Mac や Windows PC に接続します。Tailscale の端末名 (MagicDNS) か 100.x.y.z のアドレスを入力してください。ポートが既定の 39610 と違う場合は「アドレス:ポート」の形で入力してください。")
                 }

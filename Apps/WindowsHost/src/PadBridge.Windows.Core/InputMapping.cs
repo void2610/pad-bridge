@@ -209,15 +209,18 @@ public sealed class ClickSnapper
     public (double X, double Y) RegisterDown(
         MouseButton button, double x, double y, double time, double interval, double maxDistance)
     {
-        if (_last is { } last && last.Button == button && time - last.Time <= interval
-            && Math.Sqrt((x - last.X) * (x - last.X) + (y - last.Y) * (y - last.Y)) <= maxDistance)
-        {
-            _last = (button, last.X, last.Y, time);
-            return (last.X, last.Y);
-        }
-        _last = (button, x, y, time);
-        return (x, y);
+        var result = PreviewDown(button, x, y, time, interval, maxDistance);
+        _last = (button, result.X, result.Y, time);
+        return result;
     }
+
+    /// 記録せずに、位置合わせの結果だけを返す。判定で止めた押下を次の合わせ先にしないため。
+    public (double X, double Y) PreviewDown(
+        MouseButton button, double x, double y, double time, double interval, double maxDistance) =>
+        _last is { } last && last.Button == button && time - last.Time <= interval
+            && Math.Sqrt((x - last.X) * (x - last.X) + (y - last.Y) * (y - last.Y)) <= maxDistance
+            ? (last.X, last.Y)
+            : (x, y);
 }
 
 /// insertText の送り方。改行は Unicode の文字として送っても多くのアプリで改行にならないので、

@@ -632,6 +632,13 @@ sealed class Tests
         snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 32);
         Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 504, 270, 0.2, 0.5, 32),
             "拡大率を反映した距離で合わせる");
+        // 見込みは記録しない (判定で止めた押下を次の合わせ先にしない)
+        snapper = new ClickSnapper();
+        snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 16);
+        Equal((480.0, 270.0), snapper.PreviewDown(MouseButton.Left, 489, 277, 0.3, 0.5, 16),
+            "見込みでは合わせる");
+        Equal((489.0, 277.0), snapper.PreviewDown(MouseButton.Left, 489, 277, 0.8, 0.5, 16),
+            "見込みでは時刻を更新しない");
     }
 
     private void InputSafetyGates()
@@ -660,6 +667,11 @@ sealed class Tests
         Check(SystemKeys.IsSystemKey(0x0F, KeyModifiers.Command), "Win+L");
         Check(SystemKeys.IsSystemKey(0x2B, KeyModifiers.Option), "Alt+Tab");
         Check(SystemKeys.IsSystemKey(0x29, KeyModifiers.Control), "Ctrl+Esc");
+        Check(SystemKeys.IsSystemKey(0x46, KeyModifiers.None), "Print Screen");
+        Check(SystemKeys.IsSystemKey(0x46, KeyModifiers.Option), "Alt+Print Screen");
+        Check(SystemKeys.IsSystemKey(0x2C, KeyModifiers.Option), "Alt+Space");
+        Check(!SystemKeys.IsSystemKey(0x2C, KeyModifiers.None), "Space 自体は通常のキー");
+        Check(!SystemKeys.IsSystemKey(0x2C, KeyModifiers.Control), "Ctrl+Space は通常のキー");
         Check(!SystemKeys.IsSystemKey(0x06, KeyModifiers.Control), "Ctrl+C は通常のキー");
         Check(!SystemKeys.IsSystemKey(0xE2, KeyModifiers.Option), "Alt 自体は通常のキー");
         Check(!SystemKeys.IsSystemKey(0x2B, KeyModifiers.None), "Tab 自体は通常のキー");
@@ -685,6 +697,24 @@ sealed class Tests
         Equal(InputGateVerdict.Stop,
             gate.Evaluate(false, true, new InputGateContext(100, true, 200)),
             "一番上が別のプロセスなら止める");
+
+        // IME の配列切り替えを待ったあとの再判定: 前面が変わっていたら止める
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(false, false, new InputGateContext(100, null, null)),
+            "待つ前は対象が前面");
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, false, new InputGateContext(200, null, null)),
+            "待つ間に前面が変わったら止める");
+
+        // ダブルクリックの位置合わせ後の再判定: 合わせた位置が外なら止める
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(false, true, new InputGateContext(100, true, 100)),
+            "合わせる前の位置は対象の中");
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, true, new InputGateContext(100, false, 100)),
+            "合わせた後の位置が外なら止める");
 
         // ログの整形: ボタン・位置・仮想キー・スキャンコード・修飾キーが分かる
         var keyLog = InputLog.Key(0x06, isDown: true, KeyModifiers.Control);

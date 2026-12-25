@@ -85,7 +85,7 @@ public struct AppSwitcher: Sendable {
     }
 }
 
-/// Mac で合成する/// Mac で合成するキーイベント 1 つ分。修飾キーは押下ではなく修飾状態の変化として送らないと、アプリが Command などを認識しない。
+/// Mac で合成するキーイベント 1 つ分。修飾キーは押下ではなく修飾状態の変化として送らないと、アプリが Command などを認識しない。
 public struct MacKeyEvent: Equatable, Sendable {
     public var keyCode: UInt16
     public var isDown: Bool

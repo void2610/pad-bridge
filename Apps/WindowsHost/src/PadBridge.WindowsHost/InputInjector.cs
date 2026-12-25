@@ -269,20 +269,31 @@ public sealed class InputInjector
         {
             return;
         }
-        _location = location;
         if (isDown)
         {
-            _pressedButtons.Add(button);
             // 指のタップのずれでダブルクリックにならないよう、時間内・16pt 相当以内の
             // 2 回目は 1 回目と同じ位置で押す (Mac 版の ClickCounter と同じ考え)。
             // 離すときは実際の位置のまま送る。近い位置で離す短いドラッグを無かったことにしないため
-            _location = _clickSnapper.RegisterDown(button, _location.X, _location.Y,
-                Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency,
-                NativeMethods.GetDoubleClickTime() / 1000.0,
-                16 * (_display?.Scale ?? 1));
+            var time = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+            var interval = NativeMethods.GetDoubleClickTime() / 1000.0;
+            var maxDistance = 16 * (_display?.Scale ?? 1);
+            var snapped = _clickSnapper.PreviewDown(button, location.X, location.Y,
+                time, interval, maxDistance);
+            // 位置合わせで送る位置が変わったら、変わった後の位置でも判定してから送る
+            if (snapped != location
+                && !PassesGate(isSystemKey: false, needsPoint: true, snapped,
+                    $"マウス {(button == MouseButton.Left ? "左" : "右")}ボタン"
+                    + $" 押下 位置=({snapped.X:F0},{snapped.Y:F0})"))
+            {
+                return;
+            }
+            _location = _clickSnapper.RegisterDown(button, location.X, location.Y,
+                time, interval, maxDistance);
+            _pressedButtons.Add(button);
         }
         else
         {
+            _location = location;
             _pressedButtons.Remove(button);
         }
         if (_safety.LogOnly)
@@ -623,27 +634,45 @@ public sealed class InputInjector
             KnownImeOpen = open;
             return;
         }
+        var description = open ? "かな (IME を入)" : "英数 (IME を切)";
         var foreground = NativeMethods.GetForegroundWindow();
         if (open && foreground != IntPtr.Zero && !IsJapaneseLayout(foreground))
         {
-            RequestJapaneseLayout(foreground);
+            if (!RequestJapaneseLayout(foreground, description))
+            {
+                return;
+            }
             // 配列が切り替わる前に VK_IME_ON を送ると効かないので、少し待つ
             for (var i = 0; i < 30 && !IsJapaneseLayout(foreground); i++)
             {
                 Thread.Sleep(10);
             }
         }
+        // 待つ間に前面が変わりうるので、キーを送る直前にもう一度判定する
+        if (!PassesGate(isSystemKey: false, needsPoint: false, null, description))
+        {
+            return;
+        }
+        foreground = NativeMethods.GetForegroundWindow();
         var virtualKey = open ? 0x16 : 0x1A; // VK_IME_ON / VK_IME_OFF
         Send(
         [
             KeyboardInput(virtualKey, 0, isDown: true),
             KeyboardInput(virtualKey, 0, isDown: false),
         ]);
-        if (foreground != IntPtr.Zero
-            && ImeControl(foreground, NativeMethods.ImcGetOpenStatus, 0) is { } current
-            && (current != 0) != open)
+        if (foreground != IntPtr.Zero)
         {
-            ImeControl(foreground, NativeMethods.ImcSetOpenStatus, open ? 1 : 0);
+            // WM_IME_CONTROL を送る直前にもう一度判定する
+            if (!PassesGate(isSystemKey: false, needsPoint: false, null, description))
+            {
+                return;
+            }
+            if (ImeControl(foreground, NativeMethods.ImcGetOpenStatus, 0) is { } current
+                && (current != 0) != open
+                && PassesGate(isSystemKey: false, needsPoint: false, null, description))
+            {
+                ImeControl(foreground, NativeMethods.ImcSetOpenStatus, open ? 1 : 0);
+            }
         }
         KnownImeOpen = open;
         Log.Write($"IME を{(open ? "入" : "切")}にしました");
@@ -655,12 +684,13 @@ public sealed class InputInjector
         return ((int)NativeMethods.GetKeyboardLayout(threadId) & 0xFFFF) == 0x0411;
     }
 
-    private static void RequestJapaneseLayout(IntPtr window)
+    /// 判定で止めたら false。日本語配列が無ければ、今までどおり何もせず true。
+    private bool RequestJapaneseLayout(IntPtr window, string description)
     {
         var count = NativeMethods.GetKeyboardLayoutList(0, []);
         if (count <= 0)
         {
-            return;
+            return true;
         }
         var layouts = new IntPtr[count];
         NativeMethods.GetKeyboardLayoutList(count, layouts);
@@ -668,11 +698,17 @@ public sealed class InputInjector
         {
             if (((int)layout & 0xFFFF) == 0x0411)
             {
+                // PostMessage を送る直前にもう一度判定する
+                if (!PassesGate(isSystemKey: false, needsPoint: false, null, description))
+                {
+                    return false;
+                }
                 NativeMethods.PostMessage(window, NativeMethods.WmInputLangChangeRequest,
                     IntPtr.Zero, layout);
-                return;
+                return true;
             }
         }
+        return true;
     }
 
     /// 既定の IME ウィンドウへの WM_IME_CONTROL。相手が固まっていても止まらないよう時間切れ付き。

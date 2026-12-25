@@ -99,7 +99,7 @@ public sealed class HostServer : IDisposable
             ? [$"127.0.0.1:{port}"]
             : ReachableAddresses.Endpoints(LocalAddresses.ReadReachable(), port);
 
-    /// 実際に待ち受けているポート    /// 実際に待ち受けているポート。待ち受けていない間は null。
+    /// 実際に待ち受けているポート。待ち受けていない間は null。
     /// Bonjour にはこのポートを登録する (待ち受けに成功してから)。
     public int? ListeningPort
     {

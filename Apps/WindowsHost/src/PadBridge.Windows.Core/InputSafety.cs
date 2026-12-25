@@ -19,8 +19,13 @@ public static class SystemKeys
         {
             return true;
         }
-        // Alt+Tab・Alt+Esc・Alt+F4、Ctrl+Esc・Ctrl+Shift+Esc
-        if (effectiveModifiers.HasFlag(KeyModifiers.Option) && usage is 0x2B or 0x29 or 0x3D)
+        // Print Screen は画面全体を写すので、修飾キーによらず渡さない
+        if (usage == 0x46)
+        {
+            return true;
+        }
+        // Alt+Tab・Alt+Esc・Alt+F4・Alt+Space、Ctrl+Esc・Ctrl+Shift+Esc
+        if (effectiveModifiers.HasFlag(KeyModifiers.Option) && usage is 0x2B or 0x29 or 0x3D or 0x2C)
         {
             return true;
         }
