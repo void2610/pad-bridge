@@ -57,3 +57,7 @@ xcodebuild -exportArchive -archivePath "$out/PadBridge.xcarchive" \
 - 処理完了後、既存の内部テスターグループで対象ビルドが配信可能になっていることを確認する。iPad と iPhone の TestFlight で同じビルド番号が表示されればインストールできる。
 - 接続プロトコルに変更があるときは、同じコミットの Mac 版も `just deploy-host` で更新する。接続中・音声入力中は通常のデプロイ手順が更新を止めるので、操作が終わってから実行する。
 - 2026-12-15 の `42d1652` では Apple への内部テスト用アップロードを確認した。「別の端末が接続中です」の表示には、この変更以降の Mac 版と iPad・iPhone 版の両方が必要。
+
+## 輸出コンプライアンスの申告
+
+Apps/Pad/Info.plist の ITSAppUsesNonExemptEncryption = false は、独自の暗号や暗号ライブラリを使っていないことの申告。通信は NWParameters(tls: nil) の平文 TCP で、暗号化はしていない。この申告が無いと、アップロードに成功しても輸出コンプライアンスの回答待ちで止まり、TestFlight にビルドが出ないことがある。暗号を使うようになったら、この値をそのままにせず申告を見直す。
