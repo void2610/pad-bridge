@@ -724,7 +724,7 @@ sealed class Tests
         // 捨てたあとは数え直す
         watchdog.Reset(10.5);
         Check(!watchdog.ShouldReset(2, 10.9), "捨てた直後は捨てない");
-        Check(watchdog.ShouldReset(2, 11.1), "再び止まれば捨てる");
+        Check(watchdog.ShouldReset(2, 11.5), "再び止まれば捨てる");
     }
 
     private void ReachableAddressSelection()

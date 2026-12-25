@@ -302,7 +302,7 @@ public sealed class InputInjector
             | NativeMethods.MouseEventVirtualDesk | flags, x, y, 0);
     }
 
-    private void Scroll    private void Scroll(double dx, double dy)
+    private void Scroll(double dx, double dy)
     {
         var bounds = DisplayBounds;
         // スクロール前にカーソルは移動しない (現在位置で効く)
@@ -393,7 +393,7 @@ public sealed class InputInjector
         UpdateKeyRepeat(usage, isDown, effective);
     }
 
-    private void SendKeyUsage    private void SendKeyUsage(int usage, bool isDown)
+    private void SendKeyUsage(int usage, bool isDown)
     {
         if (KeyMapping.ForHidUsage(usage) is not { } key)
         {
