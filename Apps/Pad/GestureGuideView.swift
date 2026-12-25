@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// iPad での操作と、それに対応する Mac での動作の一覧。「…」から開く。
+/// iPad での操作と、それに対応する接続先での動作の一覧。「…」から開く。
 struct GestureGuideView: View {
     @Environment(\.dismiss) private var dismiss
+    var isWindows = false
 
     private struct Item: Identifiable {
         let gesture: String
@@ -10,7 +11,9 @@ struct GestureGuideView: View {
         var id: String { gesture }
     }
 
-    private static let sections: [(title: String, items: [Item])] = [
+    private var sections: [(title: String, items: [Item])] { isWindows ? Self.windowsSections : Self.macSections }
+
+    private static let macSections: [(title: String, items: [Item])] = [
         ("指", [
             Item(gesture: "1 本指でタップ", action: "クリック (続けてタップするとダブルクリック)"),
             Item(gesture: "1 本指でスワイプ・2 本指で動かす", action: "スクロール (指を離すと止まる)"),
@@ -50,10 +53,47 @@ struct GestureGuideView: View {
         ]),
     ]
 
+    private static let windowsSections: [(title: String, items: [Item])] = [
+        ("指", [
+            Item(gesture: "1 本指でタップ", action: "クリック (続けてタップするとダブルクリック)"),
+            Item(gesture: "1 本指でスワイプ・2 本指で動かす", action: "スクロール (指を離すと止まる)"),
+            Item(gesture: "長押ししてから動かす", action: "ドラッグ"),
+            Item(gesture: "長押しして離す・2 本指で短くタップ", action: "右クリック"),
+            Item(gesture: "2 本指で広げる・縮める", action: "iPad の上で拡大・縮小 (5 倍まで。縮めきると等倍)"),
+            Item(gesture: "3 本指で左右にスワイプ", action: "仮想デスクトップの切り替え (左へスワイプすると右のデスクトップへ)"),
+            Item(gesture: "3 本指で上へスワイプ", action: "タスクビュー (Win+Tab)"),
+            Item(gesture: "3 本指で下へスワイプ", action: "デスクトップの表示 (Win+D)"),
+            Item(gesture: "画面の下端から上へスワイプ", action: "スタートメニューを開く"),
+        ]),
+        ("トラックパッド・マウス・Apple Pencil", [
+            Item(gesture: "クリック", action: "そのままクリック (副ボタンは右クリック)"),
+            Item(gesture: "Apple Pencil で触れる・触れたまま動かす", action: "クリック・そのままドラッグ"),
+            Item(gesture: "ホバー", action: "カーソル移動"),
+        ]),
+        ("キーボード", [
+            Item(gesture: "ハードウェアキーボード", action: "そのままキー入力 (長押しでキーリピート。⌘ は Ctrl として送るので、⌘C・⌘V・⌘Z がそのまま使える)"),
+            Item(gesture: "キーボード上部のバーの Ctrl・Alt・Win・Shift", action: "次の 1 回だけ有効。2 回続けて押すとロック"),
+            Item(gesture: "キーボード上部のバーの英数・かな", action: "IME の切・入を切り替える。現在の状態が青く表示される"),
+            Item(gesture: "キーボード上部のバーのペースト", action: "iPad でコピーしたテキストを PC の入力欄に貼り付ける"),
+        ]),
+        ("操作パネル", [
+            Item(gesture: "Enter", action: "PC の Enter キー"),
+            Item(gesture: "アプリ切替", action: "Alt+Tab。タップごとに次のアプリへ進み、1 秒で確定"),
+            Item(gesture: "パネルをドラッグ", action: "好きな隅へ移動"),
+        ]),
+        ("「…」メニュー", [
+            Item(gesture: "表示するディスプレイ", action: "PC にディスプレイが 2 台以上あるとき、iPad に表示するディスプレイを選ぶ"),
+            Item(gesture: "最前面のウィンドウを移動", action: "最前面のウィンドウを選んだディスプレイへ移動し、そのディスプレイを表示"),
+            Item(gesture: "Windows のショートカット", action: "スタート・Win+E・Win+D・Win+Tab・スクリーンショットを送る"),
+            Item(gesture: "接続状況", action: "映像の画質・フレームレート・遅延を確認 (動作が重いときに)"),
+            Item(gesture: "切断", action: "PC との接続を切断して、接続先の一覧に戻る"),
+        ]),
+    ]
+
     var body: some View {
         NavigationStack {
             List {
-                ForEach(Self.sections, id: \.title) { section in
+                ForEach(sections, id: \.title) { section in
                     Section(section.title) {
                         ForEach(section.items) { item in
                             VStack(alignment: .leading, spacing: 2) {

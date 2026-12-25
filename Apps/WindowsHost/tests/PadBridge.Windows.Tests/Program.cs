@@ -1,0 +1,801 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using PadBridge.Windows.Core;
+
+// PadBridgeKit の単体テストのうち、Windows 版でも同じ判断になるものを移したもの。
+// 実行: dotnet run --project tests/PadBridge.Windows.Tests -c Release
+// 失敗があれば終了コード 1。
+
+var tests = new Tests();
+tests.RunAll();
+return tests.Failed == 0 ? 0 : 1;
+
+sealed class Tests
+{
+    private int _passed;
+    public int Failed { get; private set; }
+
+    public void RunAll()
+    {
+        GoldenMessages();
+        WireFraming();
+        NalConversion();
+        PeerAddresses();
+        FlowControl();
+        BitRate();
+        StillRefresh();
+        CaptureSizes();
+        Regions();
+        DisplayLists();
+        DisplaySelections();
+        KeyMappings();
+        ScrollWheels();
+        ListenPortCandidates();
+        SettingsRoundTrip();
+        ClickSnapping();
+        InsertTextSegments();
+        InputSafetyGates();
+        EncoderPendingWatchdogs();
+        ReachableAddressSelection();
+        Console.WriteLine($"passed={_passed} failed={Failed}");
+    }
+
+    private void Check(bool condition, string name)
+    {
+        if (condition)
+        {
+            _passed++;
+        }
+        else
+        {
+            Failed++;
+            Console.WriteLine($"FAIL: {name}");
+        }
+    }
+
+    private void Equal<T>(T expected, T actual, string name) =>
+        Check(EqualityComparer<T>.Default.Equals(expected, actual), $"{name} (expected={expected} actual={actual})");
+
+    // PadBridgeKit で実際に書き出した全メッセージ (golden-messages.json) と、書き出し・読み取りの両方を突き合わせる。
+    // Swift の JSONEncoder はキーの順序が安定しないので、構造で比べる。
+    private void GoldenMessages()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "golden-messages.json");
+        var golden = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        var status = new HostStatus(true, true, false, false, false, false);
+        var statusNil = new HostStatus(false, false, true, false, false, null);
+        var point = new NormalizedPoint(0.25, 0.75);
+        var messages = new Dictionary<string, ControlMessage>
+        {
+            ["helloControl"] = new ControlMessage.Hello(ConnectionRole.Control, "iPad", 0, 0),
+            ["helloVideo"] = new ControlMessage.Hello(ConnectionRole.Video, "", 2360, 1640),
+            ["welcome"] = new ControlMessage.Welcome("PC", status),
+            ["hostBusy"] = new ControlMessage.HostBusy(),
+            ["hostBusyBy"] = new ControlMessage.HostBusyBy("iPhone"),
+            ["takeOver"] = new ControlMessage.TakeOver("iPhone"),
+            ["sessionIdleTimeout"] = new ControlMessage.SessionIdleTimeout(),
+            ["hostStatus"] = new ControlMessage.HostStatusMessage(status),
+            ["hostStatusNilOpus"] = new ControlMessage.HostStatusMessage(statusNil),
+            ["mouseMove"] = new ControlMessage.MouseMove(point),
+            ["mouseButtonLeftDown"] = new ControlMessage.MouseButtonMessage(MouseButton.Left, true, point),
+            ["mouseButtonRightUp"] = new ControlMessage.MouseButtonMessage(MouseButton.Right, false, new NormalizedPoint(1, 0)),
+            ["scroll"] = new ControlMessage.Scroll(0.01, -0.02),
+            ["key"] = new ControlMessage.Key(40, true, KeyModifiers.Command | KeyModifiers.Shift),
+            ["keyNoModifiers"] = new ControlMessage.Key(0x91, false, KeyModifiers.None),
+            ["keyAllModifiers"] = new ControlMessage.Key(0xE0, true,
+                KeyModifiers.Shift | KeyModifiers.Control | KeyModifiers.Option | KeyModifiers.Command),
+            ["insertText"] = new ControlMessage.InsertText("こんにちは 👋"),
+            ["voiceInput"] = new ControlMessage.VoiceInput(true),
+            ["voiceInputState"] = new ControlMessage.VoiceInputState(false),
+            ["desktopSwipeLeft"] = new ControlMessage.DesktopSwipe(SwipeDirection.Left),
+            ["desktopSwipeUp"] = new ControlMessage.DesktopSwipe(SwipeDirection.Up),
+            ["requestKeyFrame"] = new ControlMessage.RequestKeyFrame(),
+            ["acknowledgeVideoFrames"] = new ControlMessage.AcknowledgeVideoFrames(),
+            ["videoFrameReceived"] = new ControlMessage.VideoFrameReceived(1234567890123),
+            ["videoQuality"] = new ControlMessage.VideoQuality(true),
+            ["videoStats"] = new ControlMessage.VideoStatsMessage(
+                new VideoStats(VideoCodec.Hevc, 1920, 1080, 8_000_000, 8_294_400, 42, 60)),
+            ["videoStatsNil"] = new ControlMessage.VideoStatsMessage(
+                new VideoStats(VideoCodec.H264, 1280, 720, 1_500_000, 8_000_000, null, null)),
+            ["videoFrameRate"] = new ControlMessage.VideoFrameRate(30),
+            ["videoRegion"] = new ControlMessage.VideoRegionMessage(new VideoRegion(0.25, 0.125, 0.5, 0.5)),
+            ["videoRegionFull"] = new ControlMessage.VideoRegionMessage(VideoRegion.Full),
+            ["macAudio"] = new ControlMessage.MacAudio(true),
+            ["macAudioCodecOpus"] = new ControlMessage.MacAudioCodecMessage(MacAudioCodec.Opus),
+            ["macAudioCodecPcm"] = new ControlMessage.MacAudioCodecMessage(MacAudioCodec.Pcm),
+            ["displays"] = new ControlMessage.Displays(
+            [
+                new RemoteDisplay(1, "DELL U2720Q", DisplayPlacement.Main),
+                new RemoteDisplay(2, "名称不明のディスプレイ", DisplayPlacement.Left),
+            ], 1),
+            ["selectDisplay"] = new ControlMessage.SelectDisplay(2),
+            ["moveFrontWindow"] = new ControlMessage.MoveFrontWindow(2),
+            ["showDock"] = new ControlMessage.ShowDock(),
+            ["releaseHeldInput"] = new ControlMessage.ReleaseHeldInput(),
+            ["macInputModeKana"] = new ControlMessage.MacInputMode(InputMode.Kana),
+            ["macInputModeAlphanumeric"] = new ControlMessage.MacInputMode(InputMode.Alphanumeric),
+            ["macInputModeOther"] = new ControlMessage.MacInputMode(InputMode.Other),
+            ["buildCommit"] = new ControlMessage.BuildCommit("a90341a"),
+            ["macScreenLocked"] = new ControlMessage.MacScreenLocked(true),
+            ["microphoneRelayHello"] = new ControlMessage.MicrophoneRelayHello("t"),
+            ["microphoneRelay"] = new ControlMessage.MicrophoneRelay(true),
+            ["microphoneRelayReady"] = new ControlMessage.MicrophoneRelayReady(true),
+            ["microphoneRelayStatus"] = new ControlMessage.MicrophoneRelayStatus(false),
+            ["microphoneRelayFinish"] = new ControlMessage.MicrophoneRelayFinish(),
+            ["microphoneRelayFinished"] = new ControlMessage.MicrophoneRelayFinished(),
+        };
+        Equal(golden.Count, messages.Count, "golden: 全メッセージを網羅している");
+        foreach (var (name, message) in messages)
+        {
+            var expected = golden[name];
+            var encoded = JsonNode.Parse(ControlMessageJson.Encode(message));
+            Check(JsonNode.DeepEquals(expected, encoded), $"golden encode: {name}");
+            var decoded = ControlMessageJson.Decode(Encoding.UTF8.GetBytes(expected!.ToJsonString()));
+            // レコードの等しさで比べる (Displays の一覧は参照の等しさになるので、書き出し直して比べる)
+            Check(decoded is not null
+                  && JsonNode.DeepEquals(expected, JsonNode.Parse(ControlMessageJson.Encode(decoded))),
+                $"golden decode: {name}");
+        }
+
+        // platform を足しても、必須の項目は全部あり、知らない項目として読み飛ばせる形になっている
+        var withPlatform = new ControlMessage.Welcome("PC", status with { Platform = "windows" });
+        var json = JsonNode.Parse(ControlMessageJson.Encode(withPlatform))!.AsObject();
+        var statusJson = json["welcome"]!["status"]!.AsObject();
+        Equal("windows", statusJson["platform"]!.GetValue<string>(), "platform が入る");
+        foreach (var required in new[]
+                 {
+                     "canCaptureScreen", "canControlInput", "canRelayMicrophone",
+                     "typelessCannotReadPadMicrophone", "typelessUsesOtherMicrophone", "acceptsOpusMicrophone",
+                 })
+        {
+            Check(statusJson.ContainsKey(required), $"HostStatus の必須項目 {required}");
+        }
+        var decodedWithPlatform = ControlMessageJson.Decode(ControlMessageJson.Encode(withPlatform));
+        Check(decodedWithPlatform is ControlMessage.Welcome { Status.Platform: "windows" }, "platform を読み取れる");
+
+        // 未知のケースと壊れた JSON は読み飛ばす
+        Check(ControlMessageJson.Decode(Encoding.UTF8.GetBytes("{\"futureFeature\":{}}")) is null, "未知のケースを読み飛ばす");
+        Check(ControlMessageJson.Decode(Encoding.UTF8.GetBytes("not json")) is null, "壊れた JSON を読み飛ばす");
+        Check(ControlMessageJson.Decode(Encoding.UTF8.GetBytes("{\"hello\":{\"role\":\"control\"}}")) is null,
+            "必須の項目が欠けたものを読み飛ばす");
+    }
+
+    private void WireFraming()
+    {
+        var format = new VideoFormat(VideoCodec.Hevc, 1920, 1080,
+            [[0x40, 0x01], [0x42, 0x01], [0x44, 0x01]]);
+        var (kind, payload) = Wire.Encode(new WireMessage.VideoFormatMessage(format));
+        Equal(Wire.KindVideoFormat, kind, "videoFormat の種類");
+        var decoded = Wire.Decode(kind, payload);
+        Check(decoded is WireMessage.VideoFormatMessage { Format.Width: 1920, Format.Height: 1080 }
+              && ((WireMessage.VideoFormatMessage)decoded).Format.ParameterSets.Count == 3,
+            "videoFormat の往復");
+
+        var frame = new VideoFrame(true, 123_456_789, new VideoRegion(0.25, 0, 0.5, 1), [0, 0, 0, 2, 0x26, 0x01]);
+        (kind, payload) = Wire.Encode(new WireMessage.VideoFrameMessage(frame));
+        Equal(41 + frame.Data.Length, payload.Length, "videoFrame のヘッダ部は 41 バイト");
+        decoded = Wire.Decode(kind, payload);
+        Check(decoded is WireMessage.VideoFrameMessage { Frame.IsKeyFrame: true, Frame.PresentationTimeMicros: 123_456_789 }
+              && ((WireMessage.VideoFrameMessage)decoded).Frame.Data.SequenceEqual(frame.Data),
+            "videoFrame の往復");
+
+        var framed = Wire.EncodeFramed(new WireMessage.Control(new ControlMessage.HostBusy()));
+        Equal(8 + "{\"hostBusy\":{}}".Length, framed.Length, "フレームの長さ");
+        Equal((byte)0, framed[0], "ヘッダはビッグエンディアン");
+        Equal((byte)1, framed[3], "ヘッダの種類");
+        Check(Wire.Decode(99, [1, 2, 3]) is null, "未知の種類を読み飛ばす");
+        Check(Wire.Decode(Wire.KindVideoFrame, [1, 2]) is null, "短い videoFrame を読み飛ばす");
+        Check(Wire.Decode(Wire.KindVideoFormat, [9, 0, 0, 0, 0, 0, 0, 0, 0, 0]) is null, "未知のコーデックを読み飛ばす");
+    }
+
+    private void NalConversion()
+    {
+        // SPS(7)・PPS(8)・AUD(9)・IDR(5) を含む Annex-B
+        byte[] annexB =
+        [
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F,
+            0, 0, 1, 0x68, 0xEE, 0x3C,
+            0, 0, 0, 1, 0x09, 0xF0,
+            0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        var (data, parameterSets) = NalUnits.FromAnnexB(annexB, VideoCodec.H264);
+        Equal(2, parameterSets.Count, "H.264 のパラメータセット");
+        Check(data.SequenceEqual(new byte[] { 0, 0, 0, 3, 0x65, 0x88, 0x84 }), "AUD を落として長プレフィクスにする");
+        var back = NalUnits.ToAnnexB(parameterSets, data);
+        Equal(3, NalUnits.SplitAnnexB(back).Count, "Annex-B に戻せる");
+
+        // HEVC: VPS(32)・SPS(33)・PPS(34)・AUD(35)・IDR(19)
+        byte[] hevc =
+        [
+            0, 0, 0, 1, 0x40, 0x01, 0x0C,
+            0, 0, 1, 0x42, 0x01, 0x01,
+            0, 0, 1, 0x44, 0x01, 0xC0,
+            0, 0, 1, 0x46, 0x01, 0x50,
+            0, 0, 0, 1, 0x26, 0x01, 0xAF,
+        ];
+        (data, parameterSets) = NalUnits.FromAnnexB(hevc, VideoCodec.Hevc);
+        Equal(3, parameterSets.Count, "HEVC のパラメータセット");
+        Check(data.SequenceEqual(new byte[] { 0, 0, 0, 3, 0x26, 0x01, 0xAF }), "HEVC の AUD を落とす");
+    }
+
+    private void PeerAddresses()
+    {
+        // Mac のテストと同じ構成: Wi-Fi 192.168.1.10/24、IPv6 の LAN 2400:1::10/64、Tailscale 100.115.169.55/32
+        List<PeerAddressPolicy.LocalAddress> local =
+        [
+            new([192, 168, 1, 10], 24, false),
+            new([0x24, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10], 64, false),
+            new([100, 115, 169, 55], 32, true),
+        ];
+        foreach (var (address, allowed) in new[]
+                 {
+                     ("192.168.1.20", true), ("127.0.0.1", true), ("169.254.3.4", true),
+                     ("100.114.84.56", true), ("192.168.2.20", false), ("10.0.0.5", false), ("8.8.8.8", false),
+                     ("2400:1::abcd", true), ("::1", true), ("fe80::1234", true),
+                     ("fd7a:115c:a1e0::1", true), ("::ffff:192.168.1.20", true),
+                     ("::ffff:8.8.8.8", false), ("2400:2::abcd", false),
+                 })
+        {
+            Equal(allowed, PeerAddressPolicy.IsAllowed(IPAddress.Parse(address), local), $"相手の判定 {address}");
+        }
+        // Tailscale に入っていない PC では、携帯回線の CGNAT と同じ範囲の相手を受け付けない
+        Check(!PeerAddressPolicy.IsAllowed(IPAddress.Parse("100.114.84.56"), local.Take(2).ToList()),
+            "Tailscale がなければその範囲を断る");
+        // 他の VPN の 1 対 1 のインターフェースは、範囲が広くても LAN として扱わない
+        Check(!PeerAddressPolicy.IsAllowed(IPAddress.Parse("10.1.2.3"),
+                [new PeerAddressPolicy.LocalAddress([10, 8, 0, 2], 8, true)]),
+            "point-to-point の範囲を使わない");
+        // 仮想インターフェース (Wintun など、種類 53) の VPN は 1 対 1 として扱い、LAN とみなさない
+        Check(PeerAddressPolicy.IsPointToPointInterface(53), "仮想インターフェースは 1 対 1");
+        Check(PeerAddressPolicy.IsPointToPointInterface(23), "PPP は 1 対 1");
+        Check(PeerAddressPolicy.IsPointToPointInterface(131), "トンネルは 1 対 1");
+        Check(!PeerAddressPolicy.IsPointToPointInterface(6), "Ethernet は LAN");
+        Check(!PeerAddressPolicy.IsPointToPointInterface(71), "Wi-Fi は LAN");
+        Check(!PeerAddressPolicy.IsAllowed(IPAddress.Parse("10.1.2.3"),
+                [new PeerAddressPolicy.LocalAddress([10, 8, 0, 2], 8,
+                    PeerAddressPolicy.IsPointToPointInterface(53))]),
+            "仮想インターフェースの VPN の範囲を使わない");
+        // Tailscale も仮想インターフェースだが、その範囲の相手は今までどおり通る
+        Check(PeerAddressPolicy.IsAllowed(IPAddress.Parse("100.114.84.56"),
+                [new PeerAddressPolicy.LocalAddress([100, 115, 169, 55], 32,
+                    PeerAddressPolicy.IsPointToPointInterface(53))]),
+            "Tailscale は仮想インターフェースでも通る");
+        Check(PeerAddressPolicy.IsSamePeer(IPAddress.Parse("192.0.2.10"), IPAddress.Parse("192.0.2.10")),
+            "同じ相手");
+        Check(!PeerAddressPolicy.IsSamePeer(IPAddress.Parse("192.0.2.10"), IPAddress.Parse("192.0.2.11")),
+            "別の相手");
+    }
+
+    private void FlowControl()
+    {
+        var flow = new VideoFlowControl();
+        // ACK を返すと分かるまでは破棄しない (古い iPad アプリ対策)
+        for (var i = 0; i < 10; i++)
+        {
+            Check(flow.CanSend(i * 0.016), "ACK 前は破棄しない");
+            flow.Sent(i * 1000, false, 1000, i * 0.016);
+        }
+        flow.Received(0, 0.2);
+        Check(flow.IsAcknowledged, "ACK で判明する");
+
+        // ACK 待ちが 3 フレームに達したら止める (RTT の見積もりがない間)
+        flow = new VideoFlowControl(isAcknowledged: true);
+        for (var i = 0; i < 3; i++)
+        {
+            Check(flow.CanSend(0), "3 フレームまでは送る");
+            flow.Sent(i, false, 100, 0);
+        }
+        Check(!flow.CanSend(0.01), "ACK 待ち 3 フレームで止める");
+        // 2 秒 ACK が来なければ待つのをやめる
+        Check(flow.CanSend(2.0), "詰まったら待つのをやめる");
+        Equal(0, flow.InFlightCount, "詰まった分を捨てる");
+
+        // ACK は累積で、その時刻以下を到達扱いにする。回線が埋まっていた時間も返す
+        flow = new VideoFlowControl(isAcknowledged: true);
+        flow.Sent(1000, true, 5000, 0);
+        flow.Sent(2000, false, 1000, 0.016);
+        var delivery = flow.Received(1000, 0.05);
+        Equal(5000, delivery.Bytes, "到達した量");
+        Check(delivery.BusyDuration is null, "最初の ACK では速度を見積もらない");
+        delivery = flow.Received(2000, 0.08);
+        Equal(1000, delivery.Bytes, "次の到達量");
+        Check(delivery.BusyDuration is { } busy && Math.Abs(busy - 0.03) < 1e-9, "回線が埋まっていた時間");
+        Check(flow.BaseRoundTrip is { } baseRtt && Math.Abs(baseRtt - (0.08 - 0.016)) < 1e-9,
+            "キーフレームの RTT をベースに混ぜない");
+
+        // RTT が長いだけの回線では、ACK 待ちが増えても破棄しない
+        flow = new VideoFlowControl(isAcknowledged: true);
+        var time = 0.0;
+        var pts = 0L;
+        var dropped = 0;
+        // 往復遅延 80ms、60fps で 3 秒。ACK は 80ms 遅れて届く
+        var pending = new Queue<(long Pts, double AckAt)>();
+        for (var frame = 0; frame < 180; frame++)
+        {
+            time = frame / 60.0;
+            while (pending.Count > 0 && pending.Peek().AckAt <= time)
+            {
+                flow.Received(pending.Dequeue().Pts, time);
+            }
+            if (flow.CanSend(time))
+            {
+                flow.Sent(pts, false, 1000, time);
+                pending.Enqueue((pts, time + 0.08));
+            }
+            else
+            {
+                dropped++;
+            }
+            pts += 16667;
+        }
+        Check(dropped <= 3, $"RTT 80ms でほぼ破棄しない (破棄 {dropped})");
+
+        // キーフレームの ACK 待ちの判定
+        flow = new VideoFlowControl(isAcknowledged: true);
+        flow.Sent(1000, true, 5000, 0);
+        Check(flow.IsWaitingForKeyFrame, "キーフレームの ACK 待ち");
+        flow.Received(1000, 0.1);
+        Check(!flow.IsWaitingForKeyFrame, "ACK が来たら待ち終わり");
+    }
+
+    private void BitRate()
+    {
+        var controller = new BitRateController(10_000_000);
+        Equal(10_000_000, controller.Current, "上限から始める");
+        Check(!controller.IsReduced, "最初は下げていない");
+
+        // 2 秒の窓で 1 割以上破棄したら 0.6 倍に下げる
+        int? changed = null;
+        for (var i = 0; i < 240; i++)
+        {
+            changed = controller.Record(isDropped: i % 2 == 0, time: i / 60.0) ?? changed;
+        }
+        Equal(6_000_000, controller.Current, "破棄が多ければ下げる");
+        Check(controller.IsReduced, "上限の 7 割より下げたら画質低下");
+
+        // 破棄のない窓が 3 つ続いたら 1.25 倍に上げる
+        var time = 4.0;
+        for (var window = 0; window < 4; window++)
+        {
+            for (var i = 0; i < 120; i++)
+            {
+                controller.Record(isDropped: false, time: time + i / 60.0);
+            }
+            time += 2;
+        }
+        // 窓の切り替わりでもう 1 回下がってから、平穏な窓 3 つで上がる
+        Check(controller.Current > 3_600_000, "平穏な窓が続いたら上げる");
+
+        // 下限より下げない
+        controller = new BitRateController(8_000_000);
+        for (var window = 0; window < 10; window++)
+        {
+            for (var i = 0; i < 120; i++)
+            {
+                controller.Record(isDropped: true, time: window * 2 + i / 60.0);
+            }
+        }
+        Equal(1_500_000, controller.Current, "下限で止まる");
+
+        // 間が空いた窓では判定しない
+        controller = new BitRateController(10_000_000);
+        controller.Record(isDropped: true, time: 0);
+        controller.Record(isDropped: true, time: 10);
+        Equal(10_000_000, controller.Current, "間が空いたら数え直す");
+
+        // 引き継いだビットレートから始める
+        controller = new BitRateController(10_000_000, initial: 3_000_000);
+        Equal(3_000_000, controller.Current, "引き継いだ値から始める");
+        Check(controller.IsReduced, "引き継いだ値が低ければ画質低下");
+    }
+
+    private void StillRefresh()
+    {
+        var refresh = new StillFrameRefresh();
+        refresh.Captured(isSent: true, time: 0);
+        Check(!refresh.Fire(0.1, canSend: true, 1000), "止まってすぐは再送しない");
+        Check(refresh.Fire(0.25, canSend: true, 1000), "0.25 秒後に再送する");
+        refresh.Encoded(1000, 500);
+        // 仕上がった (1000 バイト未満) ら打ち切る
+        Check(!refresh.Fire(0.35, canSend: true, 2000), "仕上がったら再送しない");
+        Equal<double?>(null, refresh.Deadline, "仕上がったら予定なし");
+        // 要求されたら仕上がっていても 1 回送る
+        refresh.Requested(1.0);
+        Check(refresh.Fire(1.1, canSend: true, 3000), "要求されたら送る");
+        refresh.Encoded(3000, 5000);
+        // 輻輳している間は回数を消費せずに待つ
+        refresh.Captured(isSent: false, time: 2.0);
+        Check(!refresh.Fire(2.25, canSend: false, 4000), "輻輳中は再送しない");
+        Check(refresh.Fire(2.35, canSend: true, 4000), "輻輳が解けたら再送する");
+    }
+
+    private void CaptureSizes()
+    {
+        Equal((1920, 1080), CaptureSize.Fitting(1920, 1080, 2360, 1640), "iPad より小さければそのまま");
+        Equal((2360, 1326), CaptureSize.Fitting(3840, 2160, 2360, 1640), "長辺に合わせて縮める");
+        Equal((1080, 1920), CaptureSize.Fitting(1080, 1920, 2360, 1640), "縦置きは長辺どうしで比べる");
+        Equal(8_294_400, CaptureSize.BitRate(1920, 1080), "ビットレート上限");
+        Equal(8_000_000, CaptureSize.BitRate(640, 480), "ビットレートの下限");
+        Equal(40_000_000, CaptureSize.BitRate(5120, 2880), "ビットレートの上限");
+        Equal(15, PreferredFrameRate.Clamp(1), "フレームレートの下限");
+        Equal(60, PreferredFrameRate.Clamp(120), "フレームレートの上限");
+    }
+
+    private void Regions()
+    {
+        Equal(VideoRegion.Full, new VideoRegion(double.NaN, 0, 1, 1), "NaN は全体");
+        var region = new VideoRegion(0.9, 0.9, 0.5, 0.5);
+        Equal(0.5, region.X, "範囲は内側に収める");
+        region = new VideoRegion(0, 0, 0, 2);
+        Equal(VideoRegion.Step, region.Width, "幅の下限は刻み");
+        Equal(1.0, region.Height, "高さの上限は 1");
+        var point = new NormalizedPoint(1.5, -0.5);
+        Equal((1.0, 0.0), (point.X, point.Y), "位置は 0...1 に丸める");
+    }
+
+    private void DisplayLists()
+    {
+        var displays = RemoteDisplays.List(
+        [
+            new RemoteDisplays.Source(2, "", new DisplayRect(-1920, 0, 1920, 1080), false, false),
+            new RemoteDisplays.Source(1, "DELL", new DisplayRect(0, 0, 1920, 1080), true, false),
+            new RemoteDisplays.Source(3, "ミラー", new DisplayRect(0, 0, 1920, 1080), false, true),
+        ]);
+        Equal(2, displays.Count, "ミラーリングの 2 台目を除く");
+        Equal(2u, displays[0].Id, "左から並べる");
+        Equal(RemoteDisplay.Unnamed, displays[0].Name, "名前がなければ名称不明");
+        Equal(DisplayPlacement.Left, displays[0].Placement, "配置は左");
+        Equal(DisplayPlacement.Main, displays[1].Placement, "メイン");
+        Equal(1u, RemoteDisplays.Shown(null, displays), "既定はメイン");
+        Equal(2u, RemoteDisplays.Shown(2, displays), "選択を優先する");
+        Equal(1u, RemoteDisplays.Shown(99, displays), "選択が外れていればメイン");
+
+        // 同じ名前・同じ配置なら番号を付ける
+        displays = RemoteDisplays.List(
+        [
+            new RemoteDisplays.Source(1, "DELL", new DisplayRect(0, 0, 1920, 1080), true, false),
+            new RemoteDisplays.Source(2, "DELL", new DisplayRect(1920, 0, 1920, 1080), false, false),
+            new RemoteDisplays.Source(3, "DELL", new DisplayRect(3840, 0, 1920, 1080), false, false),
+        ]);
+        Equal("DELL 1", displays[1].Name, "同名には番号");
+        Equal("DELL 2", displays[2].Name, "同名には番号 2");
+
+        var bounds = new Dictionary<uint, DisplayRect>
+        {
+            [1] = new(0, 0, 1920, 1080),
+            [2] = new(-1920, 0, 1920, 1080),
+        };
+        Equal(2u, RemoteDisplays.Showing(new DisplayRect(-1000, 100, 800, 600), bounds), "ウィンドウのあるディスプレイ");
+        Check(RemoteDisplays.Showing(new DisplayRect(5000, 0, 100, 100), bounds) is null, "どこにもなければ null");
+
+        var moved = RemoteDisplays.Moved(
+            new DisplayRect(100, 100, 800, 600), new DisplayRect(0, 0, 1920, 1040), new DisplayRect(-1920, 0, 1920, 1040));
+        Equal(new DisplayRect(-1820, 100, 800, 600), moved, "相対位置を保って移動する");
+        moved = RemoteDisplays.Moved(
+            new DisplayRect(0, 0, 3000, 2000), new DisplayRect(0, 0, 3840, 2160), new DisplayRect(0, 0, 1920, 1040));
+        Equal(new DisplayRect(0, 0, 1920, 1040), moved, "収まらなければ縮める");
+    }
+
+    private void DisplaySelections()
+    {
+        var selection = new DisplaySelection();
+        var main = new RemoteDisplay(1, "A", DisplayPlacement.Main);
+        var left = new RemoteDisplay(2, "B", DisplayPlacement.Left);
+        var update = selection.UpdateList([main, left], preferred: null);
+        Check(update.IsShownChanged && update.NeedsAnnouncement, "最初は通知する");
+        Equal(1u, selection.ShownId, "メインを表示");
+        update = selection.UpdateList([main, left], preferred: null);
+        Check(!update.IsShownChanged && !update.NeedsAnnouncement, "変わらなければ通知しない");
+        Equal(DisplaySelection.Switch.Switched, selection.SwitchTo(2), "切り替える");
+        Equal(DisplaySelection.Switch.AlreadyShown, selection.SwitchTo(2), "すでに表示中");
+        Equal(DisplaySelection.Switch.Missing, selection.SwitchTo(99), "一覧にない");
+        // 選択したディスプレイが外れたらメインに戻り、戻ったら選択に戻る
+        update = selection.UpdateList([main], preferred: 2);
+        Equal(1u, selection.ShownId, "外れたらメイン");
+        update = selection.UpdateList([main, left], preferred: 2);
+        Equal(2u, selection.ShownId, "戻ったら選択に戻る");
+        Check(selection.FallBackToMain(), "メインへフォールバック");
+        Check(!selection.FallBackToMain(), "すでにメインなら変わらない");
+    }
+
+    private void KeyMappings()
+    {
+        // Mac 版の表にある usage は、テンキーの = (0x67) と英数・かなを除いて全部対応する
+        var macUsages = new List<int>();
+        macUsages.AddRange(Enumerable.Range(0x04, 0x1D - 0x04 + 1));
+        macUsages.AddRange(Enumerable.Range(0x1E, 0x27 - 0x1E + 1));
+        macUsages.AddRange(Enumerable.Range(0x28, 0x38 - 0x28 + 1));
+        macUsages.Add(0x39);
+        macUsages.AddRange(Enumerable.Range(0x3A, 0x45 - 0x3A + 1));
+        macUsages.AddRange(Enumerable.Range(0x49, 0x52 - 0x49 + 1));
+        macUsages.AddRange(Enumerable.Range(0x53, 0x63 - 0x53 + 1));
+        macUsages.Add(0x64);
+        macUsages.AddRange(Enumerable.Range(0x68, 0x6F - 0x68 + 1));
+        macUsages.AddRange([0x87, 0x89]);
+        macUsages.AddRange(Enumerable.Range(0xE0, 8));
+        foreach (var usage in macUsages)
+        {
+            Check(KeyMapping.ForHidUsage(usage) is not null, $"usage 0x{usage:X2} に対応する");
+        }
+        Equal(0x41, KeyMapping.ForHidUsage(0x04)!.Value.VirtualKey, "A");
+        Equal(0x5B, KeyMapping.ForHidUsage(0xE3)!.Value.VirtualKey, "Command は Win キー");
+        Equal(0xA4, KeyMapping.ForHidUsage(0xE2)!.Value.VirtualKey, "Option は Alt キー");
+        Check(KeyMapping.ForHidUsage(0xE0)!.Value.IsModifier, "Control は修飾キー");
+        Check(KeyMapping.ForHidUsage(0xFF) is null, "知らない usage は無視する");
+
+        var held = new HeldModifiers();
+        held.Apply(0xE3, isDown: true);
+        Equal(KeyModifiers.Command, held.Modifiers, "押されている修飾キー");
+        // iPadOS が修飾キーを外して渡しても、保持中の分を効かせる
+        Equal(KeyModifiers.Command, held.Effective(0x37, KeyModifiers.None), "保持中の修飾キーを足す");
+        Equal(0, held.MissingUsages(KeyModifiers.Command).Count(), "押されている分は押し直さない");
+        Equal(1, held.MissingUsages(KeyModifiers.Command | KeyModifiers.Shift).Count(), "足りない分だけ押す");
+        held.Apply(0xE3, isDown: false);
+        Equal(KeyModifiers.None, held.Modifiers, "離したら消える");
+    }
+
+    private void ScrollWheels()
+    {
+        var wheel = new ScrollWheel();
+        // 指を下へ 100 ピクセル分動かすと、1 ノッチ (120) になる
+        var deltas = wheel.Deltas(0, 100.0 / 1080, 1920, 1080);
+        Equal((0, 120), deltas, "縦スクロール");
+        // 指を右へ動かすと、横は負のデルタ
+        deltas = wheel.Deltas(100.0 / 1920, 0, 1920, 1080);
+        Equal((-120, 0), deltas, "横スクロール");
+        // 小さい移動は端数を持ち越す
+        wheel = new ScrollWheel();
+        Check(wheel.Deltas(0, 0.4 / 1080, 1920, 1080) is null, "1 ピクセル未満は持ち越す");
+        Check(wheel.Deltas(0, 0.4 / 1080, 1920, 1080) is null, "まだ持ち越す");
+        Check(wheel.Deltas(0, 0.4 / 1080, 1920, 1080) is not null, "溜まったら送る");
+        // 極端な値でも壊れない
+        wheel = new ScrollWheel();
+        deltas = wheel.Deltas(1e300, double.NaN, 1920, 1080);
+        Check(deltas is null, "有限でない値は破棄する");
+        deltas = wheel.Deltas(1e9, 0, 1920, 1080);
+        Check(deltas is { DeltaX: > -20000 }, "量に上限がある");
+    }
+
+    private void ListenPortCandidates()
+    {
+        var candidates = ListenPorts.Candidates(Wire.Port);
+        Equal(Wire.Port, candidates[0], "最初は既定のポート");
+        // 予約範囲は数千ポート続くので、次は大きく離れたポートを試す
+        Equal(29610, candidates[1], "次は 10000 下");
+        Equal(49610, candidates[2], "次は 10000 上");
+        Check(candidates.Distinct().Count() == candidates.Count, "候補に重なりがない");
+        Check(candidates.All(port => port is >= 1024 and <= 65535), "候補は使える範囲");
+        Check(ListenPorts.Candidates(31000).SequenceEqual(ListenPorts.Candidates(31000)),
+            "候補の順は決まっている");
+        Equal(31000, ListenPorts.Candidates(31000)[0], "指定したポートを最初に試す");
+        Check(ListenPorts.Candidates(65535).All(port => port <= 65535), "上限を超えない");
+        Check(ListenPorts.Candidates(1024).All(port => port >= 1024), "下限を下回らない");
+    }
+
+    private void SettingsRoundTrip()
+    {
+        var directory = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), $"padbridge-settings-test-{Guid.NewGuid():N}"));
+        try
+        {
+            var path = Path.Combine(directory.FullName, "windows-host.json");
+            // ファイルがなければ既定値
+            var settings = HostSettings.Load(path);
+            Equal<uint?>(null, settings.PreferredDisplayId, "設定がなければ未選択");
+            // 選んだディスプレイを保存して、読み直しても覚えている
+            settings.PreferredDisplayId = 12345678;
+            settings.Save();
+            Equal<uint?>(12345678, HostSettings.Load(path).PreferredDisplayId,
+                "選んだディスプレイを再起動後も覚えている");
+            // 壊れたファイルでは既定値に戻り、エラーが伝わる
+            File.WriteAllText(path, "not json");
+            string? error = null;
+            settings = HostSettings.Load(path, message => error = message);
+            Equal<uint?>(null, settings.PreferredDisplayId, "壊れた設定は既定値");
+            Check(error is not null, "壊れた設定のエラーを伝える");
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private void ClickSnapping()
+    {
+        var snapper = new ClickSnapper();
+        // 1 回目はそのままの位置
+        Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 16),
+            "1 回目はそのまま");
+        // 時間内・16px 以内の 2 回目は 1 回目と同じ位置 (指のずれを吸収する)
+        Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 489, 277, 0.3, 0.5, 16),
+            "ずれた 2 回目を 1 回目に合わせる");
+        // 3 回目も同じ位置
+        Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 472, 264, 0.55, 0.5, 16),
+            "3 回目も合わせる");
+        // 時間が過ぎたら合わせない
+        Equal((489.0, 277.0), snapper.RegisterDown(MouseButton.Left, 489, 277, 1.2, 0.5, 16),
+            "時間が過ぎたらそのまま");
+        // 遠い位置は合わせない
+        snapper = new ClickSnapper();
+        snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 16);
+        Equal((520.0, 270.0), snapper.RegisterDown(MouseButton.Left, 520, 270, 0.2, 0.5, 16),
+            "遠い 2 回目はそのまま");
+        // 別のボタンは合わせない
+        snapper = new ClickSnapper();
+        snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 16);
+        Equal((483.0, 272.0), snapper.RegisterDown(MouseButton.Right, 483, 272, 0.2, 0.5, 16),
+            "別のボタンはそのまま");
+        // 拡大率 200% では 16pt 相当が 32px になる
+        snapper = new ClickSnapper();
+        snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 32);
+        Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 504, 270, 0.2, 0.5, 32),
+            "拡大率を反映した距離で合わせる");
+        // 見込みは記録しない (判定で止めた押下を次の合わせ先にしない)
+        snapper = new ClickSnapper();
+        snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 16);
+        Equal((480.0, 270.0), snapper.PreviewDown(MouseButton.Left, 489, 277, 0.3, 0.5, 16),
+            "見込みでは合わせる");
+        Equal((489.0, 277.0), snapper.PreviewDown(MouseButton.Left, 489, 277, 0.8, 0.5, 16),
+            "見込みでは時刻を更新しない");
+    }
+
+    private void InputSafetyGates()
+    {
+        // 対象プロセスを限らなければ、今までどおり全部通る (Win キーも含む)
+        var gate = new InputGate(null);
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(isSystemKey: true, needsPoint: true, new InputGateContext(1, false, 2)),
+            "制限なしでは全部通る");
+
+        // 前面も位置も対象プロセスなら通る
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(false, true, new InputGateContext(100, true, 100)),
+            "対象ウィンドウの中のクリックは通る");
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(false, false, new InputGateContext(100, null, null)),
+            "対象が前面ならキーは通る");
+
+        // システム全体に効くキーは渡さないが、確認は止めない
+        Equal(InputGateVerdict.SuppressSystemKey,
+            gate.Evaluate(true, false, new InputGateContext(100, null, null)),
+            "システム全体に効くキーは渡さない");
+        Check(!gate.IsStopped, "システム全体に効くキーでは止めない");
+        Check(SystemKeys.IsSystemKey(0xE3, KeyModifiers.Command), "Win キー自体");
+        Check(SystemKeys.IsSystemKey(0x0F, KeyModifiers.Command), "Win+L");
+        Check(SystemKeys.IsSystemKey(0x2B, KeyModifiers.Option), "Alt+Tab");
+        Check(SystemKeys.IsSystemKey(0x29, KeyModifiers.Control), "Ctrl+Esc");
+        Check(SystemKeys.IsSystemKey(0x46, KeyModifiers.None), "Print Screen");
+        Check(SystemKeys.IsSystemKey(0x46, KeyModifiers.Option), "Alt+Print Screen");
+        Check(SystemKeys.IsSystemKey(0x2C, KeyModifiers.Option), "Alt+Space");
+        Check(!SystemKeys.IsSystemKey(0x2C, KeyModifiers.None), "Space 自体は通常のキー");
+        Check(!SystemKeys.IsSystemKey(0x2C, KeyModifiers.Control), "Ctrl+Space は通常のキー");
+        Check(!SystemKeys.IsSystemKey(0x06, KeyModifiers.Control), "Ctrl+C は通常のキー");
+        Check(!SystemKeys.IsSystemKey(0xE2, KeyModifiers.Option), "Alt 自体は通常のキー");
+        Check(!SystemKeys.IsSystemKey(0x2B, KeyModifiers.None), "Tab 自体は通常のキー");
+
+        // 前面が対象でなければ止めて、以後は全部止める
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, false, new InputGateContext(200, null, null)),
+            "前面が対象でなければ止める");
+        Check(gate.IsStopped && gate.StopReason is not null, "止めた理由が残る");
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, true, new InputGateContext(100, true, 100)),
+            "止めたあとは条件を満たしても通さない");
+
+        // 位置が対象ウィンドウの外なら止める
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, true, new InputGateContext(100, false, 100)),
+            "ウィンドウの外のクリックで止める");
+
+        // 位置の一番上のウィンドウが別のプロセスなら止める (重なった通知など)
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, true, new InputGateContext(100, true, 200)),
+            "一番上が別のプロセスなら止める");
+
+        // IME の配列切り替えを待ったあとの再判定: 前面が変わっていたら止める
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(false, false, new InputGateContext(100, null, null)),
+            "待つ前は対象が前面");
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, false, new InputGateContext(200, null, null)),
+            "待つ間に前面が変わったら止める");
+
+        // ダブルクリックの位置合わせ後の再判定: 合わせた位置が外なら止める
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(false, true, new InputGateContext(100, true, 100)),
+            "合わせる前の位置は対象の中");
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, true, new InputGateContext(100, false, 100)),
+            "合わせた後の位置が外なら止める");
+
+        // ログの整形: ボタン・位置・仮想キー・スキャンコード・修飾キーが分かる
+        var keyLog = InputLog.Key(0x06, isDown: true, KeyModifiers.Control);
+        Check(keyLog.Contains("仮想キー=0x43") && keyLog.Contains("スキャンコード=0x2E")
+              && keyLog.Contains("修飾キー=Ctrl"), $"キー入力のログ ({keyLog})");
+        Check(InputLog.MouseButtonPress(MouseButton.Left, true, 480, 270).Contains("左ボタン 押下 位置=(480,270)"),
+            "クリックのログ");
+        Check(InputLog.Ime(open: true).Contains("VK_IME_ON"), "かなのログ");
+        Check(InputLog.Ime(open: false).Contains("VK_IME_OFF"), "英数のログ");
+    }
+
+    private void EncoderPendingWatchdogs()
+    {
+        // 上限に達したまま 0.5 秒出力がなければ、記録を捨てる判定になる
+        var watchdog = new EncoderPendingWatchdog(maxPendingFrames: 2);
+        Check(!watchdog.ShouldReset(2, 0), "上限に達した直後は捨てない");
+        Check(!watchdog.ShouldReset(2, 0.4), "0.5 秒未満は捨てない");
+        Check(watchdog.ShouldReset(2, 0.5), "0.5 秒出力がなければ捨てる");
+
+        // ためてから出力する型でも、出力が続いていれば捨てない
+        watchdog = new EncoderPendingWatchdog(maxPendingFrames: 2);
+        watchdog.ShouldReset(2, 0);
+        for (var i = 1; i <= 10; i++)
+        {
+            watchdog.Output(i * 0.4);
+            Check(!watchdog.ShouldReset(2, i * 0.4 + 0.1), "出力が続く間は捨てない");
+        }
+        Check(watchdog.ShouldReset(2, 10 * 0.4 + 0.6), "出力が止まれば捨てる");
+
+        // 上限未満では捨てない。間が空いてから急にたまっても、たまった時点から数える
+        watchdog = new EncoderPendingWatchdog(maxPendingFrames: 2);
+        watchdog.Output(0);
+        Check(!watchdog.ShouldReset(1, 10), "上限未満では捨てない");
+        Check(!watchdog.ShouldReset(2, 10), "急にたまってもすぐには捨てない");
+        Check(watchdog.ShouldReset(2, 10.5), "たまったまま 0.5 秒で捨てる");
+
+        // 捨てたあとは数え直す
+        watchdog.Reset(10.5);
+        Check(!watchdog.ShouldReset(2, 10.9), "捨てた直後は捨てない");
+        Check(watchdog.ShouldReset(2, 11.5), "再び止まれば捨てる");
+    }
+
+    private void ReachableAddressSelection()
+    {
+        ReachableAddresses.Candidate Candidate(
+            string address, bool pointToPoint = false, bool loopback = false, bool linkLocal = false) =>
+            new(address, IPAddress.Parse(address).GetAddressBytes(),
+                IsIPv4: !address.Contains(':'), pointToPoint, loopback, linkLocal);
+
+        var selected = ReachableAddresses.Select(
+        [
+            Candidate("192.0.2.10"),
+            Candidate("100.64.0.10", pointToPoint: true),
+            Candidate("198.51.100.20"),
+            Candidate("192.0.2.10"),
+            Candidate("10.0.0.2", pointToPoint: true),
+            Candidate("127.0.0.1", loopback: true),
+            Candidate("169.254.1.2", linkLocal: true),
+            Candidate("fd7a:115c:a1e0::1", pointToPoint: true),
+        ]);
+        // LAN を先に、Tailscale を後に。重なり・VPN・ループバック・リンクローカル・IPv6 は出さない
+        Check(selected.SequenceEqual(["192.0.2.10", "198.51.100.20", "100.64.0.10"]),
+            $"出すアドレスの選択 ({string.Join(",", selected)})");
+        Check(ReachableAddresses.Endpoints(selected, 29610)
+                .SequenceEqual(["192.0.2.10:29610", "198.51.100.20:29610", "100.64.0.10:29610"]),
+            "アドレスとポートの形");
+    }
+
+    private void InsertTextSegments()
+    {
+        string Describe(string text) => string.Join("|", InsertTextPlan.Segments(text)
+            .Select(segment => segment.Kind == InsertTextPlan.SegmentKind.Enter
+                ? "<Enter>"
+                : segment.Text));
+        Equal("こんにちは", Describe("こんにちは"), "改行なしはそのまま");
+        Equal("一行目|<Enter>|二行目", Describe("一行目\n二行目"), "\\n は Enter");
+        Equal("一行目|<Enter>|二行目", Describe("一行目\r\n二行目"), "\\r\\n は Enter 1 回");
+        Equal("一行目|<Enter>|二行目", Describe("一行目\r二行目"), "\\r は Enter");
+        Equal("<Enter>|<Enter>", Describe("\n\n"), "改行だけ");
+        Equal("末尾|<Enter>", Describe("末尾\n"), "末尾の改行");
+        Equal("", Describe(""), "空文字");
+        Equal("👋|<Enter>|a", Describe("👋\na"), "サロゲートペアを壊さない");
+    }
+}

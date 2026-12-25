@@ -5,7 +5,7 @@ import os
 import PadBridgeKit
 import UIKit
 
-/// 1 台の Mac との接続。操作用と映像用の 2 本の接続を持ち、切断されたら自分で再接続する。
+/// 1 台の接続先 (Mac または Windows PC) との接続。操作用と映像用の 2 本の接続を持ち、切断されたら自分で再接続する。
 @Observable
 final class HostSession {
     enum Phase {
@@ -36,6 +36,11 @@ final class HostSession {
     private var busyNoticeExpiry: Task<Void, Never>?
     private var reachabilityTask: Task<Void, Never>?
     private(set) var hostStatus: HostStatus?
+
+    /// Windows の Host につないでいる間だけ true。項目が無い古い Mac の Host は Mac として扱う。
+    var isWindows: Bool {
+        hostStatus?.isWindows == true
+    }
     private(set) var videoSize = CGSize.zero
     /// 映像を表示しているか。映像の接続を再確立している間は、前のサイズが残っていても表示していない。
     private(set) var isVideoShown = false
@@ -102,6 +107,8 @@ final class HostSession {
     private(set) var modifierLatch = ModifierLatch()
     private var pointerModifiers = PointerModifierHold()
     private var appSwitcher = AppSwitcher()
+    // ハードウェアキーボードの ⌘ を、Windows では Ctrl として送るための置き換え
+    private var commandControlRemapper = CommandControlRemapper()
     private var appSwitchCommit: Task<Void, Never>?
 
     init(host: DiscoveredHost) {
@@ -145,6 +152,27 @@ final class HostSession {
 
     func send(_ message: ControlMessage) {
         control?.send(.control(message))
+    }
+
+    /// ハードウェアキーボードのキー。Windows では ⌘ を Ctrl として送る
+    /// (画面上のキーのバーの Win や Windows のショートカットは send でそのまま Win として送る)。
+    func sendHardwareKey(_ message: ControlMessage) {
+        send(commandControlRemapper.map(message, isWindows: isWindows))
+    }
+
+    /// Host の状態を受け取る。接続先の OS が変わったら、押したままの ⌘ や
+    /// アプリ切替の修飾キーを離してから切り替える (押しっぱなしにしない)。
+    private func updateHostStatus(_ status: HostStatus) {
+        if hostStatus?.isWindows != status.isWindows {
+            commandControlRemapper.releaseHeldCommand().forEach(send)
+            commitAppSwitch()
+            if status.isWindows {
+                // マイクと Typeless、PC のサウンドの再生は Windows の Host が対応していない
+                stopVoiceInputStartedHere()
+                stopMicrophone()
+            }
+        }
+        hostStatus = status
     }
 
     func toggleModifier(_ modifier: KeyModifiers) {
@@ -259,7 +287,8 @@ final class HostSession {
     }
 
     private func updateMacAudio() {
-        let isEnabled = playsMacAudio && isForeground
+        // Windows の Host は PC のサウンドの再生に対応していない
+        let isEnabled = playsMacAudio && isForeground && !isWindows
         if isEnabled {
             sendMacAudioCodec()
         }
@@ -287,9 +316,9 @@ final class HostSession {
         send(.showDock)
     }
 
-    /// Command+Tab のアプリ切り替え。タップのたびに次のアプリへ進み、1 秒タップがなければ確定する。
+    /// Command+Tab (Windows では Alt+Tab) のアプリ切り替え。タップのたびに次のアプリへ進み、1 秒タップがなければ確定する。
     func switchApp() {
-        appSwitcher.tap(at: ProcessInfo.processInfo.systemUptime).forEach(send)
+        appSwitcher.tap(at: ProcessInfo.processInfo.systemUptime, isWindows: isWindows).forEach(send)
         appSwitchCommit?.cancel()
         appSwitchCommit = Task { [weak self] in
             try? await Task.sleep(for: .seconds(AppSwitcher.commitDelay))
@@ -307,7 +336,8 @@ final class HostSession {
     /// Mac の Typeless で音声入力を開始する (true) か、終了する (false)。
     /// 開始時は iPad のマイク音声を Mac へ送り始めてから、Typeless を起動する。Mac は蓋を閉じると内蔵マイクが使えないため。
     func setVoiceInput(_ isActive: Bool) {
-        guard isVoiceInputActive != isActive else { return }
+        // Windows の Host はマイクと Typeless に対応していない
+        guard !isWindows, isVoiceInputActive != isActive else { return }
         isVoiceInputActive = isActive
         isVoiceInputStartedHere = isActive
         if isActive {
@@ -404,8 +434,9 @@ final class HostSession {
             BackgroundAudio.shared.resumeIfNeeded()
             startVideoIfNeeded()
         } else {
-            // iPadOS に奪われて離した通知が届かなかったキーやボタンを、Mac に押したまま残さない
+            // iPadOS に奪われて離した通知が届かなかったキーやボタンを、接続先に押したまま残さない
             send(.releaseHeldInput)
+            commandControlRemapper.reset()
             // 押しっぱなしのままバックグラウンドに移ると、Mac の Typeless が音声入力し続けてしまう
             stopVoiceInputStartedHere()
             stopMicrophone()
@@ -493,8 +524,9 @@ final class HostSession {
         isVoiceInputStartedHere = false
         // 再接続するまで Mac の文字入力の状態は分からない。再接続すると Mac から届く
         macInputMode = nil
-        // 切断時に Mac は押したままのものを解除するので、iPad も修飾キーを押したままの扱いで残さない
+        // 切断時に接続先は押したままのものを解除するので、iPad も修飾キーを押したままの扱いで残さない
         pointerModifiers = PointerModifierHold()
+        commandControlRemapper.reset()
         stopMicrophone()
         replaceControl(with: nil)
         stopVideo()
@@ -505,12 +537,12 @@ final class HostSession {
         switch message {
         case let .macAudio(samples):
             // 切断後 (バックグラウンドに移ったあと) も、送信途中のオーディオが少し届く。再生すると停止したはずの音が再び出るので破棄する
-            if playsMacAudio, isForeground {
+            if playsMacAudio, isForeground, !isWindows {
                 BackgroundAudio.shared.macAudio.feed(samples)
             }
             return
         case let .macAudioOpus(packet):
-            if playsMacAudio, isForeground {
+            if playsMacAudio, isForeground, !isWindows {
                 BackgroundAudio.shared.macAudio.feedOpus(packet)
             }
             return
@@ -556,13 +588,13 @@ final class HostSession {
             }
             // 接続しただけでは戻さない。接続直後に Mac に切断されることが続くときに、0.5 秒おきに再接続し続けないように
             retryDelay = .milliseconds(500)
-            hostStatus = status
+            updateHostStatus(status)
             phase = .connected
             // Mac は接続のたびにディスプレイ全体から始めるので、拡大していれば要求し直す
             if !requestedRegion.isFull {
                 send(.videoRegion(requestedRegion))
             }
-            if playsMacAudio, isForeground {
+            if playsMacAudio, isForeground, !isWindows {
                 sendMacAudioCodec()
                 send(.macAudio(isEnabled: true))
             }
@@ -570,7 +602,7 @@ final class HostSession {
             requestFrameRateIfChanged()
             startVideoIfNeeded()
         case let .hostStatus(status):
-            hostStatus = status
+            updateHostStatus(status)
         case let .displays(displays, shownID):
             self.displays = displays
             showDisplay(shownID)

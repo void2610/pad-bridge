@@ -40,6 +40,19 @@ public struct KeyModifiers: OptionSet, Codable, Sendable, Hashable {
     public static let command = KeyModifiers(rawValue: 1 << 3)
 }
 
+/// Host が動いている OS。Windows の Host だけが "windows" を送る。
+/// 項目が無い・null・未知の値は Mac として扱い、デコードに失敗しない
+/// (古い Mac の Host や、将来の別の OS の Host と組み合わせても接続できるように)。
+public enum HostPlatform: String, Codable, Sendable, Equatable {
+    case mac
+    case windows
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self = (try? container.decode(String.self)) == "windows" ? .windows : .mac
+    }
+}
+
 public struct HostStatus: Codable, Sendable, Equatable {
     public var canCaptureScreen: Bool
     public var canControlInput: Bool
@@ -53,6 +66,13 @@ public struct HostStatus: Codable, Sendable, Equatable {
     public var typelessUsesOtherMicrophone: Bool
     /// iPad のマイクの音声を Opus (`WireMessage.audioOpus`) で受け付けるか。古い Host からは届かないので、そのときは無圧縮で送る。
     public var acceptsOpusMicrophone: Bool?
+    /// Host の OS。古い Mac の Host からは届かないので nil のときは Mac として扱う。
+    /// この項目を知らない古い iPad アプリは読み飛ばす。
+    public var platform: HostPlatform?
+
+    public var isWindows: Bool {
+        platform == .windows
+    }
 
     public init(
         canCaptureScreen: Bool,
@@ -60,7 +80,8 @@ public struct HostStatus: Codable, Sendable, Equatable {
         canRelayMicrophone: Bool = true,
         typelessCannotReadPadMicrophone: Bool = false,
         typelessUsesOtherMicrophone: Bool = false,
-        acceptsOpusMicrophone: Bool? = nil
+        acceptsOpusMicrophone: Bool? = nil,
+        platform: HostPlatform? = nil
     ) {
         self.canCaptureScreen = canCaptureScreen
         self.canControlInput = canControlInput
@@ -68,6 +89,7 @@ public struct HostStatus: Codable, Sendable, Equatable {
         self.typelessCannotReadPadMicrophone = typelessCannotReadPadMicrophone
         self.typelessUsesOtherMicrophone = typelessUsesOtherMicrophone
         self.acceptsOpusMicrophone = acceptsOpusMicrophone
+        self.platform = platform
     }
 }
 

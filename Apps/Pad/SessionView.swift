@@ -28,18 +28,26 @@ struct SessionView: View {
     }
 
     private var buildNotice: String? {
-        session.mismatchedHostCommit.map { "Mac の PadBridge Host と iPad アプリのビルドが一致しません (Mac: \($0)、iPad: \(BuildCommit.current() ?? "?"))。片方だけ古いと、正しく動作しないことがあります。" }
+        session.mismatchedHostCommit.map {
+            session.isWindows
+                ? "Windows の PadBridge Host と iPad アプリのビルドが一致しません (Windows: \($0)、iPad: \(BuildCommit.current() ?? "?"))。片方だけ古いと、正しく動作しないことがあります。"
+                : "Mac の PadBridge Host と iPad アプリのビルドが一致しません (Mac: \($0)、iPad: \(BuildCommit.current() ?? "?"))。片方だけ古いと、正しく動作しないことがあります。"
+        }
     }
 
     // ロック中は macOS が画面キャプチャとロック画面への合成を制限するので、黒いまま止まっている理由を表示する
     private var lockNotice: String? {
-        session.isMacScreenLocked ? "Mac の画面がロックされています。ロック中は映像が止まり、iPad からの入力が反映されないことがあります。" : nil
+        session.isMacScreenLocked
+            ? (session.isWindows
+                ? "PC の画面がロックされています。ロック中は映像が止まり、iPad からの入力が反映されないことがあります。"
+                : "Mac の画面がロックされています。ロック中は映像が止まり、iPad からの入力が反映されないことがあります。")
+            : nil
     }
 
     @ViewBuilder
     private var statusOverlay: some View {
         VStack {
-            ForEach([permissionNotice, relayNotice, session.microphoneNotice, lockNotice, buildNotice].compactMap(\.self), id: \.self) { notice in
+            ForEach([permissionNotice, relayNotice, session.isWindows ? nil : session.microphoneNotice, lockNotice, buildNotice].compactMap(\.self), id: \.self) { notice in
                 Label(notice, systemImage: "exclamationmark.triangle.fill")
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -72,7 +80,7 @@ struct SessionView: View {
             if session.isHostBusy || session.isUnreachable {
                 Text(session.isHostBusy
                     ? busyMessage
-                    : "Mac に接続できません。Mac がスリープしていないか、Mac で PadBridge Host が起動しているかを確認してください。")
+                    : "接続先に接続できません。接続先がスリープしていないか、接続先で PadBridge Host が起動しているかを確認してください。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -95,7 +103,8 @@ struct SessionView: View {
     }
 
     private var permissionNotice: String? {
-        guard let status = session.hostStatus else { return nil }
+        // Windows の Host には Mac のような画面収録・アクセシビリティの許可がない
+        guard let status = session.hostStatus, !session.isWindows else { return nil }
         var missing: [String] = []
         if !status.canCaptureScreen { missing.append("画面収録") }
         if !status.canControlInput { missing.append("アクセシビリティ") }
@@ -104,7 +113,8 @@ struct SessionView: View {
     }
 
     private var relayNotice: String? {
-        guard let status = session.hostStatus else { return nil }
+        // マイクと Typeless の案内は Windows では出さない
+        guard let status = session.hostStatus, !session.isWindows else { return nil }
         if !status.canRelayMicrophone {
             return "iPad のマイクを Mac で使うには、Mac で「PadBridge Host」に「システムオーディオの録音」を許可してください。"
         }
