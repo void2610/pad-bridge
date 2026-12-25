@@ -690,7 +690,7 @@ sealed class Tests
         var keyLog = InputLog.Key(0x06, isDown: true, KeyModifiers.Control);
         Check(keyLog.Contains("仮想キー=0x43") && keyLog.Contains("スキャンコード=0x2E")
               && keyLog.Contains("修飾キー=Ctrl"), $"キー入力のログ ({keyLog})");
-        Check(InputLog.MouseButton(MouseButton.Left, true, 480, 270).Contains("左ボタン 押下 位置=(480,270)"),
+        Check(InputLog.MouseButtonPress(MouseButton.Left, true, 480, 270).Contains("左ボタン 押下 位置=(480,270)"),
             "クリックのログ");
         Check(InputLog.Ime(open: true).Contains("VK_IME_ON"), "かなのログ");
         Check(InputLog.Ime(open: false).Contains("VK_IME_OFF"), "英数のログ");

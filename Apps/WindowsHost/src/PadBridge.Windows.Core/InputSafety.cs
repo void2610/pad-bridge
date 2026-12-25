@@ -111,7 +111,7 @@ public sealed class InputGate(int? onlyProcessId)
 /// 普段の起動ではキーや文字の内容をログに残さないので、この整形は確認のときだけ使う。
 public static class InputLog
 {
-    public static string MouseButton(MouseButton mouseButton, bool isDown, double x, double y) =>
+    public static string MouseButtonPress(MouseButton mouseButton, bool isDown, double x, double y) =>
         $"入力(ログのみ): マウス {(mouseButton == MouseButton.Left ? "左" : "右")}ボタン"
         + $" {(isDown ? "押下" : "解放")} 位置=({x:F0},{y:F0})";
 

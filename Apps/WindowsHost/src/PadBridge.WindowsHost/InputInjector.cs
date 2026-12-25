@@ -287,7 +287,7 @@ public sealed class InputInjector
         }
         if (_safety.LogOnly)
         {
-            Log.Write(InputLog.MouseButton(button, isDown, _location.X, _location.Y));
+            Log.Write(InputLog.MouseButtonPress(button, isDown, _location.X, _location.Y));
             return;
         }
         var (x, y) = AbsolutePoint(_location.X, _location.Y);
