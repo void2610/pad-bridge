@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- ビルドしたコミット。iPad との不一致を通知するために Host が接続時に送る (Mac 版の PadBridgeCommit と同じ) -->
+    <PadBridgeCommit Condition="'$(PadBridgeCommit)' == ''">unknown</PadBridgeCommit>
+    <InformationalVersion>$(PadBridgeCommit)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+</Project>

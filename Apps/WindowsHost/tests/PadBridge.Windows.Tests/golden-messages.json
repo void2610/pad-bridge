@@ -1,0 +1,314 @@
+{
+  "acknowledgeVideoFrames": {
+    "acknowledgeVideoFrames": {}
+  },
+  "buildCommit": {
+    "buildCommit": {
+      "_0": "a90341a"
+    }
+  },
+  "desktopSwipeLeft": {
+    "desktopSwipe": {
+      "_0": "left"
+    }
+  },
+  "desktopSwipeUp": {
+    "desktopSwipe": {
+      "_0": "up"
+    }
+  },
+  "displays": {
+    "displays": {
+      "_0": [
+        {
+          "id": 1,
+          "name": "DELL U2720Q",
+          "placement": "main"
+        },
+        {
+          "id": 2,
+          "name": "名称不明のディスプレイ",
+          "placement": "left"
+        }
+      ],
+      "shownID": 1
+    }
+  },
+  "helloControl": {
+    "hello": {
+      "deviceName": "iPad",
+      "maxVideoHeight": 0,
+      "maxVideoWidth": 0,
+      "role": "control"
+    }
+  },
+  "helloVideo": {
+    "hello": {
+      "deviceName": "",
+      "maxVideoHeight": 1640,
+      "maxVideoWidth": 2360,
+      "role": "video"
+    }
+  },
+  "hostBusy": {
+    "hostBusy": {}
+  },
+  "hostBusyBy": {
+    "hostBusyBy": {
+      "deviceName": "iPhone"
+    }
+  },
+  "hostStatus": {
+    "hostStatus": {
+      "_0": {
+        "acceptsOpusMicrophone": false,
+        "canCaptureScreen": true,
+        "canControlInput": true,
+        "canRelayMicrophone": false,
+        "typelessCannotReadPadMicrophone": false,
+        "typelessUsesOtherMicrophone": false
+      }
+    }
+  },
+  "hostStatusNilOpus": {
+    "hostStatus": {
+      "_0": {
+        "canCaptureScreen": false,
+        "canControlInput": false,
+        "canRelayMicrophone": true,
+        "typelessCannotReadPadMicrophone": false,
+        "typelessUsesOtherMicrophone": false
+      }
+    }
+  },
+  "insertText": {
+    "insertText": {
+      "_0": "こんにちは 👋"
+    }
+  },
+  "key": {
+    "key": {
+      "isDown": true,
+      "modifiers": 9,
+      "usage": 40
+    }
+  },
+  "keyAllModifiers": {
+    "key": {
+      "isDown": true,
+      "modifiers": 15,
+      "usage": 224
+    }
+  },
+  "keyNoModifiers": {
+    "key": {
+      "isDown": false,
+      "modifiers": 0,
+      "usage": 145
+    }
+  },
+  "macAudio": {
+    "macAudio": {
+      "isEnabled": true
+    }
+  },
+  "macAudioCodecOpus": {
+    "macAudioCodec": {
+      "_0": "opus"
+    }
+  },
+  "macAudioCodecPcm": {
+    "macAudioCodec": {
+      "_0": "pcm"
+    }
+  },
+  "macInputModeAlphanumeric": {
+    "macInputMode": {
+      "_0": "alphanumeric"
+    }
+  },
+  "macInputModeKana": {
+    "macInputMode": {
+      "_0": "kana"
+    }
+  },
+  "macInputModeOther": {
+    "macInputMode": {
+      "_0": "other"
+    }
+  },
+  "macScreenLocked": {
+    "macScreenLocked": {
+      "_0": true
+    }
+  },
+  "microphoneRelay": {
+    "microphoneRelay": {
+      "isListening": true
+    }
+  },
+  "microphoneRelayFinish": {
+    "microphoneRelayFinish": {}
+  },
+  "microphoneRelayFinished": {
+    "microphoneRelayFinished": {}
+  },
+  "microphoneRelayHello": {
+    "microphoneRelayHello": {
+      "token": "t"
+    }
+  },
+  "microphoneRelayReady": {
+    "microphoneRelayReady": {
+      "isUsingPadMicrophone": true
+    }
+  },
+  "microphoneRelayStatus": {
+    "microphoneRelayStatus": {
+      "isAuthorized": false
+    }
+  },
+  "mouseButtonLeftDown": {
+    "mouseButton": {
+      "_0": "left",
+      "at": {
+        "x": 0.25,
+        "y": 0.75
+      },
+      "isDown": true
+    }
+  },
+  "mouseButtonRightUp": {
+    "mouseButton": {
+      "_0": "right",
+      "at": {
+        "x": 1,
+        "y": 0
+      },
+      "isDown": false
+    }
+  },
+  "mouseMove": {
+    "mouseMove": {
+      "_0": {
+        "x": 0.25,
+        "y": 0.75
+      }
+    }
+  },
+  "moveFrontWindow": {
+    "moveFrontWindow": {
+      "toDisplay": 2
+    }
+  },
+  "releaseHeldInput": {
+    "releaseHeldInput": {}
+  },
+  "requestKeyFrame": {
+    "requestKeyFrame": {}
+  },
+  "scroll": {
+    "scroll": {
+      "dx": 0.01,
+      "dy": -0.02
+    }
+  },
+  "selectDisplay": {
+    "selectDisplay": {
+      "id": 2
+    }
+  },
+  "sessionIdleTimeout": {
+    "sessionIdleTimeout": {}
+  },
+  "showDock": {
+    "showDock": {}
+  },
+  "takeOver": {
+    "takeOver": {
+      "deviceName": "iPhone"
+    }
+  },
+  "videoFrameRate": {
+    "videoFrameRate": {
+      "_0": 30
+    }
+  },
+  "videoFrameReceived": {
+    "videoFrameReceived": {
+      "presentationTimeMicros": 1234567890123
+    }
+  },
+  "videoQuality": {
+    "videoQuality": {
+      "isReduced": true
+    }
+  },
+  "videoRegion": {
+    "videoRegion": {
+      "_0": {
+        "height": 0.5,
+        "width": 0.5,
+        "x": 0.25,
+        "y": 0.125
+      }
+    }
+  },
+  "videoRegionFull": {
+    "videoRegion": {
+      "_0": {
+        "height": 1,
+        "width": 1,
+        "x": 0,
+        "y": 0
+      }
+    }
+  },
+  "videoStats": {
+    "videoStats": {
+      "_0": {
+        "bitRate": 8000000,
+        "codec": 1,
+        "frameRate": 60,
+        "height": 1080,
+        "maximumBitRate": 8294400,
+        "roundTripMillis": 42,
+        "width": 1920
+      }
+    }
+  },
+  "videoStatsNil": {
+    "videoStats": {
+      "_0": {
+        "bitRate": 1500000,
+        "codec": 0,
+        "height": 720,
+        "maximumBitRate": 8000000,
+        "width": 1280
+      }
+    }
+  },
+  "voiceInput": {
+    "voiceInput": {
+      "isActive": true
+    }
+  },
+  "voiceInputState": {
+    "voiceInputState": {
+      "isActive": false
+    }
+  },
+  "welcome": {
+    "welcome": {
+      "hostName": "PC",
+      "status": {
+        "acceptsOpusMicrophone": false,
+        "canCaptureScreen": true,
+        "canControlInput": true,
+        "canRelayMicrophone": false,
+        "typelessCannotReadPadMicrophone": false,
+        "typelessUsesOtherMicrophone": false
+      }
+    }
+  }
+}

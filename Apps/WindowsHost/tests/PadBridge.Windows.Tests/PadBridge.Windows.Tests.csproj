@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>PadBridge.Windows.Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\PadBridge.Windows.Core\PadBridge.Windows.Core.csproj" />
+    <None Include="golden-messages.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
