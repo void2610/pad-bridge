@@ -21,13 +21,13 @@ struct ConnectionStatsView: View {
                             row("最大フレームレート", frameRate < PreferredFrameRate.normal ? "\(frameRate) fps (低電力モードまたは本体の温度上昇のため下げています)" : "\(frameRate) fps")
                         }
                     } else {
-                        Text("Mac から映像の情報を待っています")
+                        Text(session.isWindows ? "PC から映像の情報を待っています" : "Mac から映像の情報を待っています")
                             .foregroundStyle(.secondary)
                     }
                 } header: {
                     Text("映像")
                 } footer: {
-                    Text("2 秒ごとに更新します。画面に変化がない間は Mac が映像を送らないため、フレームレートは 0 になります。往復遅延は、Mac がフレームを送信してから iPad の受信確認が届くまでの時間です。")
+                    Text(session.isWindows ? "2 秒ごとに更新します。画面に変化がない間は PC が映像を送らないため、フレームレートは 0 になります。往復遅延は、PC がフレームを送信してから iPad の受信確認が届くまでの時間です。" : "2 秒ごとに更新します。画面に変化がない間は Mac が映像を送らないため、フレームレートは 0 になります。往復遅延は、Mac がフレームを送信してから iPad の受信確認が届くまでの時間です。")
                 }
                 Section("接続") {
                     if let route = session.route {
@@ -35,10 +35,13 @@ struct ConnectionStatsView: View {
                     }
                     // 片方だけ古いビルドのまま動いていないかを確認できるように
                     row("ビルド (iPad)", BuildCommit.current() ?? "不明")
-                    row("ビルド (Mac)", session.hostCommit ?? "不明")
+                    row(session.isWindows ? "ビルド (Windows)" : "ビルド (Mac)", session.hostCommit ?? "不明")
                 }
-                Section("サウンド") {
-                    row("Mac のサウンド", session.playsMacAudio ? (BackgroundAudio.shared.macAudio.canDecodeOpus ? "Opus で再生中" : "非圧縮で再生中") : "再生していません")
+                // PC のサウンドの再生は Windows の Host が対応していない
+                if !session.isWindows {
+                    Section("サウンド") {
+                        row("Mac のサウンド", session.playsMacAudio ? (BackgroundAudio.shared.macAudio.canDecodeOpus ? "Opus で再生中" : "非圧縮で再生中") : "再生していません")
+                    }
                 }
             }
             .navigationTitle("接続状況")

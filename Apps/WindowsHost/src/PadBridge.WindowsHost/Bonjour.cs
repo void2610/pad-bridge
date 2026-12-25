@@ -142,4 +142,32 @@ public static class LocalAddresses
         }
         return result;
     }
+
+    /// iPad に入力してもらう LAN と Tailscale の IPv4 アドレス。トレイに全部出す。
+    public static IReadOnlyList<string> ReadReachable()
+    {
+        var candidates = new List<ReachableAddresses.Candidate>();
+        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (adapter.OperationalStatus != OperationalStatus.Up)
+            {
+                continue;
+            }
+            var isPointToPoint = PeerAddressPolicy.IsPointToPointInterface(
+                (int)adapter.NetworkInterfaceType);
+            foreach (var unicast in adapter.GetIPProperties().UnicastAddresses)
+            {
+                var address = unicast.Address;
+                var bytes = address.GetAddressBytes();
+                candidates.Add(new ReachableAddresses.Candidate(
+                    address.ToString(),
+                    bytes,
+                    address.AddressFamily == AddressFamily.InterNetwork,
+                    isPointToPoint,
+                    IPAddress.IsLoopback(address),
+                    bytes.Length == 4 && bytes[0] == 169 && bytes[1] == 254));
+            }
+        }
+        return ReachableAddresses.Select(candidates);
+    }
 }

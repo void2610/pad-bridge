@@ -10,7 +10,8 @@ public sealed record HostOptions(
     bool LoopbackOnly,
     int Port,
     string HostName,
-    HostSettings Settings);
+    HostSettings Settings,
+    InputSafetyOptions? Safety = null);
 
 /// iPad からの接続を受け付け、画面を送って操作を受ける。Mac 版の HostServer と同じ振る舞い。
 public sealed class HostServer : IDisposable
@@ -29,7 +30,6 @@ public sealed class HostServer : IDisposable
     private readonly System.Threading.Timer _displayTimer;
 
     private TcpListener? _listener;
-    private string? _listeningEndpoint;
     private int? _listeningPort;
     private string? _listenError;
     private IntPtr _powerRequest;
@@ -57,29 +57,49 @@ public sealed class HostServer : IDisposable
     {
         get
         {
+            string? clientName;
+            string? displayName;
+            int? listeningPort;
+            string? listenError;
             lock (_gate)
             {
-                if (_clientName is { } name)
-                {
-                    var display = ShownDisplay?.Name ?? "";
-                    return _video is null ? $"{name} が接続中" : $"{name} が接続中 ({display})";
-                }
-                if (_listeningEndpoint is { } endpoint)
-                {
-                    var waiting = $"iPad の接続を待っています ({endpoint})";
-                    // 既定のポートが開けず別のポートで待っているときは、その理由も出す
-                    return _listeningPort != _options.Port && _listenError is { } error
-                        ? $"{waiting}。ポート {_options.Port} は開けませんでした: {error}"
-                        : waiting;
-                }
-                return _listenError is { } reason
-                    ? $"待ち受けできません: {reason}"
-                    : "待ち受けを準備しています";
+                clientName = _clientName;
+                displayName = ShownDisplay?.Name;
+                listeningPort = _listeningPort;
+                listenError = _listenError;
             }
+            if (clientName is { } name)
+            {
+                return _video is null ? $"{name} が接続中" : $"{name} が接続中 ({displayName ?? ""})";
+            }
+            if (listeningPort is { } port)
+            {
+                // iPad に入力するアドレスが分かるよう、LAN と Tailscale のアドレスとポートを出す
+                var endpoints = ReachableEndpoints(port);
+                var waiting = endpoints.Count > 0
+                    ? $"iPad の接続を待っています ({string.Join(", ", endpoints)})"
+                    : $"iPad の接続を待っています (ポート {port})";
+                // 既定のポートが開けず別のポートで待っているときは、その理由も出す
+                return port != _options.Port && listenError is { } error
+                    ? $"{waiting}。ポート {_options.Port} は開けませんでした: {error}"
+                    : waiting;
+            }
+            return listenError is { } reason
+                ? $"待ち受けできません: {reason}"
+                : "待ち受けを準備しています";
         }
     }
 
-    /// 実際に待ち受けているポート。待ち受けていない間は null。
+    /// iPad に入力できる「アドレス:ポート」の一覧。トレイのメニューからコピーできる。
+    public IReadOnlyList<string> ReachableEndpoints() =>
+        ListeningPort is { } port ? ReachableEndpoints(port) : [];
+
+    private IReadOnlyList<string> ReachableEndpoints(int port) =>
+        _options.LoopbackOnly
+            ? [$"127.0.0.1:{port}"]
+            : ReachableAddresses.Endpoints(LocalAddresses.ReadReachable(), port);
+
+    /// 実際に待ち受けているポート    /// 実際に待ち受けているポート。待ち受けていない間は null。
     /// Bonjour にはこのポートを登録する (待ち受けに成功してから)。
     public int? ListeningPort
     {
@@ -95,7 +115,7 @@ public sealed class HostServer : IDisposable
     public HostServer(HostOptions options)
     {
         _options = options;
-        _injector = new InputInjector(action => _inputQueue.Writer.TryWrite(action));
+        _injector = new InputInjector(action => _inputQueue.Writer.TryWrite(action), options.Safety);
         _idleTimer = new System.Threading.Timer(_ => ReleaseIdleSession(), null, Timeout.Infinite, Timeout.Infinite);
         _statsTimer = new System.Threading.Timer(_ => SendStats(), null, Timeout.Infinite, Timeout.Infinite);
         _displayTimer = new System.Threading.Timer(_ => RefreshDisplays(), null,
@@ -153,7 +173,6 @@ public sealed class HostServer : IDisposable
                 Log.Write($"待ち受けが止まりました: {e.Message}。2 秒後に作り直します");
                 lock (_gate)
                 {
-                    _listeningEndpoint = null;
                     _listeningPort = null;
                     _listenError = e.Message;
                 }
@@ -187,7 +206,6 @@ public sealed class HostServer : IDisposable
                     listener.Start();
                     lock (_gate)
                     {
-                        _listeningEndpoint = listener.LocalEndpoint.ToString();
                         _listeningPort = port;
                         _listenError = requestedError;
                     }
@@ -207,7 +225,6 @@ public sealed class HostServer : IDisposable
         }
         lock (_gate)
         {
-            _listeningEndpoint = null;
             _listeningPort = null;
             _listenError = requestedError;
         }
@@ -718,6 +735,28 @@ public sealed class HostServer : IDisposable
 
     private void MoveFrontWindow(uint toDisplay)
     {
+        // 安全装置: ログだけの確認では SetWindowPos に渡さず、対象プロセスを限る確認では
+        // 前面のウィンドウが対象のものでなければ捨てて以後の入力を止める
+        if (_options.Safety?.LogOnly == true)
+        {
+            Log.Write($"入力(ログのみ): 最前面のウィンドウをディスプレイ {toDisplay} へ移動");
+            return;
+        }
+        if (_options.Safety?.OnlyProcessId is { } target)
+        {
+            var foreground = NativeMethods.GetForegroundWindow();
+            uint foregroundProcessId = 0;
+            if (foreground != IntPtr.Zero)
+            {
+                NativeMethods.GetWindowThreadProcessId(foreground, out foregroundProcessId);
+            }
+            if ((int)foregroundProcessId != target)
+            {
+                PostInput(() => _injector.StopForSafety(
+                    $"最前面のウィンドウが対象プロセス ({target}) のものではありません"));
+                return;
+            }
+        }
         if (!_selection.Contains(toDisplay))
         {
             if (_selection.Announcement is { } announcement)

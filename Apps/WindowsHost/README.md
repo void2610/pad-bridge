@@ -1,8 +1,14 @@
 # PadBridge Windows Host
 
 iPad の PadBridge から Windows の画面を見て、クリックとキーボードで操作するための Host。
-通信の決まりは Mac 版 Host と同じで、今の iPad アプリがそのままつながる。
-マイク、Typeless、PC の音の再生は扱わない。
+通信の決まりは Mac 版 Host と同じで、iPad アプリがそのままつながる。
+マイク、Typeless、PC の音の再生は扱わない (iPad 側でも、Windows につないでいる間は
+それらのボタンや設定を表示しない)。
+
+使う人向けの手順は、ルートの README の「Windows PC で使う」にある。
+exe を置いて起動し、初回は Windows のファイアウォールでプライベート ネットワークを
+許可し、トレイに表示されるアドレスを iPad で選ぶか入力する。終わるときは
+トレイメニューの「終了」。
 
 ## 構成
 
@@ -30,23 +36,36 @@ iPad の PadBridge から Windows の画面を見て、クリックとキーボ�
 - 入力は SendInput。座標は仮想デスクトップ全体に対する絶対座標で送るので、
   複数ディスプレイや拡大率が 100% でなくても物理座標の正しい位置に届く。
   修飾キーは Command を Win キー、Option を Alt キーに対応させる。
+  iPad アプリは Windows につないでいる間、ハードウェアキーボードの ⌘ を Ctrl として
+  送るので、⌘C などが Ctrl+C になり、⌘L が Win+L になってロックされることはない。
+  Win キーはキーボード上部のバーの Win と「Windows のショートカット」から送る。
+  ダブルクリックの位置合わせは押すときだけで、離すときは実際の位置のまま送る
+  (短いドラッグを無かったことにしないため)。
   英数・かなは `VK_IME_OFF` / `VK_IME_ON` で IME を切・入する。英数ではキーボード配列を
   切り替えない。前面が日本語以外の配列のときだけ、かなで日本語配列への切り替えを依頼する
   (そうしないと `VK_IME_ON` が効かない)。変換中など切り替わらなければ、既定の IME
   ウィンドウへ `WM_IME_CONTROL` を時間切れ付きで送って直接入・切する。状態も同じ方法で読む。
   文字入力 (`insertText`) は Unicode のまま送り、改行だけ Enter キーで送る。
-  ダブルクリックは、時間内・16pt 相当以内の 2 回目を 1 回目と同じ位置で押す。
-  キー入力の内容はログに残さない。
+  キー入力の内容はログに残さない (確認用の `--input-log-only` を付けたときを除く)。
 - 接続元は LAN と Tailscale の相手だけに絞る (Mac 版の `PeerAddressPolicy` と同じ判定)。
 - 待ち受けポートは既定で 39610。OS に予約されていて開けない PC があるので、
   開けないときは決まった順 (29610、49610、…) の別のポートを試す。
   Bonjour は Windows 標準の `DnsServiceRegister` で `_padbridge._tcp` を、
   実際に開いたポートで、待ち受けに成功してから登録する。
-  実際のアドレスとポート、開けなかった理由はトレイのメニューに出る。
+  実際に待ち受けている LAN と Tailscale の IPv4 アドレスとポート、開けなかった理由は
+  トレイのメニューに出る。アドレスはメニューから選んで「アドレス:ポート」の形で
+  コピーできる。iPad 側は Bonjour で見つけた相手には知らされたポートでつなぎ、
+  アドレスを手で入力するときも「アドレス:ポート」を受け付ける。
   登録に失敗しても待ち受けは続け、アドレスを直接指定すれば接続できる。
   IPv6 が無効な PC では IPv4 だけで待ち受ける。
 - `HostStatus` には必須の項目を全部送り、`"platform": "windows"` を足す。
-  今の iPad は読み飛ばす。
+  この項目を知らない古い iPad アプリは読み飛ばし、新しい iPad アプリは
+  項目が無い・null・未知の値を Mac として扱うので、古い Mac の Host との
+  組み合わせも今までどおり動く。
+- エンコーダの出力待ちが上限に達したまま 0.5 秒出力がなければ、待ちの記録を
+  捨てて受け付けを再開し、次をキーフレームにする。数フレームためてから出力する
+  型や、続けてフレームを捨てる型で映像が永久に止まらないようにするため。
+  出力が続いている間は捨てない。
 - 3 本指スワイプは、左右が仮想デスクトップの切り替え、上はタスクビュー、
   下はデスクトップの表示。Dock の表示はスタートメニューを開く。
 - 自動起動、レジストリ、ファイアウォールの設定は変更しない。
@@ -97,6 +116,18 @@ publish\PadBridge.WindowsHost.exe
 - `--log <パス>`: ログの書き出し先。
 - `--settings <パス>`: 設定ファイルの場所。既定はユーザープロファイル配下。
   選んだディスプレイはここに覚える。
+- `--input-log-only`: 確認用。届いた操作を SendInput、PostMessage、WM_IME_CONTROL、
+  SetWindowPos などに一切渡さず、送るはずだった内容 (ボタン、画面上の位置、仮想キー、
+  スキャンコード、修飾キー、文字) をログに書くだけにする。
+- `--input-only-process <プロセス ID>`: 確認用。前面のウィンドウがそのプロセスのもので、
+  クリックやスクロールの位置がそのウィンドウの中にあり、かつその位置の一番上の
+  ウィンドウもそのプロセスのものであるときだけ入力を渡す。1 回でも外れたら、その入力を
+  捨て、押したままのキーとボタンを離し、以後の入力を全部止めてログに理由を書く
+  (止まったあとは Host を起動し直すまで入力を渡さない)。Win キーや Alt+Tab、
+  Ctrl+Esc などシステム全体に効くキーは渡さずログだけにする。
+
+どちらも指定しない普段の起動の動作は変わらず、キー入力の内容はログに残らない。
+知らない起動オプションがあると、読み違えたまま通常起動しないよう終了する。
 
 単体テスト:
 
@@ -106,14 +137,18 @@ dotnet run --project Apps\WindowsHost\tests\PadBridge.Windows.Tests -c Release
 
 ## 動作確認
 
-テスト用ウィンドウを全画面で開き、Host をループバックだけで起動して、
-テスト用クライアントから映像の受信と操作の送信を行う。
+テスト用ウィンドウを全画面で開き、Host をループバックだけ・入力はログのみで起動して、
+テスト用クライアントや iPad シミュレータから映像の受信と操作の送信を行い、
+操作が Host のログに「送るはずだった内容」として出ることで確かめる。
+この形では PC に入力が一切届かない。実際に SendInput で届くことを確かめる場合は、
+テスト用ウィンドウのプロセス ID を `--input-only-process` に指定し、
+テスト用ウィンドウが前面で全画面に表示されていることを確かめてからつなぐ。
 
 ```powershell
 dotnet build Apps\WindowsHost\tools\PadBridge.TestWindow -c Release
 dotnet build Apps\WindowsHost\tools\PadBridge.TestClient -c Release
 Apps\WindowsHost\tools\PadBridge.TestWindow\bin\Release\net10.0-windows10.0.22621.0\PadBridge.TestWindow.exe --log test-window.log
-Apps\WindowsHost\src\PadBridge.WindowsHost\bin\Release\net10.0-windows10.0.22621.0\PadBridge.WindowsHost.exe --loopback --log host.log
+Apps\WindowsHost\src\PadBridge.WindowsHost\bin\Release\net10.0-windows10.0.22621.0\PadBridge.WindowsHost.exe --loopback --input-log-only --log host.log
 Apps\WindowsHost\tools\PadBridge.TestClient\bin\Release\net10.0\PadBridge.TestClient.exe --host 127.0.0.1 --duration 18 --out out --actions actions.json
 ```
 

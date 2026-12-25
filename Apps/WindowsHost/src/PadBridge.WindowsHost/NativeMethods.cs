@@ -79,6 +79,15 @@ public static class NativeMethods
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr window);
 
+    // 対象プロセスを限る確認で、クリック位置の一番上のウィンドウを見る
+    [DllImport("user32.dll")]
+    public static extern IntPtr WindowFromPoint(Point point);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetAncestor(IntPtr window, uint flags);
+
+    public const uint GaRoot = 2;
+
     [DllImport("user32.dll")]
     public static extern IntPtr GetDesktopWindow();
 

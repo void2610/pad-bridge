@@ -46,7 +46,7 @@ public static class PeerAddressPolicy
             return true;
         }
         // 100.64.0.0/10 は携帯回線の CGNAT にも使われるので、この PC が Tailscale に入っているときだけ受け付ける
-        if (IsTailscale(address) && localAddresses.Any(local => IsTailscale(local.Address)))
+        if (IsTailscaleAddress(address) && localAddresses.Any(local => IsTailscaleAddress(local.Address)))
         {
             return true;
         }
@@ -73,7 +73,8 @@ public static class PeerAddressPolicy
         return address[10] == 0xFF && address[11] == 0xFF ? address[12..] : address;
     }
 
-    private static bool IsTailscale(byte[] address) =>
+    /// Tailscale が割り当てる範囲のアドレスか。トレイに出すアドレスの選択にも使う。
+    public static bool IsTailscaleAddress(byte[] address) =>
         Matches(address, TailscaleIPv4.Address, TailscaleIPv4.PrefixLength)
         || Matches(address, TailscaleIPv6.Address, TailscaleIPv6.PrefixLength);
 

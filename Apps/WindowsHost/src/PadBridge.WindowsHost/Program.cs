@@ -15,6 +15,35 @@ public static class Program
             : Wire.Port;
         var hostName = OptionValue(args, "--host-name") ?? Environment.MachineName;
         Log.SetPath(OptionValue(args, "--log"));
+        // 安全装置の指定を読み違えたまま通常起動しないよう、知らないオプションは止める
+        if (UnknownOption(args) is { } unknown)
+        {
+            Log.Write($"知らない起動オプションです: {unknown}");
+            return 2;
+        }
+        var onlyProcessText = OptionValue(args, "--input-only-process");
+        int? onlyProcessId = null;
+        if (args.Contains("--input-only-process"))
+        {
+            if (onlyProcessText is null || !int.TryParse(onlyProcessText, out var parsedProcessId)
+                || parsedProcessId <= 0)
+            {
+                Log.Write("--input-only-process にはプロセス ID を指定してください");
+                return 2;
+            }
+            onlyProcessId = parsedProcessId;
+        }
+        var safety = new InputSafetyOptions(args.Contains("--input-log-only"), onlyProcessId);
+        if (safety.LogOnly)
+        {
+            Log.Write("入力はログのみにします (--input-log-only)。"
+                + "SendInput・PostMessage・WM_IME_CONTROL・SetWindowPos には渡しません");
+        }
+        if (safety.OnlyProcessId is { } targetProcessId)
+        {
+            Log.Write($"入力はプロセス {targetProcessId} のウィンドウにだけ渡します"
+                + " (--input-only-process)。条件から外れたら以後の入力を全部止めます");
+        }
         if (console)
         {
             NativeMethods.AllocConsole();
@@ -32,7 +61,7 @@ public static class Program
         }
 
         var settings = HostSettings.Load(OptionValue(args, "--settings"), Log.Write);
-        using var server = new HostServer(new HostOptions(loopbackOnly, port, hostName, settings));
+        using var server = new HostServer(new HostOptions(loopbackOnly, port, hostName, settings, safety));
         using var form = new HostForm(server, console);
 
         // Bonjour には実際に待ち受けているポートを登録する。待ち受けに成功してから登録し、
@@ -63,7 +92,10 @@ public static class Program
                 }
             }
         }
-        server.StateChanged += SyncBonjour;
+        // StateChanged は HostServer のロックを持ったまま呼ばれることがあり、SyncBonjour は
+        // bonjourGate を持ったまま ListeningPort (同じロック) を読む。呼び出し側を待たせると
+        // ロックの順番が逆になって止まりうるので、別のスレッドに回す
+        server.StateChanged += () => ThreadPool.QueueUserWorkItem(_ => SyncBonjour());
         server.Start();
         SyncBonjour();
         if (console)
@@ -91,6 +123,29 @@ public static class Program
         var index = Array.IndexOf(args, name);
         return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
     }
+
+    private static string? UnknownOption(string[] args)
+    {
+        var flags = new[] { "--loopback", "--console", "--input-log-only" };
+        var valued = new[]
+        {
+            "--port", "--host-name", "--log", "--settings", "--input-only-process",
+        };
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (flags.Contains(args[i]))
+            {
+                continue;
+            }
+            if (valued.Contains(args[i]))
+            {
+                i++;
+                continue;
+            }
+            return args[i];
+        }
+        return null;
+    }
 }
 
 /// タスクトレイ常駐と、画面構成・ロック・前面ウィンドウ・IME の監視。
@@ -99,6 +154,8 @@ public sealed class HostForm : Form
     private readonly HostServer _server;
     private readonly NotifyIcon _trayIcon;
     private readonly ToolStripMenuItem _statusItem;
+    private readonly ContextMenuStrip _menu;
+    private readonly List<ToolStripMenuItem> _addressItems = [];
     private readonly System.Windows.Forms.Timer _inputModeTimer;
     private IntPtr _foregroundHook;
     private NativeMethods.WinEventProc? _foregroundCallback;
@@ -115,9 +172,12 @@ public sealed class HostForm : Form
 
         _statusItem = new ToolStripMenuItem(server.StatusText) { Enabled = false };
         var menu = new ContextMenuStrip();
+        _menu = menu;
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("終了", null, (_, _) => Exit());
+        // 開くたびに今のアドレスを並べ直す。選ぶと「アドレス:ポート」をコピーする
+        menu.Opening += (_, _) => RefreshAddressItems();
         _trayIcon = new NotifyIcon
         {
             Icon = LoadAppIcon(),
@@ -163,6 +223,35 @@ public sealed class HostForm : Form
             // 読めなければ既定のアイコンにする
         }
         return SystemIcons.Application;
+    }
+
+    private void RefreshAddressItems()
+    {
+        foreach (var item in _addressItems)
+        {
+            _menu.Items.Remove(item);
+            item.Dispose();
+        }
+        _addressItems.Clear();
+        var endpoints = _server.ReachableEndpoints();
+        for (var i = 0; i < endpoints.Count; i++)
+        {
+            var endpoint = endpoints[i];
+            var item = new ToolStripMenuItem($"アドレスをコピー: {endpoint}");
+            item.Click += (_, _) =>
+            {
+                try
+                {
+                    Clipboard.SetText(endpoint);
+                }
+                catch (Exception e)
+                {
+                    Log.Write($"アドレスをコピーできませんでした: {e.Message}");
+                }
+            };
+            _addressItems.Add(item);
+            _menu.Items.Insert(1 + i, item);
+        }
     }
 
     private void UpdateStatus()

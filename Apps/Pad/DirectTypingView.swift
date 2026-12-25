@@ -12,7 +12,7 @@ struct DirectTypingField: UIViewRepresentable {
         view.onText = { [weak session] text in session?.typeText(text) }
         view.onDeleteBackward = { [weak session] in session?.tapKey(usage: HIDUsage.backspace) }
         view.onPaste = { [weak session] text in session?.send(.insertText(text)) }
-        view.send = { [weak session] message in session?.send(message) }
+        view.send = { [weak session] message in session?.sendHardwareKey(message) }
         let bar = KeyAccessoryBar(session: session)
         bar.pasteTarget = view
         view.accessoryBar = bar

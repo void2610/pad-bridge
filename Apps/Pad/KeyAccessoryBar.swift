@@ -156,10 +156,25 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         guard let session else { return }
         for (modifier, button) in modifierButtons {
             button.showLatchState(session.modifierLatch.state(of: modifier))
+            // Windows では Ctrl / Alt / Win / Shift の表記にする (.command が Win キーになる)
+            button.setTitle(Self.modifierTitle(modifier, isWindows: session.isWindows))
         }
         let inputMode = session.macInputMode
         for (mode, button) in inputModeButtons {
             button.showCurrent(mode == inputMode)
+        }
+    }
+
+    private static func modifierTitle(_ modifier: KeyModifiers, isWindows: Bool) -> String {
+        switch (modifier, isWindows) {
+        case (.control, true): "Ctrl"
+        case (.option, true): "Alt"
+        case (.command, true): "Win"
+        case (.shift, true): "Shift"
+        case (.control, false): "⌃"
+        case (.option, false): "⌥"
+        case (.command, false): "⌘"
+        default: "⇧"
         }
     }
 
@@ -206,7 +221,13 @@ fileprivate class KeyCapButton: UIButton {
         fatalError("init(coder:) is not supported")
     }
 
-    /// 英数・かなのキーで、Mac の文字入力がこのキー側になっているか。
+    func setTitle(_ title: String) {
+        guard configuration?.title != title else { return }
+        configuration?.title = title
+        accessibilityLabel = title
+    }
+
+    /// 英数・かなのキーで、文字入力がこのキー側になっているか。
     func showCurrent(_ isCurrent: Bool) {
         guard self.isCurrent != isCurrent else { return }
         self.isCurrent = isCurrent

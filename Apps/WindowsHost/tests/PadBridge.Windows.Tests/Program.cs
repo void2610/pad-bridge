@@ -36,6 +36,9 @@ sealed class Tests
         SettingsRoundTrip();
         ClickSnapping();
         InsertTextSegments();
+        InputSafetyGates();
+        EncoderPendingWatchdogs();
+        ReachableAddressSelection();
         Console.WriteLine($"passed={_passed} failed={Failed}");
     }
 
@@ -629,6 +632,125 @@ sealed class Tests
         snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 32);
         Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 504, 270, 0.2, 0.5, 32),
             "拡大率を反映した距離で合わせる");
+    }
+
+    private void InputSafetyGates()
+    {
+        // 対象プロセスを限らなければ、今までどおり全部通る (Win キーも含む)
+        var gate = new InputGate(null);
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(isSystemKey: true, needsPoint: true, new InputGateContext(1, false, 2)),
+            "制限なしでは全部通る");
+
+        // 前面も位置も対象プロセスなら通る
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(false, true, new InputGateContext(100, true, 100)),
+            "対象ウィンドウの中のクリックは通る");
+        Equal(InputGateVerdict.Allow,
+            gate.Evaluate(false, false, new InputGateContext(100, null, null)),
+            "対象が前面ならキーは通る");
+
+        // システム全体に効くキーは渡さないが、確認は止めない
+        Equal(InputGateVerdict.SuppressSystemKey,
+            gate.Evaluate(true, false, new InputGateContext(100, null, null)),
+            "システム全体に効くキーは渡さない");
+        Check(!gate.IsStopped, "システム全体に効くキーでは止めない");
+        Check(SystemKeys.IsSystemKey(0xE3, KeyModifiers.Command), "Win キー自体");
+        Check(SystemKeys.IsSystemKey(0x0F, KeyModifiers.Command), "Win+L");
+        Check(SystemKeys.IsSystemKey(0x2B, KeyModifiers.Option), "Alt+Tab");
+        Check(SystemKeys.IsSystemKey(0x29, KeyModifiers.Control), "Ctrl+Esc");
+        Check(!SystemKeys.IsSystemKey(0x06, KeyModifiers.Control), "Ctrl+C は通常のキー");
+        Check(!SystemKeys.IsSystemKey(0xE2, KeyModifiers.Option), "Alt 自体は通常のキー");
+        Check(!SystemKeys.IsSystemKey(0x2B, KeyModifiers.None), "Tab 自体は通常のキー");
+
+        // 前面が対象でなければ止めて、以後は全部止める
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, false, new InputGateContext(200, null, null)),
+            "前面が対象でなければ止める");
+        Check(gate.IsStopped && gate.StopReason is not null, "止めた理由が残る");
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, true, new InputGateContext(100, true, 100)),
+            "止めたあとは条件を満たしても通さない");
+
+        // 位置が対象ウィンドウの外なら止める
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, true, new InputGateContext(100, false, 100)),
+            "ウィンドウの外のクリックで止める");
+
+        // 位置の一番上のウィンドウが別のプロセスなら止める (重なった通知など)
+        gate = new InputGate(100);
+        Equal(InputGateVerdict.Stop,
+            gate.Evaluate(false, true, new InputGateContext(100, true, 200)),
+            "一番上が別のプロセスなら止める");
+
+        // ログの整形: ボタン・位置・仮想キー・スキャンコード・修飾キーが分かる
+        var keyLog = InputLog.Key(0x06, isDown: true, KeyModifiers.Control);
+        Check(keyLog.Contains("仮想キー=0x43") && keyLog.Contains("スキャンコード=0x2E")
+              && keyLog.Contains("修飾キー=Ctrl"), $"キー入力のログ ({keyLog})");
+        Check(InputLog.MouseButton(MouseButton.Left, true, 480, 270).Contains("左ボタン 押下 位置=(480,270)"),
+            "クリックのログ");
+        Check(InputLog.Ime(open: true).Contains("VK_IME_ON"), "かなのログ");
+        Check(InputLog.Ime(open: false).Contains("VK_IME_OFF"), "英数のログ");
+    }
+
+    private void EncoderPendingWatchdogs()
+    {
+        // 上限に達したまま 0.5 秒出力がなければ、記録を捨てる判定になる
+        var watchdog = new EncoderPendingWatchdog(maxPendingFrames: 2);
+        Check(!watchdog.ShouldReset(2, 0), "上限に達した直後は捨てない");
+        Check(!watchdog.ShouldReset(2, 0.4), "0.5 秒未満は捨てない");
+        Check(watchdog.ShouldReset(2, 0.5), "0.5 秒出力がなければ捨てる");
+
+        // ためてから出力する型でも、出力が続いていれば捨てない
+        watchdog = new EncoderPendingWatchdog(maxPendingFrames: 2);
+        watchdog.ShouldReset(2, 0);
+        for (var i = 1; i <= 10; i++)
+        {
+            watchdog.Output(i * 0.4);
+            Check(!watchdog.ShouldReset(2, i * 0.4 + 0.1), "出力が続く間は捨てない");
+        }
+        Check(watchdog.ShouldReset(2, 10 * 0.4 + 0.6), "出力が止まれば捨てる");
+
+        // 上限未満では捨てない。間が空いてから急にたまっても、たまった時点から数える
+        watchdog = new EncoderPendingWatchdog(maxPendingFrames: 2);
+        watchdog.Output(0);
+        Check(!watchdog.ShouldReset(1, 10), "上限未満では捨てない");
+        Check(!watchdog.ShouldReset(2, 10), "急にたまってもすぐには捨てない");
+        Check(watchdog.ShouldReset(2, 10.5), "たまったまま 0.5 秒で捨てる");
+
+        // 捨てたあとは数え直す
+        watchdog.Reset(10.5);
+        Check(!watchdog.ShouldReset(2, 10.9), "捨てた直後は捨てない");
+        Check(watchdog.ShouldReset(2, 11.1), "再び止まれば捨てる");
+    }
+
+    private void ReachableAddressSelection()
+    {
+        ReachableAddresses.Candidate Candidate(
+            string address, bool pointToPoint = false, bool loopback = false, bool linkLocal = false) =>
+            new(address, IPAddress.Parse(address).GetAddressBytes(),
+                IsIPv4: !address.Contains(':'), pointToPoint, loopback, linkLocal);
+
+        var selected = ReachableAddresses.Select(
+        [
+            Candidate("192.0.2.10"),
+            Candidate("100.64.0.10", pointToPoint: true),
+            Candidate("198.51.100.20"),
+            Candidate("192.0.2.10"),
+            Candidate("10.0.0.2", pointToPoint: true),
+            Candidate("127.0.0.1", loopback: true),
+            Candidate("169.254.1.2", linkLocal: true),
+            Candidate("fd7a:115c:a1e0::1", pointToPoint: true),
+        ]);
+        // LAN を先に、Tailscale を後に。重なり・VPN・ループバック・リンクローカル・IPv6 は出さない
+        Check(selected.SequenceEqual(["192.0.2.10", "198.51.100.20", "100.64.0.10"]),
+            $"出すアドレスの選択 ({string.Join(",", selected)})");
+        Check(ReachableAddresses.Endpoints(selected, 29610)
+                .SequenceEqual(["192.0.2.10:29610", "198.51.100.20:29610", "100.64.0.10:29610"]),
+            "アドレスとポートの形");
     }
 
     private void InsertTextSegments()

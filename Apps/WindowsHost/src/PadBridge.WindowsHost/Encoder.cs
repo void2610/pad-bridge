@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using PadBridge.Windows.Core;
 using SharpGen.Runtime;
@@ -46,6 +47,8 @@ public sealed class VideoEncoder : IDisposable
     private readonly object _gate = new();
     /// エンコーダに渡して出力待ちのフレーム数の上限。これ以上たまっていたら新しいフレームを捨てる。
     public const int MaxPendingFrames = 2;
+    // 出力待ちが上限のまま出力が止まったら、待ちの記録を捨てて受け付けを再開する
+    private readonly EncoderPendingWatchdog _pendingWatchdog = new(MaxPendingFrames);
 
     private readonly Queue<(IMFSample Sample, bool ForceKeyFrame, long PresentationTimeMicros,
         VideoRegion Region)> _pendingInputs = [];
@@ -272,6 +275,38 @@ public sealed class VideoEncoder : IDisposable
         }
     }
 
+    private static double NowSeconds() =>
+        Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+
+    /// 出力待ちが上限のまま一定時間出力がなければ、待ちの記録を捨てて受け付けを再開する。
+    /// ためてから出力する型や、続けてフレームを捨てる型で映像が永久に止まらないようにする。
+    /// 捨てたら true。ScreenStreamer が受け付け可否を見る前にも呼ぶ。
+    public bool ResetStalePendingIfNeeded()
+    {
+        lock (_gate)
+        {
+            return !_disposed && ResetStalePending();
+        }
+    }
+
+    // _gate を持ったまま呼ぶ
+    private bool ResetStalePending()
+    {
+        var pending = _pendingInputs.Count + _submitted.Count;
+        if (!_pendingWatchdog.ShouldReset(pending, NowSeconds()))
+        {
+            return false;
+        }
+        while (_pendingInputs.Count > 0)
+        {
+            _pendingInputs.Dequeue().Sample.Dispose();
+        }
+        _submitted.Clear();
+        _pendingWatchdog.Reset(NowSeconds());
+        Log.Write($"エンコーダの出力が止まったので、出力待ち {pending} フレームの記録を捨てて受け付けを再開します");
+        return true;
+    }
+
     /// NV12 テクスチャを 1 フレームエンコードする。出力は Output イベントで届く。
     /// エンコーダが遅れて出力待ちがたまっているときは、遅延を伸ばさないよう受け付けずに false を返す。
     /// region はこのフレームに写っている拡大範囲で、出力まで一緒に持ち回る。
@@ -282,14 +317,24 @@ public sealed class VideoEncoder : IDisposable
         var accepted = false;
         lock (_gate)
         {
-            if (_disposed || _pendingInputs.Count + _submitted.Count >= MaxPendingFrames)
+            if (_disposed)
             {
                 return false;
+            }
+            if (_pendingInputs.Count + _submitted.Count >= MaxPendingFrames)
+            {
+                if (!ResetStalePending())
+                {
+                    return false;
+                }
+                // 捨てたフレームを参照しないよう、次はキーフレームにする
+                forceKeyFrame = true;
             }
             try
             {
                 var sample = CreateSample(texture, presentationTimeMicros);
                 accepted = true;
+                _pendingWatchdog.Observe(_pendingInputs.Count + _submitted.Count + 1, NowSeconds());
                 if (_isAsync)
                 {
                     _pendingInputs.Enqueue((sample, forceKeyFrame, presentationTimeMicros, region));
@@ -523,6 +568,7 @@ public sealed class VideoEncoder : IDisposable
             {
                 contiguous.Unlock();
             }
+            _pendingWatchdog.Output(NowSeconds());
             _pendingOutputs.Enqueue(new EncodedFrame(bytes, isKeyFrame, presentationTimeMicros,
                 ReadSequenceHeader(), SubmittedRegion(presentationTimeMicros)));
             if (!_isAsync)

@@ -8,7 +8,7 @@ struct RemoteScreenView: UIViewRepresentable {
 
     func makeUIView(context _: Context) -> RemoteScreenUIView {
         let view = RemoteScreenUIView(displayLayer: session.renderer.displayLayer)
-        view.send = { [weak session] message in session?.send(message) }
+        view.send = { [weak session] message in session?.sendHardwareKey(message) }
         view.sendPointer = { [weak session] messages in session?.sendPointer(messages) }
         view.onThreeFingerSwipe = { [weak session] direction in session?.swipeDesktop(direction) }
         view.onBottomEdgeSwipe = { [weak session] in session?.showDock() }
@@ -21,6 +21,7 @@ struct RemoteScreenView: UIViewRepresentable {
         view.isVideoShown = session.isVideoShown
         view.shownRegion = session.videoRegion
         view.displayID = session.shownDisplayID
+        view.accessibilityLabel = session.isWindows ? "Windows の画面" : "Mac の画面"
     }
 }
 

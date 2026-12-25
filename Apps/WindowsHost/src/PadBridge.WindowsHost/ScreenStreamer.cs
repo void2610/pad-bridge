@@ -236,6 +236,7 @@ public sealed class ScreenStreamer : IDisposable
             }
             return;
         }
+        _encoder.ResetStalePendingIfNeeded();
         if (_encoder.PendingCount >= VideoEncoder.MaxPendingFrames)
         {
             // エンコーダが遅れている間は新しいフレームを捨てる。NV12 のテクスチャも

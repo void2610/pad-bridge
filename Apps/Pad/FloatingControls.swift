@@ -1,3 +1,4 @@
+import PadBridgeKit
 import SwiftUI
 
 /// 画面の隅に浮かぶ操作パネル。Mac の画面を隠さないよう小さくまとめ、ドラッグで好きな隅へ動かせる。
@@ -66,6 +67,15 @@ struct FloatingControls: View {
         ("⌘Q (終了)", 0x14),
     ]
 
+    // Windows 用の最小限のショートカット。Win+L のように iPad から戻せなくなるものは入れない。
+    // modifiers の .command は Windows の Host で Win キーになる
+    private static let windowsShortcuts: [(title: String, usage: Int, modifiers: KeyModifiers)] = [
+        ("Win+E (エクスプローラー)", 0x08, .command),
+        ("Win+D (デスクトップの表示)", 0x07, .command),
+        ("Win+Tab (タスクビュー)", 0x2B, .command),
+        ("Win+Shift+S (スクリーンショット)", 0x16, [.command, .shift]),
+    ]
+
     private var corner: Corner {
         Corner(rawValue: cornerName) ?? .bottomTrailing
     }
@@ -94,8 +104,11 @@ struct FloatingControls: View {
             PanelButton(title: "Enter", systemImage: "return", isActive: false) {
                 session.tapKey(usage: HIDUsage.returnKey)
             }
-            TypelessButton(session: session)
-                .frame(width: 44, height: 44)
+            // マイクと Typeless は Windows の Host が対応していないので出さない
+            if !session.isWindows {
+                TypelessButton(session: session)
+                    .frame(width: 44, height: 44)
+            }
             PanelButton(title: isTyping ? "キーボードを閉じる" : "キーボード", systemImage: isTyping ? "keyboard.chevron.compact.down" : "keyboard", isActive: isTyping) {
                 isTyping.toggle()
             }
@@ -117,11 +130,20 @@ struct FloatingControls: View {
                         }
                     }
                 }
-                Toggle("Mac のサウンドを iPad で再生", systemImage: "speaker.wave.2", isOn: Binding(get: { session.playsMacAudio }, set: { session.setPlaysMacAudio($0) }))
-                // ハードウェアキーボードで押しても iPadOS が受け取ってしまい、Mac に届かないもの
-                Menu("Mac のショートカット", systemImage: "command") {
-                    ForEach(Self.reservedShortcuts, id: \.title) { shortcut in
-                        Button(shortcut.title) { session.sendShortcut(usage: shortcut.usage, modifiers: .command) }
+                if session.isWindows {
+                    Menu("Windows のショートカット", systemImage: "command") {
+                        Button("スタート") { session.showDock() }
+                        ForEach(Self.windowsShortcuts, id: \.title) { shortcut in
+                            Button(shortcut.title) { session.sendShortcut(usage: shortcut.usage, modifiers: shortcut.modifiers) }
+                        }
+                    }
+                } else {
+                    Toggle("Mac のサウンドを iPad で再生", systemImage: "speaker.wave.2", isOn: Binding(get: { session.playsMacAudio }, set: { session.setPlaysMacAudio($0) }))
+                    // ハードウェアキーボードで押しても iPadOS が受け取ってしまい、Mac に届かないもの
+                    Menu("Mac のショートカット", systemImage: "command") {
+                        ForEach(Self.reservedShortcuts, id: \.title) { shortcut in
+                            Button(shortcut.title) { session.sendShortcut(usage: shortcut.usage, modifiers: .command) }
+                        }
                     }
                 }
                 Button("操作一覧", systemImage: "hand.tap") { isShowingGuide = true }
@@ -135,7 +157,7 @@ struct FloatingControls: View {
             }
             .accessibilityLabel("その他")
             .sheet(isPresented: $isShowingGuide) {
-                GestureGuideView()
+                GestureGuideView(isWindows: session.isWindows)
             }
             .sheet(isPresented: $isShowingStats) {
                 ConnectionStatsView(session: session)
