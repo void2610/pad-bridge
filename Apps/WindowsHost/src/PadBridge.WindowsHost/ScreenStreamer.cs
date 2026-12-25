@@ -48,6 +48,13 @@ public sealed class ScreenStreamer : IDisposable
     private double _lastEncodedAt;
     private double? _smoothedRoundTrip;
     private bool _disposed;
+    // 映像の速さの内訳。取り込み・破棄・エンコードのどこで落ちているか分かるよう数える
+    private long _capturedCount;
+    private long _rateSkippedCount;
+    private long _flowDroppedCount;
+    private long _encoderBusyDroppedCount;
+    private long _outputCount;
+    private double _startedAt;
 
     public int OutputWidth { get; }
     public int OutputHeight { get; }
@@ -114,7 +121,8 @@ public sealed class ScreenStreamer : IDisposable
             // 古い Windows では枠が出る
         }
         _session.StartCapture();
-        Log.Write($"映像を開始しました: {_display.Name} {_display.PixelWidth}x{_display.PixelHeight} -> {OutputWidth}x{OutputHeight}");
+        _startedAt = Now();
+        Log.Write($"映像を開始しました: {_display.Name} {_display.PixelWidth}x{_display.PixelHeight} -> {OutputWidth}x{OutputHeight} ({_encoder.Name})");
     }
 
     private static GraphicsCaptureItem CreateCaptureItem(IntPtr monitor)
@@ -134,17 +142,25 @@ public sealed class ScreenStreamer : IDisposable
     {
         try
         {
-            using var frame = sender.TryGetNextFrame();
+            // たまっているフレームは古い順に捨てて、最新の 1 枚だけ使う (遅延をためない)
+            Direct3D11CaptureFrame? frame = null;
+            while (sender.TryGetNextFrame() is { } next)
+            {
+                frame?.Dispose();
+                frame = next;
+            }
             if (frame is null)
             {
                 return;
             }
+            using (frame)
             lock (_gate)
             {
                 if (_disposed)
                 {
                     return;
                 }
+                _capturedCount++;
                 var access = frame.Surface.As<IDirect3DDxgiInterfaceAccess>();
                 var iid = typeof(ID3D11Texture2D).GUID;
                 using var texture = new ID3D11Texture2D(access.GetInterface(in iid));
@@ -157,6 +173,7 @@ public sealed class ScreenStreamer : IDisposable
                 // フレームレートを超えた分は送らない
                 if (time - _lastEncodedAt < 1.0 / _frameRate - 0.002 && !_keyFrameRequested)
                 {
+                    _rateSkippedCount++;
                     _refresh.Captured(isSent: false, time);
                     ScheduleRefresh();
                     return;
@@ -213,14 +230,38 @@ public sealed class ScreenStreamer : IDisposable
         }
         if (!canSend)
         {
+            if (!isRefresh)
+            {
+                _flowDroppedCount++;
+            }
+            return;
+        }
+        if (_encoder.PendingCount >= VideoEncoder.MaxPendingFrames)
+        {
+            // エンコーダが遅れている間は新しいフレームを捨てる。NV12 のテクスチャも
+            // 使用中のものを上書きしない (プールは出力待ちの上限より多く持つ)
+            _encoderBusyDroppedCount++;
+            if (!isRefresh)
+            {
+                _refresh.Captured(isSent: false, time);
+                ScheduleRefresh();
+            }
             return;
         }
         var presentationTime = Later(refreshMicros ?? NowMicros());
         ConvertToNv12();
         var forceKeyFrame = _keyFrameRequested;
         _keyFrameRequested = false;
-        _lastEncodedAt = time;
-        _encoder.Encode(_nv12!, presentationTime, forceKeyFrame);
+        // 範囲はエンコードに渡したときのものを、フレームと一緒に持ち回る
+        if (_encoder.Encode(_nv12!, presentationTime, forceKeyFrame, _region))
+        {
+            _lastEncodedAt = time;
+        }
+        else
+        {
+            _keyFrameRequested = forceKeyFrame || _keyFrameRequested;
+            _encoderBusyDroppedCount++;
+        }
     }
 
     // ACK の突き合わせは「その時刻以下のフレーム全部が到達」という前提なので、時刻は必ず前に進める
@@ -335,11 +376,18 @@ public sealed class ScreenStreamer : IDisposable
                 _videoChannel.Send(new WireMessage.VideoFormatMessage(
                     new VideoFormat(_encoder.Codec, OutputWidth, OutputHeight, parameterSets)));
             }
-            var frame = new VideoFrame(encoded.IsKeyFrame, encoded.PresentationTimeMicros, _region, data);
+            var frame = new VideoFrame(encoded.IsKeyFrame, encoded.PresentationTimeMicros, encoded.Region, data);
             _videoChannel.Send(new WireMessage.VideoFrameMessage(frame));
             _flow.Sent(encoded.PresentationTimeMicros, encoded.IsKeyFrame, data.Length + 41, time);
             _refresh.Encoded(encoded.PresentationTimeMicros, data.Length);
             ScheduleRefresh();
+            if (++_outputCount % 600 == 0)
+            {
+                var elapsed = Math.Max(Now() - _startedAt, 0.001);
+                Log.Write($"映像: 出力 {_outputCount} フレーム ({_outputCount / elapsed:F1}fps) "
+                    + $"取り込み {_capturedCount} レート制限 {_rateSkippedCount} "
+                    + $"受信確認待ちの破棄 {_flowDroppedCount} エンコーダ待ちの破棄 {_encoderBusyDroppedCount}");
+            }
         }
     }
 

@@ -70,6 +70,8 @@ public static class NativeMethods
 
     public const uint SwpNoZOrder = 0x0004;
     public const uint SwpNoActivate = 0x0010;
+    // 相手のウィンドウが固まっていても、こちらが止まらないように非同期で動かす
+    public const uint SwpAsyncWindowPos = 0x4000;
 
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
@@ -148,46 +150,27 @@ public static class NativeMethods
     public const uint SpiGetKeyboardSpeed = 0x000A;
 
     // IME
+    // 他のプロセスのウィンドウの入力コンテキスト (ImmGetContext) は使えないので、
+    // 既定の IME ウィンドウへ WM_IME_CONTROL を送って状態を読む
     [DllImport("imm32.dll")]
-    public static extern IntPtr ImmGetContext(IntPtr window);
+    public static extern IntPtr ImmGetDefaultIMEWnd(IntPtr window);
 
-    [DllImport("imm32.dll")]
-    public static extern bool ImmReleaseContext(IntPtr window, IntPtr context);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam,
+        IntPtr lParam, uint flags, uint timeout, out IntPtr result);
 
-    [DllImport("imm32.dll")]
-    public static extern bool ImmGetOpenStatus(IntPtr context);
-
-    [DllImport("imm32.dll")]
-    public static extern bool ImmSetOpenStatus(IntPtr context, bool open);
-
-    [DllImport("imm32.dll")]
-    public static extern bool ImmGetConversionStatus(IntPtr context, out uint conversion, out uint sentence);
-
-    [DllImport("imm32.dll")]
-    public static extern bool ImmSetConversionStatus(IntPtr context, uint conversion, uint sentence);
-
+    public const uint WmImeControl = 0x0283;
+    public const int ImcGetOpenStatus = 0x0005;
+    public const int ImcGetConversionMode = 0x0001;
+    public const int ImcSetOpenStatus = 0x0006;
+    public const uint SmtoAbortIfHung = 0x0002;
     public const uint ImeCmodeNative = 0x0001;
-    public const uint ImeCmodeFullShape = 0x0008;
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetKeyboardLayout(uint threadId);
 
-    [StructLayout(LayoutKind.Sequential)]
-    public struct GuiThreadInfo
-    {
-        public int Size;
-        public uint Flags;
-        public IntPtr ActiveWindow;
-        public IntPtr FocusWindow;
-        public IntPtr CaptureWindow;
-        public IntPtr MenuOwnerWindow;
-        public IntPtr MoveSizeWindow;
-        public IntPtr CaretWindow;
-        public Rect CaretRect;
-    }
-
     [DllImport("user32.dll")]
-    public static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+    public static extern uint GetDoubleClickTime();
 
     [DllImport("user32.dll")]
     public static extern int GetKeyboardLayoutList(int count, [Out] IntPtr[] layouts);
@@ -196,6 +179,10 @@ public static class NativeMethods
     public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
     public const uint WmInputLangChangeRequest = 0x0050;
+
+    // ディスプレイの拡大率 (MDT_EFFECTIVE_DPI)
+    [DllImport("shcore.dll")]
+    public static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
 
     // セッションのロック
     [DllImport("wtsapi32.dll", SetLastError = true)]
@@ -236,13 +223,32 @@ public static class NativeMethods
     public const uint EventSystemForeground = 0x0003;
     public const uint WineventOutOfContext = 0x0000;
 
-    // スリープ防止
-    [DllImport("kernel32.dll")]
-    public static extern uint SetThreadExecutionState(uint flags);
+    // スリープ防止。SetThreadExecutionState はスレッドごとの状態で、別スレッドから
+    // 解除できないことがあるので、プロセス全体で持てる Power Request を使う
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct ReasonContext
+    {
+        public uint Version;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string? SimpleReasonString;
+    }
 
-    public const uint EsContinuous = 0x80000000;
-    public const uint EsDisplayRequired = 0x00000002;
-    public const uint EsSystemRequired = 0x00000001;
+    public const uint PowerRequestContextSimpleString = 0x1;
+    public const int PowerRequestDisplayRequired = 0;
+    public const int PowerRequestSystemRequired = 1;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr PowerCreateRequest(ref ReasonContext context);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool PowerSetRequest(IntPtr powerRequest, int requestType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool PowerClearRequest(IntPtr powerRequest, int requestType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr handle);
 
     [DllImport("kernel32.dll")]
     public static extern bool AllocConsole();

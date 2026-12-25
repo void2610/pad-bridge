@@ -196,3 +196,68 @@ public sealed class ScrollWheel
 
     private static double Clamp(double value) => Math.Clamp(value, -MaxPixels, MaxPixels);
 }
+
+/// ダブルクリックの位置合わせ。指のタップは 2 回目が数ピクセルずれるので、
+/// Windows の許容 (数ピクセル) を超えてダブルクリックにならないことがある。
+/// Mac 版の ClickCounter と同じ考えで、時間内・近い位置の 2 回目は 1 回目と同じ位置で押す。
+public sealed class ClickSnapper
+{
+    private (MouseButton Button, double X, double Y, double Time)? _last;
+
+    /// 押した位置を返す。直前の押下と時間・距離が近ければ、直前と同じ位置を返す。
+    /// interval は Windows のダブルクリック時間、maxDistance は物理ピクセル (拡大率を反映した 16pt 相当)。
+    public (double X, double Y) RegisterDown(
+        MouseButton button, double x, double y, double time, double interval, double maxDistance)
+    {
+        if (_last is { } last && last.Button == button && time - last.Time <= interval
+            && Math.Sqrt((x - last.X) * (x - last.X) + (y - last.Y) * (y - last.Y)) <= maxDistance)
+        {
+            _last = (button, last.X, last.Y, time);
+            return (last.X, last.Y);
+        }
+        _last = (button, x, y, time);
+        return (x, y);
+    }
+}
+
+/// insertText の送り方。改行は Unicode の文字として送っても多くのアプリで改行にならないので、
+/// Enter キーとして送る部分と、文字のまま送る部分に分ける。
+public static class InsertTextPlan
+{
+    public enum SegmentKind
+    {
+        Text,
+        Enter,
+    }
+
+    public readonly record struct Segment(SegmentKind Kind, string Text);
+
+    /// \r\n・\r・\n はそれぞれ Enter 1 回分にする。
+    public static IReadOnlyList<Segment> Segments(string text)
+    {
+        var result = new List<Segment>();
+        var start = 0;
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] is not ('\r' or '\n'))
+            {
+                continue;
+            }
+            if (i > start)
+            {
+                result.Add(new Segment(SegmentKind.Text, text[start..i]));
+            }
+            result.Add(new Segment(SegmentKind.Enter, ""));
+            if (text[i] == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
+            {
+                i++;
+            }
+            start = i + 1;
+        }
+        if (start < text.Length)
+        {
+            result.Add(new Segment(SegmentKind.Text, text[start..]));
+        }
+        return result;
+    }
+}

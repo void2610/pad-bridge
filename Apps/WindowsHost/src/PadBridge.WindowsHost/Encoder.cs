@@ -7,7 +7,9 @@ using Vortice.MediaFoundation;
 namespace PadBridge.WindowsHost;
 
 /// エンコードした 1 フレーム。Data は Annex-B 形式。
-public sealed record EncodedFrame(byte[] Data, bool IsKeyFrame, long PresentationTimeMicros, byte[]? SequenceHeader);
+/// Region はエンコードに渡したときの拡大範囲 (出力が遅れても、写っている範囲とずれない)。
+public sealed record EncodedFrame(
+    byte[] Data, bool IsKeyFrame, long PresentationTimeMicros, byte[]? SequenceHeader, VideoRegion Region);
 
 /// Media Foundation のビデオエンコーダ (MFT)。HEVC を優先し、作れなければ H.264 にする (Mac 版と同じ)。
 /// 入力は NV12 の D3D11 テクスチャ。D3D11 に対応しないエンコーダでは、読み戻してメモリで渡す。
@@ -17,6 +19,11 @@ public sealed class VideoEncoder : IDisposable
     private static readonly Guid HevcSubtype = new("43564548-0000-0010-8000-00AA00389B71");
     private static readonly Guid Nv12Subtype = new("3231564E-0000-0010-8000-00AA00389B71");
     private static readonly Guid CleanPoint = new("9CDF01D8-A0F0-43BA-B077-EAA06CBD728A");
+    // MF_MT_VIDEO_PRIMARIES / MF_MT_TRANSFER_FUNCTION / MF_MT_YUV_MATRIX / MF_MT_VIDEO_NOMINAL_RANGE
+    private static readonly Guid VideoPrimariesAttribute = new("DBFBE4D7-0740-4EE0-8192-850AB0E21935");
+    private static readonly Guid TransferFunctionAttribute = new("5FB0FCE9-BE5C-4935-A811-EC838F8EED93");
+    private static readonly Guid YuvMatrixAttribute = new("3E23D450-2C75-4D25-A00E-B91670D12327");
+    private static readonly Guid VideoNominalRangeAttribute = new("C21B8EE5-B956-4071-8DAF-325EDF5CAB11");
 
     private const uint MftEnumSync = 0x1;
     private const uint MftEnumAsync = 0x2;
@@ -37,7 +44,13 @@ public sealed class VideoEncoder : IDisposable
     private readonly int _height;
     private readonly int _frameRate;
     private readonly object _gate = new();
-    private readonly Queue<(IMFSample Sample, bool ForceKeyFrame)> _pendingInputs = [];
+    /// エンコーダに渡して出力待ちのフレーム数の上限。これ以上たまっていたら新しいフレームを捨てる。
+    public const int MaxPendingFrames = 2;
+
+    private readonly Queue<(IMFSample Sample, bool ForceKeyFrame, long PresentationTimeMicros,
+        VideoRegion Region)> _pendingInputs = [];
+    // エンコーダへ渡したフレーム。出力は渡した順に来るので、範囲をここから取り戻す
+    private readonly Queue<(long PresentationTimeMicros, VideoRegion Region)> _submitted = [];
     private readonly Queue<EncodedFrame> _pendingOutputs = [];
     private IMFDXGIDeviceManager? _deviceManager;
     private CodecApi? _codecApi;
@@ -203,6 +216,12 @@ public sealed class VideoEncoder : IDisposable
         MediaFactory.MFSetAttributeRatio(type, MediaTypeAttributeKeys.FrameRate, (uint)_frameRate, 1);
         MediaFactory.MFSetAttributeRatio(type, MediaTypeAttributeKeys.PixelAspectRatio, 1, 1);
         type.Set(MediaTypeAttributeKeys.InterlaceMode, 2u); // プログレッシブ
+        // 色の情報。入力の NV12 は VideoProcessor が BT.709 の制限レンジで作るので、
+        // 入力と出力の両方に同じ情報を付けて、ビットストリームにも残るようにする
+        type.Set(VideoPrimariesAttribute, 2u); // MFVideoPrimaries_BT709
+        type.Set(TransferFunctionAttribute, 5u); // MFVideoTransFunc_709
+        type.Set(YuvMatrixAttribute, 1u); // MFVideoTransferMatrix_BT709
+        type.Set(VideoNominalRangeAttribute, 2u); // MFNominalRange_16_235 (制限レンジ)
         if (bitRate is { } value)
         {
             type.Set(MediaTypeAttributeKeys.AvgBitrate, (uint)value);
@@ -241,27 +260,44 @@ public sealed class VideoEncoder : IDisposable
         _codecApi.TrySet(CodecApi.MaxBitRate, (uint)bitRate);
     }
 
+    /// エンコーダに渡して出力待ちのフレーム数。
+    public int PendingCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _pendingInputs.Count + _submitted.Count;
+            }
+        }
+    }
+
     /// NV12 テクスチャを 1 フレームエンコードする。出力は Output イベントで届く。
-    public void Encode(ID3D11Texture2D texture, long presentationTimeMicros, bool forceKeyFrame)
+    /// エンコーダが遅れて出力待ちがたまっているときは、遅延を伸ばさないよう受け付けずに false を返す。
+    /// region はこのフレームに写っている拡大範囲で、出力まで一緒に持ち回る。
+    public bool Encode(ID3D11Texture2D texture, long presentationTimeMicros, bool forceKeyFrame,
+        VideoRegion region)
     {
         Exception? failure = null;
+        var accepted = false;
         lock (_gate)
         {
-            if (_disposed)
+            if (_disposed || _pendingInputs.Count + _submitted.Count >= MaxPendingFrames)
             {
-                return;
+                return false;
             }
             try
             {
                 var sample = CreateSample(texture, presentationTimeMicros);
+                accepted = true;
                 if (_isAsync)
                 {
-                    _pendingInputs.Enqueue((sample, forceKeyFrame));
+                    _pendingInputs.Enqueue((sample, forceKeyFrame, presentationTimeMicros, region));
                     PumpInputs();
                 }
                 else
                 {
-                    Submit(sample, forceKeyFrame);
+                    Submit(sample, forceKeyFrame, presentationTimeMicros, region);
                     DrainOutputs();
                 }
             }
@@ -275,6 +311,7 @@ public sealed class VideoEncoder : IDisposable
         {
             Failed?.Invoke(failure);
         }
+        return accepted;
     }
 
     // 出力イベントはロックの外で呼ぶ。受け手がこちらのロックを待つ処理と組み合わさって止まらないように
@@ -368,7 +405,7 @@ public sealed class VideoEncoder : IDisposable
         }
     }
 
-    private void Submit(IMFSample sample, bool forceKeyFrame)
+    private void Submit(IMFSample sample, bool forceKeyFrame, long presentationTimeMicros, VideoRegion region)
     {
         if (forceKeyFrame && _codecApi is not null
             && !_codecApi.TrySet(CodecApi.ForceKeyFrame, 1u) && !_loggedForceKeyFrameFailure)
@@ -379,6 +416,7 @@ public sealed class VideoEncoder : IDisposable
         try
         {
             _transform.ProcessInput(0, sample, 0);
+            _submitted.Enqueue((presentationTimeMicros, region));
         }
         catch (SharpGenException e) when (!_useCpuInput && e.ResultCode.Code == MfNotAccepting)
         {
@@ -397,9 +435,9 @@ public sealed class VideoEncoder : IDisposable
     {
         while (_needInputCount > 0 && _pendingInputs.Count > 0)
         {
-            var (sample, forceKeyFrame) = _pendingInputs.Dequeue();
+            var (sample, forceKeyFrame, presentationTimeMicros, region) = _pendingInputs.Dequeue();
             _needInputCount--;
-            Submit(sample, forceKeyFrame);
+            Submit(sample, forceKeyFrame, presentationTimeMicros, region);
         }
     }
 
@@ -485,13 +523,27 @@ public sealed class VideoEncoder : IDisposable
             {
                 contiguous.Unlock();
             }
-            _pendingOutputs.Enqueue(new EncodedFrame(bytes, isKeyFrame, presentationTimeMicros, ReadSequenceHeader()));
+            _pendingOutputs.Enqueue(new EncodedFrame(bytes, isKeyFrame, presentationTimeMicros,
+                ReadSequenceHeader(), SubmittedRegion(presentationTimeMicros)));
             if (!_isAsync)
             {
                 continue;
             }
             return;
         }
+    }
+
+    /// 出力されたフレームをエンコードに渡したときの拡大範囲。
+    private VideoRegion SubmittedRegion(long presentationTimeMicros)
+    {
+        // エンコーダが捨てたフレームの分は読み飛ばす
+        while (_submitted.Count > 0 && _submitted.Peek().PresentationTimeMicros < presentationTimeMicros)
+        {
+            _submitted.Dequeue();
+        }
+        return _submitted.Count > 0 && _submitted.Peek().PresentationTimeMicros == presentationTimeMicros
+            ? _submitted.Dequeue().Region
+            : VideoRegion.Full;
     }
 
     private byte[]? ReadSequenceHeader()
@@ -535,6 +587,14 @@ public sealed class VideoEncoder : IDisposable
         {
             Log.Write("エンコーダのイベントが終わらないので、解放を後回しにします");
             return;
+        }
+        lock (_gate)
+        {
+            while (_pendingInputs.Count > 0)
+            {
+                _pendingInputs.Dequeue().Sample.Dispose();
+            }
+            _submitted.Clear();
         }
         _codecApi?.Dispose();
         _eventGenerator?.Dispose();

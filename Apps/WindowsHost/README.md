@@ -18,9 +18,11 @@ iPad の PadBridge から Windows の画面を見て、クリックとキーボ�
 
 ## 作り方の判断
 
-- 言語は C# / .NET 8。Windows.Graphics.Capture、Media Foundation、SendInput、
-  DnsServiceRegister、トレイ常駐を同じ言語で扱え、追加のインストールなしで
-  ビルドと実行ができるため。対象は `net8.0-windows10.0.22621.0` (Windows 11)。
+- 言語は C# / .NET 10 (.NET 8 は 2026 年 11 月にサポートが終わった)。
+  Windows.Graphics.Capture、Media Foundation、SendInput、DnsServiceRegister、
+  トレイ常駐を同じ言語で扱えるため。対象は `net10.0-windows10.0.22621.0` (Windows 11)。
+  SDK は PC にインストールせず、作業フォルダ (`Apps\WindowsHost\.dotnet`) に置く。
+  配る exe は自己完結の単一ファイルにするので、実行する PC に .NET は要らない。
 - 画面の取り込みは Windows.Graphics.Capture (カーソル表示あり、キャプチャ中の枠なし)。
   D3D11 VideoProcessor で拡大範囲の切り出しと NV12 変換をして、
   Media Foundation のエンコーダへ渡す。HEVC を優先し、作れなければ H.264 にする。
@@ -28,11 +30,21 @@ iPad の PadBridge から Windows の画面を見て、クリックとキーボ�
 - 入力は SendInput。座標は仮想デスクトップ全体に対する絶対座標で送るので、
   複数ディスプレイや拡大率が 100% でなくても物理座標の正しい位置に届く。
   修飾キーは Command を Win キー、Option を Alt キーに対応させる。
-  英数は英語キーボードへの切り替え依頼、かなはかなキーで IME を入れる。
-  文字入力 (`insertText`) は Unicode のまま送る。キー入力の内容はログに残さない。
+  英数・かなは `VK_IME_OFF` / `VK_IME_ON` で IME を切・入する。英数ではキーボード配列を
+  切り替えない。前面が日本語以外の配列のときだけ、かなで日本語配列への切り替えを依頼する
+  (そうしないと `VK_IME_ON` が効かない)。変換中など切り替わらなければ、既定の IME
+  ウィンドウへ `WM_IME_CONTROL` を時間切れ付きで送って直接入・切する。状態も同じ方法で読む。
+  文字入力 (`insertText`) は Unicode のまま送り、改行だけ Enter キーで送る。
+  ダブルクリックは、時間内・16pt 相当以内の 2 回目を 1 回目と同じ位置で押す。
+  キー入力の内容はログに残さない。
 - 接続元は LAN と Tailscale の相手だけに絞る (Mac 版の `PeerAddressPolicy` と同じ判定)。
-- Bonjour は Windows 標準の `DnsServiceRegister` で `_padbridge._tcp` を登録する。
+- 待ち受けポートは既定で 39610。OS に予約されていて開けない PC があるので、
+  開けないときは決まった順 (29610、49610、…) の別のポートを試す。
+  Bonjour は Windows 標準の `DnsServiceRegister` で `_padbridge._tcp` を、
+  実際に開いたポートで、待ち受けに成功してから登録する。
+  実際のアドレスとポート、開けなかった理由はトレイのメニューに出る。
   登録に失敗しても待ち受けは続け、アドレスを直接指定すれば接続できる。
+  IPv6 が無効な PC では IPv4 だけで待ち受ける。
 - `HostStatus` には必須の項目を全部送り、`"platform": "windows"` を足す。
   今の iPad は読み飛ばす。
 - 3 本指スワイプは、左右が仮想デスクトップの切り替え、上はタスクビュー、
@@ -42,12 +54,21 @@ iPad の PadBridge から Windows の画面を見て、クリックとキーボ�
 
 ## ビルドと実行
 
-.NET SDK 8 以降が要る。NuGet のキャッシュを作業フォルダの中に置く場合は
-`NUGET_PACKAGES` をそのフォルダに向ける。
+.NET SDK 10 が要る。PC にインストールせず、作業フォルダの中に置く場合は
+[dotnet-install スクリプト](https://learn.microsoft.com/ja-jp/dotnet/core/tools/dotnet-install-script) で
+`Apps\WindowsHost\.dotnet` に入れる。
+
+```powershell
+Invoke-WebRequest https://dot.net/v1/dotnet-install.ps1 -OutFile dotnet-install.ps1
+.\dotnet-install.ps1 -Channel 10.0 -InstallDir Apps\WindowsHost\.dotnet
+$env:Path = "$PWD\Apps\WindowsHost\.dotnet;$env:Path"
+```
+
+NuGet のキャッシュを作業フォルダの中に置く場合は `NUGET_PACKAGES` をそのフォルダに向ける。
 
 ```powershell
 dotnet build Apps\WindowsHost\src\PadBridge.WindowsHost -c Release
-Apps\WindowsHost\src\PadBridge.WindowsHost\bin\Release\net8.0-windows10.0.22621.0\PadBridge.WindowsHost.exe
+Apps\WindowsHost\src\PadBridge.WindowsHost\bin\Release\net10.0-windows10.0.22621.0\PadBridge.WindowsHost.exe
 ```
 
 ビルドしたコミットを iPad と突き合わせる場合は、ビルド時に渡す。
@@ -56,14 +77,26 @@ Apps\WindowsHost\src\PadBridge.WindowsHost\bin\Release\net8.0-windows10.0.22621.
 dotnet build Apps\WindowsHost\src\PadBridge.WindowsHost -c Release -p:PadBridgeCommit=<コミット>
 ```
 
+### 配る exe (.NET の無い PC でもそのまま起動できる単一ファイル)
+
+自己完結の単一 exe を作る。できた exe 1 つだけを置けば起動できる。
+
+```powershell
+dotnet publish Apps\WindowsHost\src\PadBridge.WindowsHost -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+  -p:PadBridgeCommit=<コミット> -o publish
+publish\PadBridge.WindowsHost.exe
+```
+
 起動オプション:
 
 - `--loopback`: ループバックだけ待ち受け、Bonjour に登録しない。動作確認用。
-- `--port <番号>`: 待ち受けポート。既定は 39610。
+- `--port <番号>`: 待ち受けポート。既定は 39610。開けないときは決まった順の別のポートを試す。
 - `--host-name <名前>`: iPad に表示する名前。既定はコンピュータ名。
 - `--console`: コンソールで実行する (Ctrl+C で終了)。
 - `--log <パス>`: ログの書き出し先。
 - `--settings <パス>`: 設定ファイルの場所。既定はユーザープロファイル配下。
+  選んだディスプレイはここに覚える。
 
 単体テスト:
 
@@ -79,9 +112,9 @@ dotnet run --project Apps\WindowsHost\tests\PadBridge.Windows.Tests -c Release
 ```powershell
 dotnet build Apps\WindowsHost\tools\PadBridge.TestWindow -c Release
 dotnet build Apps\WindowsHost\tools\PadBridge.TestClient -c Release
-Apps\WindowsHost\tools\PadBridge.TestWindow\bin\Release\net8.0-windows10.0.22621.0\PadBridge.TestWindow.exe --log test-window.log
-Apps\WindowsHost\src\PadBridge.WindowsHost\bin\Release\net8.0-windows10.0.22621.0\PadBridge.WindowsHost.exe --loopback --log host.log
-Apps\WindowsHost\tools\PadBridge.TestClient\bin\Release\net8.0\PadBridge.TestClient.exe --host 127.0.0.1 --duration 18 --out out --actions actions.json
+Apps\WindowsHost\tools\PadBridge.TestWindow\bin\Release\net10.0-windows10.0.22621.0\PadBridge.TestWindow.exe --log test-window.log
+Apps\WindowsHost\src\PadBridge.WindowsHost\bin\Release\net10.0-windows10.0.22621.0\PadBridge.WindowsHost.exe --loopback --log host.log
+Apps\WindowsHost\tools\PadBridge.TestClient\bin\Release\net10.0\PadBridge.TestClient.exe --host 127.0.0.1 --duration 18 --out out --actions actions.json
 ```
 
 テスト用クライアントは受信した映像を Annex-B 形式で保存するので、

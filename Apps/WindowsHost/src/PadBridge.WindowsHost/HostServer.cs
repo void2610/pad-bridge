@@ -10,7 +10,7 @@ public sealed record HostOptions(
     bool LoopbackOnly,
     int Port,
     string HostName,
-    Settings Settings);
+    HostSettings Settings);
 
 /// iPad からの接続を受け付け、画面を送って操作を受ける。Mac 版の HostServer と同じ振る舞い。
 public sealed class HostServer : IDisposable
@@ -29,6 +29,11 @@ public sealed class HostServer : IDisposable
     private readonly System.Threading.Timer _displayTimer;
 
     private TcpListener? _listener;
+    private string? _listeningEndpoint;
+    private int? _listeningPort;
+    private string? _listenError;
+    private IntPtr _powerRequest;
+    private bool _sleepPrevented;
     private MessageChannel? _control;
     private MessageChannel? _video;
     private ScreenStreamer? _streamer;
@@ -59,7 +64,30 @@ public sealed class HostServer : IDisposable
                     var display = ShownDisplay?.Name ?? "";
                     return _video is null ? $"{name} が接続中" : $"{name} が接続中 ({display})";
                 }
-                return "iPad の接続を待っています";
+                if (_listeningEndpoint is { } endpoint)
+                {
+                    var waiting = $"iPad の接続を待っています ({endpoint})";
+                    // 既定のポートが開けず別のポートで待っているときは、その理由も出す
+                    return _listeningPort != _options.Port && _listenError is { } error
+                        ? $"{waiting}。ポート {_options.Port} は開けませんでした: {error}"
+                        : waiting;
+                }
+                return _listenError is { } reason
+                    ? $"待ち受けできません: {reason}"
+                    : "待ち受けを準備しています";
+            }
+        }
+    }
+
+    /// 実際に待ち受けているポート。待ち受けていない間は null。
+    /// Bonjour にはこのポートを登録する (待ち受けに成功してから)。
+    public int? ListeningPort
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _listeningPort;
             }
         }
     }
@@ -102,32 +130,100 @@ public sealed class HostServer : IDisposable
     {
         while (!_stopped)
         {
+            var listener = TryListen();
+            if (listener is null)
+            {
+                // どの候補も開けなかった。理由はトレイに出したまま、少し待って試し直す
+                StateChanged?.Invoke();
+                await Task.Delay(2000);
+                continue;
+            }
+            _listener = listener;
+            StateChanged?.Invoke();
             try
             {
-                // IPv4 と IPv6 の両方で待ち受ける。接続元は PeerAddressPolicy で絞る
-                _listener = _options.LoopbackOnly
-                    ? new TcpListener(IPAddress.Loopback, _options.Port)
-                    : new TcpListener(IPAddress.IPv6Any, _options.Port);
-                if (!_options.LoopbackOnly)
-                {
-                    _listener.Server.DualMode = true;
-                }
-                _listener.Start();
-                Log.Write($"ポート {_options.Port} で待ち受けています{(_options.LoopbackOnly ? " (ループバックのみ)" : "")}");
-                StateChanged?.Invoke();
                 while (!_stopped)
                 {
-                    var client = await _listener.AcceptTcpClientAsync();
+                    var client = await listener.AcceptTcpClientAsync();
                     Accept(client);
                 }
             }
             catch (Exception e) when (!_stopped)
             {
-                Log.Write($"待ち受けに失敗しました: {e.Message}。2 秒後に作り直します");
-                _listener?.Stop();
+                Log.Write($"待ち受けが止まりました: {e.Message}。2 秒後に作り直します");
+                lock (_gate)
+                {
+                    _listeningEndpoint = null;
+                    _listeningPort = null;
+                    _listenError = e.Message;
+                }
+                StateChanged?.Invoke();
                 await Task.Delay(2000);
             }
+            finally
+            {
+                listener.Stop();
+            }
         }
+    }
+
+    /// 候補のポートを決まった順に試し、最初に開けたもので待ち受ける。
+    /// 既定のポートが OS に予約されていて開けない PC でも、別のポートでつながるようにする。
+    private TcpListener? TryListen()
+    {
+        string? requestedError = null;
+        foreach (var port in ListenPorts.Candidates(_options.Port))
+        {
+            foreach (var address in ListenAddresses())
+            {
+                var listener = new TcpListener(address, port);
+                try
+                {
+                    if (address == IPAddress.IPv6Any)
+                    {
+                        // IPv4 と IPv6 の両方で待ち受ける。接続元は PeerAddressPolicy で絞る
+                        listener.Server.DualMode = true;
+                    }
+                    listener.Start();
+                    lock (_gate)
+                    {
+                        _listeningEndpoint = listener.LocalEndpoint.ToString();
+                        _listeningPort = port;
+                        _listenError = requestedError;
+                    }
+                    Log.Write($"ポート {port} で待ち受けています{(_options.LoopbackOnly ? " (ループバックのみ)" : "")}");
+                    return listener;
+                }
+                catch (SocketException e)
+                {
+                    listener.Stop();
+                    if (port == _options.Port && requestedError is null)
+                    {
+                        requestedError = e.Message;
+                    }
+                    Log.Write($"ポート {port} ({address}) を開けませんでした: {e.Message}");
+                }
+            }
+        }
+        lock (_gate)
+        {
+            _listeningEndpoint = null;
+            _listeningPort = null;
+            _listenError = requestedError;
+        }
+        return null;
+    }
+
+    private IEnumerable<IPAddress> ListenAddresses()
+    {
+        if (_options.LoopbackOnly)
+        {
+            yield return IPAddress.Loopback;
+            yield break;
+        }
+        // IPv6 が無効な PC では IPv6Any が開けないので、そのときは IPv4 だけで待ち受ける
+        yield return IPAddress.IPv6Any;
+        yield return IPAddress.Any;
     }
 
     private void Accept(TcpClient client)
@@ -327,10 +423,12 @@ public sealed class HostServer : IDisposable
         StateChanged?.Invoke();
     }
 
+    // CanRelayMicrophone を false で送ると、iPad は「システムオーディオの録音を
+    // 許可してください」という警告を出し続ける。Windows にはその許可の仕組みがないので true にする
     private HostStatus Status() => new(
         CanCaptureScreen: true,
         CanControlInput: true,
-        CanRelayMicrophone: false,
+        CanRelayMicrophone: true,
         TypelessCannotReadPadMicrophone: false,
         TypelessUsesOtherMicrophone: false,
         AcceptsOpusMicrophone: false,
@@ -576,10 +674,18 @@ public sealed class HostServer : IDisposable
         switch (_selection.SwitchTo(id))
         {
             case DisplaySelection.Switch.Missing:
-            case DisplaySelection.Switch.AlreadyShown:
                 if (_selection.Announcement is { } announcement)
                 {
                     _control?.Send(announcement);
+                }
+                return;
+            case DisplaySelection.Switch.AlreadyShown:
+                // すでに表示中でも、選んだことは覚える (外れている別のディスプレイへ戻らないように)
+                _options.Settings.PreferredDisplayId = id;
+                _options.Settings.Save();
+                if (_selection.Announcement is { } shown)
+                {
+                    _control?.Send(shown);
                 }
                 return;
             case DisplaySelection.Switch.Switched:
@@ -640,17 +746,28 @@ public sealed class HostServer : IDisposable
             ? _displays.First(display => display.Id == id)
             : _displays.First(display => display.IsMain);
         var moved = RemoteDisplays.Moved(windowRect, source.WorkArea, destination.WorkArea);
+        // 相手が固まっていても Host が止まらないよう、非同期で動かす
         NativeMethods.SetWindowPos(window, IntPtr.Zero, (int)moved.X, (int)moved.Y,
             (int)moved.Width, (int)moved.Height,
-            NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate);
-        if (NativeMethods.GetWindowRect(window, out var after))
+            NativeMethods.SwpNoZOrder | NativeMethods.SwpNoActivate | NativeMethods.SwpAsyncWindowPos);
+        // 非同期なので、移り終わった頃に確かめて表示を切り替える
+        _ = Task.Delay(300).ContinueWith(_ =>
         {
-            var afterRect = new DisplayRect(after.Left, after.Top, after.Width, after.Height);
-            if (RemoteDisplays.Showing(afterRect, bounds) == toDisplay)
+            lock (_gate)
             {
-                SelectDisplay(toDisplay, movePointer: true);
+                if (_stopped || _control is null)
+                {
+                    return;
+                }
+                if (NativeMethods.GetWindowRect(window, out var after)
+                    && RemoteDisplays.Showing(
+                        new DisplayRect(after.Left, after.Top, after.Width, after.Height), bounds)
+                    == toDisplay)
+                {
+                    SelectDisplay(toDisplay, movePointer: true);
+                }
             }
-        }
+        });
     }
 
     /// ディスプレイ構成を読み直す。変わったら iPad に知らせ、必要ならキャプチャを作り直す。
@@ -795,11 +912,44 @@ public sealed class HostServer : IDisposable
         }
     }
 
-    private static void SetSleepPrevention(bool enabled)
+    /// 映像を送っている間、画面とシステムがスリープしないようにする。
+    /// Power Request はプロセス全体の状態なので、どのスレッドからでも確実に解除できる。
+    private void SetSleepPrevention(bool enabled)
     {
-        NativeMethods.SetThreadExecutionState(enabled
-            ? NativeMethods.EsContinuous | NativeMethods.EsDisplayRequired | NativeMethods.EsSystemRequired
-            : NativeMethods.EsContinuous);
+        lock (_gate)
+        {
+            if (_sleepPrevented == enabled)
+            {
+                return;
+            }
+            if (_powerRequest == IntPtr.Zero)
+            {
+                var context = new NativeMethods.ReasonContext
+                {
+                    Version = 0,
+                    Flags = NativeMethods.PowerRequestContextSimpleString,
+                    SimpleReasonString = "PadBridge の映像を送っています",
+                };
+                _powerRequest = NativeMethods.PowerCreateRequest(ref context);
+                if (_powerRequest == IntPtr.Zero || _powerRequest == new IntPtr(-1))
+                {
+                    _powerRequest = IntPtr.Zero;
+                    Log.Write("スリープ防止を作れませんでした");
+                    return;
+                }
+            }
+            if (enabled)
+            {
+                NativeMethods.PowerSetRequest(_powerRequest, NativeMethods.PowerRequestDisplayRequired);
+                NativeMethods.PowerSetRequest(_powerRequest, NativeMethods.PowerRequestSystemRequired);
+            }
+            else
+            {
+                NativeMethods.PowerClearRequest(_powerRequest, NativeMethods.PowerRequestDisplayRequired);
+                NativeMethods.PowerClearRequest(_powerRequest, NativeMethods.PowerRequestSystemRequired);
+            }
+            _sleepPrevented = enabled;
+        }
     }
 
     public void Dispose()
@@ -817,6 +967,12 @@ public sealed class HostServer : IDisposable
                 channel.Close();
             }
             _pending.Clear();
+        }
+        SetSleepPrevention(false);
+        if (_powerRequest != IntPtr.Zero)
+        {
+            NativeMethods.CloseHandle(_powerRequest);
+            _powerRequest = IntPtr.Zero;
         }
         _listener?.Stop();
         _idleTimer.Dispose();

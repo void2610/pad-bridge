@@ -21,10 +21,13 @@ sealed class TestForm : Form
 {
     private readonly string _logPath;
     private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
-    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 16 };
+    // 画面の更新が映像の上限にならないよう、描き直しは短い間隔で帯だけにする
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 8 };
     private readonly TextBox _textBox = new()
     {
         Dock = DockStyle.Bottom,
+        Height = 160,
+        Multiline = true,
         Font = new Font("Segoe UI", 32),
         ImeMode = ImeMode.NoControl,
     };
@@ -32,6 +35,7 @@ sealed class TestForm : Form
     private string _lastEvent = "";
     private Point _lastMouse;
     private DateTime _lastMoveLogged = DateTime.MinValue;
+    private bool _lastImeOpen;
 
     public TestForm(string logPath, bool windowed)
     {
@@ -51,7 +55,17 @@ sealed class TestForm : Form
             TopMost = true;
         }
         Controls.Add(_textBox);
-        _timer.Tick += (_, _) => Invalidate(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height / 10));
+        _textBox.TextChanged += (_, _) => Record(new { type = "textChanged", text = _textBox.Text });
+        _timer.Tick += (_, _) =>
+        {
+            Invalidate(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height / 10));
+            var imeOpen = ImeOpen();
+            if (imeOpen != _lastImeOpen)
+            {
+                _lastImeOpen = imeOpen;
+                Record(new { type = "imeState", imeOpen });
+            }
+        };
         _timer.Start();
         Record(new { type = "started", width = Screen.PrimaryScreen?.Bounds.Width, height = Screen.PrimaryScreen?.Bounds.Height });
     }
@@ -194,7 +208,9 @@ sealed class TestForm : Form
             PaintBackground(backgroundGraphics, width, height);
         }
         var graphics = e.Graphics;
-        graphics.DrawImage(_background, 0, 0);
+        // 描き直す範囲だけ背景を写す (全画面を毎回描くと描画が映像の上限になる)
+        var clip = e.ClipRectangle;
+        graphics.DrawImage(_background, clip, clip, GraphicsUnit.Pixel);
         // 動く棒。映像が止まっていないか分かる
         var barX = (int)(width * ((_stopwatch.ElapsedMilliseconds % 4000) / 4000.0));
         graphics.FillRectangle(Brushes.White, barX, 0, 8, height / 10);

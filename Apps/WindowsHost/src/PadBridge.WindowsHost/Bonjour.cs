@@ -15,13 +15,14 @@ public sealed class BonjourRegistration : IDisposable
     private GCHandle _self;
     private bool _isRegistered;
 
-    public BonjourRegistration(string hostName)
+    // port は実際に待ち受けているポート。待ち受けに成功してから登録する
+    public BonjourRegistration(string hostName, int port)
     {
         _callback = OnRegistered;
         var serviceName = $"{hostName}.{Wire.ServiceType}.local";
         var targetHost = $"{Dns.GetHostName()}.local";
         _instance = DnsServiceConstructInstance(serviceName, targetHost, IntPtr.Zero, IntPtr.Zero,
-            (ushort)Wire.Port, 0, 0, 0, IntPtr.Zero, IntPtr.Zero);
+            (ushort)port, 0, 0, 0, IntPtr.Zero, IntPtr.Zero);
         if (_instance == IntPtr.Zero)
         {
             Log.Write("Bonjour の登録情報を作れませんでした");
@@ -126,8 +127,9 @@ public static class LocalAddresses
             {
                 continue;
             }
-            // PPP とトンネルは 1 対 1 の接続なので、LAN として扱わない
-            var isPointToPoint = adapter.NetworkInterfaceType is NetworkInterfaceType.Ppp or NetworkInterfaceType.Tunnel;
+            // PPP・トンネル・仮想インターフェース (Wintun など) は 1 対 1 の接続なので、LAN として扱わない
+            var isPointToPoint = PeerAddressPolicy.IsPointToPointInterface(
+                (int)adapter.NetworkInterfaceType);
             foreach (var unicast in adapter.GetIPProperties().UnicastAddresses)
             {
                 if (unicast.Address.AddressFamily is not (AddressFamily.InterNetwork or AddressFamily.InterNetworkV6))

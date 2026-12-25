@@ -32,6 +32,10 @@ sealed class Tests
         DisplaySelections();
         KeyMappings();
         ScrollWheels();
+        ListenPortCandidates();
+        SettingsRoundTrip();
+        ClickSnapping();
+        InsertTextSegments();
         Console.WriteLine($"passed={_passed} failed={Failed}");
     }
 
@@ -240,6 +244,21 @@ sealed class Tests
         Check(!PeerAddressPolicy.IsAllowed(IPAddress.Parse("10.1.2.3"),
                 [new PeerAddressPolicy.LocalAddress([10, 8, 0, 2], 8, true)]),
             "point-to-point の範囲を使わない");
+        // 仮想インターフェース (Wintun など、種類 53) の VPN は 1 対 1 として扱い、LAN とみなさない
+        Check(PeerAddressPolicy.IsPointToPointInterface(53), "仮想インターフェースは 1 対 1");
+        Check(PeerAddressPolicy.IsPointToPointInterface(23), "PPP は 1 対 1");
+        Check(PeerAddressPolicy.IsPointToPointInterface(131), "トンネルは 1 対 1");
+        Check(!PeerAddressPolicy.IsPointToPointInterface(6), "Ethernet は LAN");
+        Check(!PeerAddressPolicy.IsPointToPointInterface(71), "Wi-Fi は LAN");
+        Check(!PeerAddressPolicy.IsAllowed(IPAddress.Parse("10.1.2.3"),
+                [new PeerAddressPolicy.LocalAddress([10, 8, 0, 2], 8,
+                    PeerAddressPolicy.IsPointToPointInterface(53))]),
+            "仮想インターフェースの VPN の範囲を使わない");
+        // Tailscale も仮想インターフェースだが、その範囲の相手は今までどおり通る
+        Check(PeerAddressPolicy.IsAllowed(IPAddress.Parse("100.114.84.56"),
+                [new PeerAddressPolicy.LocalAddress([100, 115, 169, 55], 32,
+                    PeerAddressPolicy.IsPointToPointInterface(53))]),
+            "Tailscale は仮想インターフェースでも通る");
         Check(PeerAddressPolicy.IsSamePeer(IPAddress.Parse("192.0.2.10"), IPAddress.Parse("192.0.2.10")),
             "同じ相手");
         Check(!PeerAddressPolicy.IsSamePeer(IPAddress.Parse("192.0.2.10"), IPAddress.Parse("192.0.2.11")),
@@ -534,5 +553,97 @@ sealed class Tests
         Check(deltas is null, "有限でない値は破棄する");
         deltas = wheel.Deltas(1e9, 0, 1920, 1080);
         Check(deltas is { DeltaX: > -20000 }, "量に上限がある");
+    }
+
+    private void ListenPortCandidates()
+    {
+        var candidates = ListenPorts.Candidates(Wire.Port);
+        Equal(Wire.Port, candidates[0], "最初は既定のポート");
+        // 予約範囲は数千ポート続くので、次は大きく離れたポートを試す
+        Equal(29610, candidates[1], "次は 10000 下");
+        Equal(49610, candidates[2], "次は 10000 上");
+        Check(candidates.Distinct().Count() == candidates.Count, "候補に重なりがない");
+        Check(candidates.All(port => port is >= 1024 and <= 65535), "候補は使える範囲");
+        Check(ListenPorts.Candidates(31000).SequenceEqual(ListenPorts.Candidates(31000)),
+            "候補の順は決まっている");
+        Equal(31000, ListenPorts.Candidates(31000)[0], "指定したポートを最初に試す");
+        Check(ListenPorts.Candidates(65535).All(port => port <= 65535), "上限を超えない");
+        Check(ListenPorts.Candidates(1024).All(port => port >= 1024), "下限を下回らない");
+    }
+
+    private void SettingsRoundTrip()
+    {
+        var directory = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), $"padbridge-settings-test-{Guid.NewGuid():N}"));
+        try
+        {
+            var path = Path.Combine(directory.FullName, "windows-host.json");
+            // ファイルがなければ既定値
+            var settings = HostSettings.Load(path);
+            Equal<uint?>(null, settings.PreferredDisplayId, "設定がなければ未選択");
+            // 選んだディスプレイを保存して、読み直しても覚えている
+            settings.PreferredDisplayId = 12345678;
+            settings.Save();
+            Equal<uint?>(12345678, HostSettings.Load(path).PreferredDisplayId,
+                "選んだディスプレイを再起動後も覚えている");
+            // 壊れたファイルでは既定値に戻り、エラーが伝わる
+            File.WriteAllText(path, "not json");
+            string? error = null;
+            settings = HostSettings.Load(path, message => error = message);
+            Equal<uint?>(null, settings.PreferredDisplayId, "壊れた設定は既定値");
+            Check(error is not null, "壊れた設定のエラーを伝える");
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private void ClickSnapping()
+    {
+        var snapper = new ClickSnapper();
+        // 1 回目はそのままの位置
+        Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 16),
+            "1 回目はそのまま");
+        // 時間内・16px 以内の 2 回目は 1 回目と同じ位置 (指のずれを吸収する)
+        Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 489, 277, 0.3, 0.5, 16),
+            "ずれた 2 回目を 1 回目に合わせる");
+        // 3 回目も同じ位置
+        Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 472, 264, 0.55, 0.5, 16),
+            "3 回目も合わせる");
+        // 時間が過ぎたら合わせない
+        Equal((489.0, 277.0), snapper.RegisterDown(MouseButton.Left, 489, 277, 1.2, 0.5, 16),
+            "時間が過ぎたらそのまま");
+        // 遠い位置は合わせない
+        snapper = new ClickSnapper();
+        snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 16);
+        Equal((520.0, 270.0), snapper.RegisterDown(MouseButton.Left, 520, 270, 0.2, 0.5, 16),
+            "遠い 2 回目はそのまま");
+        // 別のボタンは合わせない
+        snapper = new ClickSnapper();
+        snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 16);
+        Equal((483.0, 272.0), snapper.RegisterDown(MouseButton.Right, 483, 272, 0.2, 0.5, 16),
+            "別のボタンはそのまま");
+        // 拡大率 200% では 16pt 相当が 32px になる
+        snapper = new ClickSnapper();
+        snapper.RegisterDown(MouseButton.Left, 480, 270, 0, 0.5, 32);
+        Equal((480.0, 270.0), snapper.RegisterDown(MouseButton.Left, 504, 270, 0.2, 0.5, 32),
+            "拡大率を反映した距離で合わせる");
+    }
+
+    private void InsertTextSegments()
+    {
+        string Describe(string text) => string.Join("|", InsertTextPlan.Segments(text)
+            .Select(segment => segment.Kind == InsertTextPlan.SegmentKind.Enter
+                ? "<Enter>"
+                : segment.Text));
+        Equal("こんにちは", Describe("こんにちは"), "改行なしはそのまま");
+        Equal("一行目|<Enter>|二行目", Describe("一行目\n二行目"), "\\n は Enter");
+        Equal("一行目|<Enter>|二行目", Describe("一行目\r\n二行目"), "\\r\\n は Enter 1 回");
+        Equal("一行目|<Enter>|二行目", Describe("一行目\r二行目"), "\\r は Enter");
+        Equal("<Enter>|<Enter>", Describe("\n\n"), "改行だけ");
+        Equal("末尾|<Enter>", Describe("末尾\n"), "末尾の改行");
+        Equal("", Describe(""), "空文字");
+        Equal("👋|<Enter>|a", Describe("👋\na"), "サロゲートペアを壊さない");
     }
 }

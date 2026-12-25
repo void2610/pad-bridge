@@ -9,6 +9,13 @@ public static class PeerAddressPolicy
     /// インターフェースに付いたアドレスと、そのネットワークの範囲。
     public sealed record LocalAddress(byte[] Address, int PrefixLength, bool IsPointToPoint);
 
+    /// 1 対 1 の接続のインターフェースか。interfaceType は IANA の ifType。
+    /// PPP (23) とトンネル (131) のほか、Wintun などの仮想インターフェース (53) も
+    /// VPN の 1 対 1 接続なので、LAN として扱わない。Tailscale も 53 だが、
+    /// その範囲の相手はアドレス自体で判定するので影響しない。
+    public static bool IsPointToPointInterface(int interfaceType) =>
+        interfaceType is 23 or 53 or 131;
+
     // Tailscale が端末に割り当てる範囲 (https://tailscale.com/kb/1015/100.x-addresses)
     private static readonly (byte[] Address, int PrefixLength) TailscaleIPv4 = ([100, 64, 0, 0], 10);
     private static readonly (byte[] Address, int PrefixLength) TailscaleIPv6 =

@@ -10,6 +10,7 @@ public static class Program
         var loopbackOnly = args.Contains("--loopback");
         var console = args.Contains("--console");
         var port = OptionValue(args, "--port") is { } portText && int.TryParse(portText, out var parsed)
+                   && parsed is >= 1 and <= 65535
             ? parsed
             : Wire.Port;
         var hostName = OptionValue(args, "--host-name") ?? Environment.MachineName;
@@ -30,22 +31,58 @@ public static class Program
             return 1;
         }
 
-        var settings = Settings.Load(OptionValue(args, "--settings"));
+        var settings = HostSettings.Load(OptionValue(args, "--settings"), Log.Write);
         using var server = new HostServer(new HostOptions(loopbackOnly, port, hostName, settings));
-        // ループバックだけのときは Bonjour に登録しない (動作確認でファイアウォールの確認画面を出さないため)
-        using var bonjour = loopbackOnly ? null : new BonjourRegistration(hostName);
         using var form = new HostForm(server, console);
+
+        // Bonjour には実際に待ち受けているポートを登録する。待ち受けに成功してから登録し、
+        // ポートが変わったら登録し直す。ループバックだけのときは登録しない
+        // (動作確認でファイアウォールの確認画面を出さないため)
+        BonjourRegistration? bonjour = null;
+        int? bonjourPort = null;
+        var bonjourGate = new object();
+        var exiting = false;
+        void SyncBonjour()
+        {
+            if (loopbackOnly)
+            {
+                return;
+            }
+            lock (bonjourGate)
+            {
+                if (exiting || server.ListeningPort == bonjourPort)
+                {
+                    return;
+                }
+                bonjour?.Dispose();
+                bonjour = null;
+                bonjourPort = server.ListeningPort;
+                if (bonjourPort is { } actualPort)
+                {
+                    bonjour = new BonjourRegistration(hostName, actualPort);
+                }
+            }
+        }
+        server.StateChanged += SyncBonjour;
         server.Start();
+        SyncBonjour();
         if (console)
         {
             Log.Write("コンソールで実行中です。Ctrl+C で終了します");
             Console.CancelKeyPress += (_, e) =>
             {
                 e.Cancel = true;
-                form.BeginInvoke(form.Close);
+                // ウィンドウを閉じるだけではトレイに残る扱いになるので、終了として閉じる
+                form.BeginInvoke(form.Exit);
             };
         }
         Application.Run(form);
+        lock (bonjourGate)
+        {
+            exiting = true;
+            bonjour?.Dispose();
+            bonjour = null;
+        }
         return 0;
     }
 
@@ -80,14 +117,10 @@ public sealed class HostForm : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add(_statusItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("終了", null, (_, _) =>
-        {
-            _isExiting = true;
-            Close();
-        });
+        menu.Items.Add("終了", null, (_, _) => Exit());
         _trayIcon = new NotifyIcon
         {
-            Icon = SystemIcons.Application,
+            Icon = LoadAppIcon(),
             Text = "PadBridge",
             ContextMenuStrip = menu,
             Visible = !console,
@@ -106,10 +139,38 @@ public sealed class HostForm : Form
         _server.SetInputMode(CurrentInputMode());
     }
 
+    /// トレイに残さず終了する。メニューと Ctrl+C の両方から使う。
+    public void Exit()
+    {
+        _isExiting = true;
+        Close();
+    }
+
+    /// Mac 版と同じ PadBridge のアイコン (埋め込みリソース)。
+    private static Icon LoadAppIcon()
+    {
+        try
+        {
+            using var stream = typeof(HostForm).Assembly
+                .GetManifestResourceStream("PadBridge.AppIcon.ico");
+            if (stream is not null)
+            {
+                return new Icon(stream);
+            }
+        }
+        catch
+        {
+            // 読めなければ既定のアイコンにする
+        }
+        return SystemIcons.Application;
+    }
+
     private void UpdateStatus()
     {
         _statusItem.Text = _server.StatusText;
-        _trayIcon.Text = $"PadBridge: {_server.StatusText}";
+        // トレイのツールチップには長さの上限があるので、入りきらない分は切る
+        var text = $"PadBridge: {_server.StatusText}";
+        _trayIcon.Text = text.Length <= 63 ? text : text[..63];
     }
 
     protected override void OnLoad(EventArgs e)
@@ -212,6 +273,8 @@ public sealed class HostForm : Form
     }
 
     /// 前面ウィンドウの IME 状態から、英数・かなを判定する。iPad のキーバーの表示に使う。
+    /// 他のプロセスのウィンドウの入力コンテキストは使えないので、既定の IME ウィンドウへ
+    /// WM_IME_CONTROL を時間切れ付きで送って読む (相手が固まっていても止まらない)。
     private static InputMode CurrentInputMode()
     {
         var window = NativeMethods.GetForegroundWindow();
@@ -221,30 +284,28 @@ public sealed class HostForm : Form
         }
         var threadId = NativeMethods.GetWindowThreadProcessId(window, out _);
         var layout = NativeMethods.GetKeyboardLayout(threadId);
-        var languageId = (int)layout & 0xFFFF;
-        if (languageId != 0x0411) // 日本語以外は英数として扱う
+        if (((int)layout & 0xFFFF) != 0x0411) // 日本語以外は英数として扱う
         {
             return InputMode.Alphanumeric;
         }
-        var context = NativeMethods.ImmGetContext(window);
-        if (context == IntPtr.Zero)
+        var imeWindow = NativeMethods.ImmGetDefaultIMEWnd(window);
+        if (imeWindow == IntPtr.Zero
+            || !ImeControl(imeWindow, NativeMethods.ImcGetOpenStatus, out var open)
+            || open == 0)
         {
             return InputMode.Alphanumeric;
         }
-        try
-        {
-            if (!NativeMethods.ImmGetOpenStatus(context))
-            {
-                return InputMode.Alphanumeric;
-            }
-            return NativeMethods.ImmGetConversionStatus(context, out var conversion, out _)
-                   && (conversion & NativeMethods.ImeCmodeNative) != 0
-                ? InputMode.Kana
-                : InputMode.Alphanumeric;
-        }
-        finally
-        {
-            NativeMethods.ImmReleaseContext(window, context);
-        }
+        return ImeControl(imeWindow, NativeMethods.ImcGetConversionMode, out var conversion)
+               && (conversion & NativeMethods.ImeCmodeNative) == 0
+            ? InputMode.Alphanumeric
+            : InputMode.Kana;
+    }
+
+    private static bool ImeControl(IntPtr imeWindow, int command, out int value)
+    {
+        var sent = NativeMethods.SendMessageTimeout(imeWindow, NativeMethods.WmImeControl,
+            new IntPtr(command), IntPtr.Zero, NativeMethods.SmtoAbortIfHung, 50, out var result);
+        value = result.ToInt32();
+        return sent != IntPtr.Zero;
     }
 }

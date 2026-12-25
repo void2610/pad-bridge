@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using PadBridge.Windows.Core;
 
 namespace PadBridge.WindowsHost;
@@ -13,6 +14,8 @@ public sealed class InputInjector
     private readonly HashSet<MouseButton> _pressedButtons = [];
     private readonly HashSet<int> _pressedUsages = [];
     private readonly ScrollWheel _scrollWheel = new();
+    private readonly ClickSnapper _clickSnapper = new();
+    private readonly Dictionary<MouseButton, (double X, double Y)> _downLocations = [];
     private DisplayInfo? _display;
     private (double X, double Y) _location;
 
@@ -138,10 +141,24 @@ public sealed class InputInjector
         if (isDown)
         {
             _pressedButtons.Add(button);
+            // 指のタップのずれでダブルクリックにならないよう、時間内・16pt 相当以内の
+            // 2 回目は 1 回目と同じ位置で押す (Mac 版の ClickCounter と同じ考え)
+            _location = _clickSnapper.RegisterDown(button, _location.X, _location.Y,
+                Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency,
+                NativeMethods.GetDoubleClickTime() / 1000.0,
+                16 * (_display?.Scale ?? 1));
+            _downLocations[button] = _location;
         }
         else
         {
             _pressedButtons.Remove(button);
+            // 押した位置の近くで離したら、押した位置で離す (ドラッグはそのまま)
+            if (_downLocations.Remove(button, out var down)
+                && Math.Abs(_location.X - down.X) <= 16 * (_display?.Scale ?? 1)
+                && Math.Abs(_location.Y - down.Y) <= 16 * (_display?.Scale ?? 1))
+            {
+                _location = down;
+            }
         }
         var (x, y) = AbsolutePoint(_location.X, _location.Y);
         var flags = (button, isDown) switch
@@ -244,6 +261,7 @@ public sealed class InputInjector
     }
 
     /// 文字をそのまま入力する。クリップボードは使わない。
+    /// 改行は Unicode の文字では多くのアプリで改行にならないので、Enter キーで送る。
     private void InsertText(string text)
     {
         if (text.Length == 0)
@@ -251,23 +269,32 @@ public sealed class InputInjector
             return;
         }
         var inputs = new List<NativeMethods.Input>();
-        foreach (var unit in text)
+        foreach (var segment in InsertTextPlan.Segments(text))
         {
-            foreach (var isDown in new[] { true, false })
+            if (segment.Kind == InsertTextPlan.SegmentKind.Enter)
             {
-                inputs.Add(new NativeMethods.Input
+                inputs.Add(KeyboardInput(0x0D, 0x1C, isDown: true, scanCodeFlag: true));
+                inputs.Add(KeyboardInput(0x0D, 0x1C, isDown: false, scanCodeFlag: true));
+                continue;
+            }
+            foreach (var unit in segment.Text)
+            {
+                foreach (var isDown in new[] { true, false })
                 {
-                    Type = NativeMethods.InputKeyboard,
-                    Union = new NativeMethods.InputUnion
+                    inputs.Add(new NativeMethods.Input
                     {
-                        Keyboard = new NativeMethods.KeyboardInput
+                        Type = NativeMethods.InputKeyboard,
+                        Union = new NativeMethods.InputUnion
                         {
-                            ScanCode = unit,
-                            Flags = NativeMethods.KeyEventUnicode
-                                | (isDown ? 0 : NativeMethods.KeyEventKeyUp),
+                            Keyboard = new NativeMethods.KeyboardInput
+                            {
+                                ScanCode = unit,
+                                Flags = NativeMethods.KeyEventUnicode
+                                    | (isDown ? 0 : NativeMethods.KeyEventKeyUp),
+                            },
                         },
-                    },
-                });
+                    });
+                }
             }
         }
         Send(inputs.ToArray());
@@ -376,35 +403,47 @@ public sealed class InputInjector
     /// IME が入っているか。Host が監視した状態と、ここで切り替えた結果で更新する。
     public bool KnownImeOpen { get; set; }
 
-    /// IME の入・切。かなは、かなキー (VK_DBE_HIRAGANA) で入れる。
-    /// 英数は、前面ウィンドウへ英語キーボードへの切り替えを依頼する
-    /// (英数キーやかなキーのトグルでは、変換中だと切れなかったため)。
+    /// IME の入・切。VK_IME_ON / VK_IME_OFF で切り替える。
+    /// 英数ではキーボード配列を切り替えない (日本語キーボードしか無い PC でも効く)。
+    /// ただし前面が日本語以外の配列だと VK_IME_ON が効かないので、かなのときだけ
+    /// 日本語配列への切り替えを依頼してから入れる。変換中は VK_IME_OFF が効かないことが
+    /// あるので、切り替わらなければ WM_IME_CONTROL で直接入・切する。
     public void SetImeOpen(bool open)
     {
         var foreground = NativeMethods.GetForegroundWindow();
-        if (open)
+        if (open && foreground != IntPtr.Zero && !IsJapaneseLayout(foreground))
         {
-            RequestKeyboardLayout(foreground, 0x0411);
-            Send(
-            [
-                KeyboardInput(0xF2, 0, isDown: true),
-                KeyboardInput(0xF2, 0, isDown: false),
-            ]);
+            RequestJapaneseLayout(foreground);
+            // 配列が切り替わる前に VK_IME_ON を送ると効かないので、少し待つ
+            for (var i = 0; i < 30 && !IsJapaneseLayout(foreground); i++)
+            {
+                Thread.Sleep(10);
+            }
         }
-        else
+        var virtualKey = open ? 0x16 : 0x1A; // VK_IME_ON / VK_IME_OFF
+        Send(
+        [
+            KeyboardInput(virtualKey, 0, isDown: true),
+            KeyboardInput(virtualKey, 0, isDown: false),
+        ]);
+        if (foreground != IntPtr.Zero
+            && ImeControl(foreground, NativeMethods.ImcGetOpenStatus, 0) is { } current
+            && (current != 0) != open)
         {
-            RequestKeyboardLayout(foreground, 0x0409);
+            ImeControl(foreground, NativeMethods.ImcSetOpenStatus, open ? 1 : 0);
         }
         KnownImeOpen = open;
         Log.Write($"IME を{(open ? "入" : "切")}にしました");
     }
 
-    private static void RequestKeyboardLayout(IntPtr window, int languageId)
+    private static bool IsJapaneseLayout(IntPtr window)
     {
-        if (window == IntPtr.Zero)
-        {
-            return;
-        }
+        var threadId = NativeMethods.GetWindowThreadProcessId(window, out _);
+        return ((int)NativeMethods.GetKeyboardLayout(threadId) & 0xFFFF) == 0x0411;
+    }
+
+    private static void RequestJapaneseLayout(IntPtr window)
+    {
         var count = NativeMethods.GetKeyboardLayoutList(0, []);
         if (count <= 0)
         {
@@ -414,24 +453,40 @@ public sealed class InputInjector
         NativeMethods.GetKeyboardLayoutList(count, layouts);
         foreach (var layout in layouts)
         {
-            if (((int)layout & 0xFFFF) == languageId)
+            if (((int)layout & 0xFFFF) == 0x0411)
             {
-                NativeMethods.PostMessage(window, NativeMethods.WmInputLangChangeRequest, IntPtr.Zero, layout);
+                NativeMethods.PostMessage(window, NativeMethods.WmInputLangChangeRequest,
+                    IntPtr.Zero, layout);
                 return;
             }
         }
     }
 
-    private static NativeMethods.Input KeyboardInput(int virtualKey, int scanCode, bool isDown) => new()
+    /// 既定の IME ウィンドウへの WM_IME_CONTROL。相手が固まっていても止まらないよう時間切れ付き。
+    private static int? ImeControl(IntPtr window, int command, int value)
+    {
+        var imeWindow = NativeMethods.ImmGetDefaultIMEWnd(window);
+        if (imeWindow == IntPtr.Zero)
+        {
+            return null;
+        }
+        var sent = NativeMethods.SendMessageTimeout(imeWindow, NativeMethods.WmImeControl,
+            new IntPtr(command), new IntPtr(value), NativeMethods.SmtoAbortIfHung, 50, out var result);
+        return sent == IntPtr.Zero ? null : result.ToInt32();
+    }
+
+    private static NativeMethods.Input KeyboardInput(
+        int virtualKey, int scanCode, bool isDown, bool scanCodeFlag = false) => new()
     {
         Type = NativeMethods.InputKeyboard,
         Union = new NativeMethods.InputUnion
         {
             Keyboard = new NativeMethods.KeyboardInput
             {
-                VirtualKey = (ushort)virtualKey,
+                VirtualKey = scanCodeFlag ? (ushort)0 : (ushort)virtualKey,
                 ScanCode = (ushort)scanCode,
-                Flags = isDown ? 0 : NativeMethods.KeyEventKeyUp,
+                Flags = (isDown ? 0 : NativeMethods.KeyEventKeyUp)
+                    | (scanCodeFlag ? NativeMethods.KeyEventScanCode : 0),
             },
         },
     };

@@ -10,7 +10,8 @@ public sealed record DisplayInfo(
     DisplayRect Bounds,
     DisplayRect WorkArea,
     bool IsMain,
-    bool IsMirror)
+    bool IsMirror,
+    double Scale)
 {
     public int PixelWidth => (int)Bounds.Width;
     public int PixelHeight => (int)Bounds.Height;
@@ -52,12 +53,19 @@ public static class DisplayCatalog
                 ToRect(info.Monitor),
                 ToRect(info.Work),
                 (info.Flags & NativeMethods.MonitorInfoPrimary) != 0,
-                isMirror));
+                isMirror,
+                ScaleOf(handle)));
         }
         return displays;
     }
 
     private static DisplayRect ToRect(Rect rect) => new(rect.Left, rect.Top, rect.Width, rect.Height);
+
+    /// 表示の拡大率 (100% なら 1)。ダブルクリックの許容距離を pt 相当にするために使う。
+    private static double ScaleOf(IntPtr monitor) =>
+        NativeMethods.GetDpiForMonitor(monitor, 0, out var dpiX, out _) == 0 && dpiX > 0
+            ? dpiX / 96.0
+            : 1;
 
     /// GDI のデバイス名 (\\.\DISPLAY1) から、表示名とデバイスパスへの対応表。
     private static Dictionary<string, (string FriendlyName, string DevicePath)> ReadNames()
