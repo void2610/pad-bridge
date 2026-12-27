@@ -408,6 +408,8 @@ public sealed class ScreenStreamer : IDisposable
             {
                 _cursorShape = buffer;
                 _cursorShapeInfo = shapeInfo;
+                Log.Write($"カーソルの形: 種類 {(PointerShapeType)shapeInfo.Type} "
+                    + $"{shapeInfo.Width}x{shapeInfo.Height} pitch {shapeInfo.Pitch}");
             }
         }
         finally
