@@ -183,7 +183,7 @@ public sealed class ConnectionGate(int maxPending, int maxVerifying)
 /// 拡大範囲 (region) で切り出して出力サイズへ縮める分を合わせる。
 public static class CursorPlacement
 {
-    /// cursor は取り込んだ画面でのカーソルの左上と大きさ (ホットスポットを引いた後)、
+    /// cursor は取り込んだ画面でのカーソルの左上と大きさ (DXGI の PointerPosition)、
     /// source は取り込んだ画面の大きさ、region は切り出す範囲 (0...1)、
     /// output は出力映像の大きさ。出力の外に出る部分は切り取り、残らなければ null。
     public static (int X, int Y, int Width, int Height)? InOutput(
@@ -217,5 +217,33 @@ public static class CursorPlacement
         return ((int)Math.Round(clippedLeft), (int)Math.Round(clippedTop),
             Math.Max((int)Math.Round(clippedRight - clippedLeft), 1),
             Math.Max((int)Math.Round(clippedBottom - clippedTop), 1));
+    }
+
+    /// 出力の矩形と、それに対応するカーソルの形の中の矩形を返す。
+    /// 端で切り取られた分だけ、形の読み取り位置もずらす。
+    public static ((int X, int Y, int Width, int Height) Dest,
+        (int X, int Y, int Width, int Height) Source)? InOutputWithSource(
+        int cursorX, int cursorY, int cursorWidth, int cursorHeight,
+        int sourceWidth, int sourceHeight, VideoRegion region,
+        int outputWidth, int outputHeight)
+    {
+        if (InOutput(cursorX, cursorY, cursorWidth, cursorHeight,
+                sourceWidth, sourceHeight, region, outputWidth, outputHeight) is not { } dest)
+        {
+            return null;
+        }
+        var regionX = region.X * sourceWidth;
+        var regionY = region.Y * sourceHeight;
+        var scaleX = outputWidth / Math.Max(region.Width * sourceWidth, 1);
+        var scaleY = outputHeight / Math.Max(region.Height * sourceHeight, 1);
+        var sourceLeft = Math.Clamp(
+            (int)Math.Round((dest.X - (cursorX - regionX) * scaleX) / scaleX), 0, cursorWidth - 1);
+        var sourceTop = Math.Clamp(
+            (int)Math.Round((dest.Y - (cursorY - regionY) * scaleY) / scaleY), 0, cursorHeight - 1);
+        var sourceWidthOut = Math.Clamp(
+            (int)Math.Round(dest.Width / scaleX), 1, cursorWidth - sourceLeft);
+        var sourceHeightOut = Math.Clamp(
+            (int)Math.Round(dest.Height / scaleY), 1, cursorHeight - sourceTop);
+        return (dest, (sourceLeft, sourceTop, sourceWidthOut, sourceHeightOut));
     }
 }

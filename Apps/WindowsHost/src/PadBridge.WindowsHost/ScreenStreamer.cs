@@ -61,6 +61,9 @@ public sealed class ScreenStreamer : IDisposable
     private int _cursorY;
     private byte[]? _cursorShape;
     private OutduplPointerShapeInfo _cursorShapeInfo;
+    private CursorShapeConverter.Result? _cursorConverted;
+    private ID3D11Texture2D? _cursorTexture;
+    private bool _cursorTextureDirty;
     // エンコーダが保持しているテクスチャを上書きしないよう、順に使い回す
     private readonly List<(ID3D11Texture2D Texture, ID3D11VideoProcessorOutputView View)> _nv12Pool = [];
     private int _nv12Index;
@@ -408,6 +411,10 @@ public sealed class ScreenStreamer : IDisposable
             {
                 _cursorShape = buffer;
                 _cursorShapeInfo = shapeInfo;
+                _cursorConverted = CursorShapeConverter.ToBgra(
+                    (CursorShapeKind)shapeInfo.Type,
+                    (int)shapeInfo.Width, (int)shapeInfo.Height, (int)shapeInfo.Pitch, buffer);
+                _cursorTextureDirty = true;
                 Log.Write($"カーソルの形: 種類 {(PointerShapeType)shapeInfo.Type} "
                     + $"{shapeInfo.Width}x{shapeInfo.Height} pitch {shapeInfo.Pitch}");
             }
@@ -650,6 +657,7 @@ public sealed class ScreenStreamer : IDisposable
             return;
         }
         _cursorStaging?.Dispose();
+        _cursorTexture?.Dispose();
         _cursorStagingSize = (Math.Max(width, 64), Math.Max(height, 64));
         _cursorStaging = _device!.CreateTexture2D(new Texture2DDescription
         {
@@ -762,6 +770,57 @@ public sealed class ScreenStreamer : IDisposable
         }
     }
 
+    /// カーソルの形を GPU のテクスチャへ上げる。形が変わったときだけ書き直す。
+    private void EnsureCursorTexture(CursorShapeConverter.Result cursor)
+    {
+        if (_cursorTexture is null
+            || _cursorTexture.Description.Width != (uint)cursor.Width
+            || _cursorTexture.Description.Height != (uint)cursor.Height)
+        {
+            _cursorTexture?.Dispose();
+            _cursorTexture = _device!.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)cursor.Width,
+                Height = (uint)cursor.Height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Dynamic,
+                BindFlags = BindFlags.ShaderResource,
+                CPUAccessFlags = CpuAccessFlags.Write,
+            });
+            _cursorTextureDirty = true;
+        }
+        if (!_cursorTextureDirty)
+        {
+            return;
+        }
+        var mapped = _context!.Map(_cursorTexture, 0, MapMode.WriteDiscard,
+            Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            unsafe
+            {
+                var target = (byte*)mapped.DataPointer;
+                fixed (byte* source = cursor.Bgra)
+                {
+                    for (var y = 0; y < cursor.Height; y++)
+                    {
+                        System.Buffer.MemoryCopy(source + (long)y * cursor.Width * 4,
+                            target + (long)y * mapped.RowPitch,
+                            mapped.RowPitch, cursor.Width * 4);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _context.Unmap(_cursorTexture, 0);
+        }
+        _cursorTextureDirty = false;
+    }
+
     private void ConvertToNv12()
     {
         _videoDevice ??= _device!.QueryInterface<ID3D11VideoDevice>();
@@ -817,6 +876,8 @@ public sealed class ScreenStreamer : IDisposable
                 var videoContext1 = _context!.QueryInterface<ID3D11VideoContext1>();
                 videoContext1.VideoProcessorSetStreamColorSpace1(_processor, 0,
                     Vortice.DXGI.ColorSpaceType.RgbFullG22NoneP709);
+                videoContext1.VideoProcessorSetStreamColorSpace1(_processor, 1,
+                    Vortice.DXGI.ColorSpaceType.RgbFullG22NoneP709);
                 videoContext1.VideoProcessorSetOutputColorSpace1(_processor,
                     Vortice.DXGI.ColorSpaceType.YcbcrStudioG22LeftP709);
                 videoContext1.Dispose();
@@ -826,9 +887,11 @@ public sealed class ScreenStreamer : IDisposable
                 // 既定の色空間で続ける
             }
         }
-        var source = _backend == CaptureBackend.DesktopDuplication
-            ? ComposeCursor()
-            : _lastSource!;
+        // 色の反転がある形だけ CPU で合成する。読み戻しは GPU と同期して遅いので、
+        // 通常の形は VideoProcessor の第 2 ストリームでアルファ合成する
+        var useCpuCursor = _backend == CaptureBackend.DesktopDuplication
+            && _cursorConverted is { HasInvert: true };
+        var source = useCpuCursor ? ComposeCursor() : _lastSource!;
         using var inputView = _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
             new VideoProcessorInputViewDescription
             {
@@ -844,18 +907,68 @@ public sealed class ScreenStreamer : IDisposable
         _videoContext.VideoProcessorSetStreamSourceRect(_processor, 0, true, sourceRect);
         _videoContext.VideoProcessorSetStreamDestRect(_processor, 0, true,
             new Vortice.RawRect(0, 0, OutputWidth, OutputHeight));
-        var stream = new VideoProcessorStream
+        var streams = new List<VideoProcessorStream>
         {
-            Enable = true,
-            OutputIndex = 0,
-            InputFrameOrField = 0,
-            PastFrames = 0,
-            FutureFrames = 0,
-            InputSurface = inputView,
+            new()
+            {
+                Enable = true,
+                OutputIndex = 0,
+                InputFrameOrField = 0,
+                PastFrames = 0,
+                FutureFrames = 0,
+                InputSurface = inputView,
+            },
         };
-        var (currentTexture, currentView) = _nv12Pool[_nv12Index++ % _nv12Pool.Count];
-        _nv12 = currentTexture;
-        _videoContext.VideoProcessorBlt(_processor, currentView, 0, [stream]).CheckError();
+        ID3D11VideoProcessorInputView? cursorView = null;
+        try
+        {
+            if (_backend == CaptureBackend.DesktopDuplication && !useCpuCursor
+                && _cursorVisible && _cursorConverted is { } cursor
+                && CursorPlacement.InOutputWithSource(_cursorX, _cursorY,
+                    cursor.Width, cursor.Height, _sourceSize.Width, _sourceSize.Height,
+                    _region, OutputWidth, OutputHeight) is { } placed)
+            {
+                EnsureCursorTexture(cursor);
+                cursorView = _videoDevice.CreateVideoProcessorInputView(
+                    _cursorTexture!, _processorEnumerator!,
+                    new VideoProcessorInputViewDescription
+                    {
+                        FourCC = 0,
+                        ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                        Texture2D = new Texture2DVideoProcessorInputView
+                        {
+                            MipSlice = 0,
+                            ArraySlice = 0,
+                        },
+                    });
+                _videoContext.VideoProcessorSetStreamSourceRect(_processor, 1, true,
+                    new Vortice.RawRect(placed.Source.X, placed.Source.Y,
+                        placed.Source.X + placed.Source.Width,
+                        placed.Source.Y + placed.Source.Height));
+                _videoContext.VideoProcessorSetStreamDestRect(_processor, 1, true,
+                    new Vortice.RawRect(placed.Dest.X, placed.Dest.Y,
+                        placed.Dest.X + placed.Dest.Width,
+                        placed.Dest.Y + placed.Dest.Height));
+                _videoContext.VideoProcessorSetStreamAlpha(_processor, 1, true, 1.0f);
+                streams.Add(new VideoProcessorStream
+                {
+                    Enable = true,
+                    OutputIndex = 0,
+                    InputFrameOrField = 0,
+                    PastFrames = 0,
+                    FutureFrames = 0,
+                    InputSurface = cursorView,
+                });
+            }
+            var (currentTexture, currentView) = _nv12Pool[_nv12Index++ % _nv12Pool.Count];
+            _nv12 = currentTexture;
+            _videoContext.VideoProcessorBlt(
+                _processor, currentView, 0, streams.ToArray()).CheckError();
+        }
+        finally
+        {
+            cursorView?.Dispose();
+        }
     }
 
     private void OnEncoded(EncodedFrame encoded)
@@ -1017,6 +1130,7 @@ public sealed class ScreenStreamer : IDisposable
         _lastSource?.Dispose();
         _composedSource?.Dispose();
         _cursorStaging?.Dispose();
+        _cursorTexture?.Dispose();
         _duplicationOutput?.Dispose();
         _direct3DDevice = null;
         _context?.Dispose();

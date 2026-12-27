@@ -958,6 +958,31 @@ sealed class Tests
             "画面の外のカーソルは出さない");
         var clipped = CursorPlacement.InOutput(-10, 0, 32, 32, 1920, 1080, VideoRegion.Full, 1920, 1080);
         Check(clipped == (0, 0, 22, 32), $"端のカーソルは切り取る ({clipped})");
+        var withSource = CursorPlacement.InOutputWithSource(
+            -10, 0, 32, 32, 1920, 1080, VideoRegion.Full, 1920, 1080);
+        Check(withSource == ((0, 0, 22, 32), (10, 0, 22, 32)),
+            $"切り取った分だけ形の読み取り位置をずらす ({withSource})");
+
+        var color = CursorShapeConverter.ToBgra(CursorShapeKind.Color, 2, 1, 8,
+            [10, 20, 30, 128, 40, 50, 60, 255]);
+        Check(color is { Width: 2, Height: 1, HasInvert: false }
+            && color.Bgra.SequenceEqual(new byte[] { 10, 20, 30, 128, 40, 50, 60, 255 }),
+            "色のカーソルはそのまま BGRA にする");
+        var masked = CursorShapeConverter.ToBgra(CursorShapeKind.MaskedColor, 2, 1, 8,
+            [10, 20, 30, 0, 0, 0, 0, 255]);
+        Check(masked is { HasInvert: true } && masked.Bgra[3] == 255 && masked.Bgra[7] == 0,
+            "マスク付きの反転画素を見分ける");
+        // AND=1010..., XOR=1100...: 反転 / 白 / 透明 / 黒
+        var mono = CursorShapeConverter.ToBgra(CursorShapeKind.Monochrome, 4, 2, 1,
+            [0b1010_0000, 0b1100_0000]);
+        Check(mono is { Width: 4, Height: 1, HasInvert: true }
+            && mono.Bgra[3] == 0
+            && mono.Bgra[4] == 255 && mono.Bgra[7] == 255
+            && mono.Bgra[11] == 0
+            && mono.Bgra[12] == 0 && mono.Bgra[15] == 255,
+            "モノクロのマスクを BGRA にする");
+        Check(CursorShapeConverter.ToBgra(CursorShapeKind.Color, 2, 2, 8, [1, 2, 3]) is null,
+            "短いカーソルの形は受け付けない");
     }
 
     private void InboundLimits()
