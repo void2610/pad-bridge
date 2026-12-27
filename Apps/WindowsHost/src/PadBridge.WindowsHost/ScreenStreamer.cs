@@ -929,7 +929,8 @@ public sealed class ScreenStreamer : IDisposable
                 OutputFrameRate = new Vortice.DXGI.Rational((uint)_frameRate, 1),
                 OutputWidth = (uint)OutputWidth,
                 OutputHeight = (uint)OutputHeight,
-                Usage = VideoUsage.PlaybackNormal,
+                // 遅延を増やさないよう、再生向けの処理より速さを優先する
+                Usage = VideoUsage.OptimalSpeed,
             };
             _processorEnumerator = _videoDevice.CreateVideoProcessorEnumerator(content);
             _processor = _videoDevice.CreateVideoProcessor(_processorEnumerator, 0);
