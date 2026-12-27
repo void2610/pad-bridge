@@ -106,3 +106,25 @@ public sealed class DesktopTransitionTracker
         return Action.RecaptureWithKeyFrame;
     }
 }
+
+/// 省電力で消えている画面を、映像の開始時に起こすかどうかの判定。
+/// PowerSetRequest(DisplayRequired) は画面が消えないようにするだけで、
+/// すでに消えた画面は点けないことがある。消えたままだと DXGI の取り込みにフレームが来ないため、
+/// 0 移動の相対マウス入力で起こす。
+/// ロック画面・サインイン画面 (Blocked)、確認用の安全装置 (LogOnly / OnlyProcessId)、
+/// 合成キャプチャでは何もしない。
+public static class DisplayWakePolicy
+{
+    public static bool ShouldWake(DesktopKind kind, InputSafetyOptions? safety, bool isRealCapture = true)
+    {
+        if (!isRealCapture || kind == DesktopKind.Blocked)
+        {
+            return false;
+        }
+        if (safety is { LogOnly: true } or { OnlyProcessId: not null })
+        {
+            return false;
+        }
+        return true;
+    }
+}

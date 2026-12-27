@@ -177,6 +177,19 @@ public sealed class InputInjector
     /// 接続が切れたときに、押しっぱなしのボタンやキーが残らないよう全部離す。
     public void ReleaseAll() => ReleaseHeldInput();
 
+    /// 省電力で消えている画面を、0 移動の相対マウス入力で起こす。
+    /// 押しっぱなしや文字入力が残らないよう、ボタンもキーも押さず座標も動かさない。
+    /// ロック画面・サインイン画面や確認用の安全装置では何もしない。
+    public void WakeDisplay()
+    {
+        var kind = _desktopKind?.Invoke() ?? DesktopKind.Default;
+        if (!DisplayWakePolicy.ShouldWake(kind, _safety))
+        {
+            return;
+        }
+        SendMouse(NativeMethods.MouseEventMove, 0, 0, 0);
+    }
+
     /// ロック画面へ入ったとき用。解放の入力をロック画面へ送らないよう、
     /// 送らずに押しっぱなしの記録だけを忘れる。
     public void ForgetHeldInput()

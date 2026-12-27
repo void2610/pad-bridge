@@ -692,6 +692,13 @@ public sealed class HostServer : IDisposable
         }
         var generation = ++_streamerGeneration;
         var sessionId = _videoCarryover.CurrentSessionId;
+        var isRealCapture = _options.Backend != CaptureBackend.Synthetic;
+        if (DisplayWakePolicy.ShouldWake(_desktopKind, _options.Safety, isRealCapture))
+        {
+            // PowerSetRequest は消えないようにするだけで消えた画面を点けないため、
+            // 映像開始時に 0 移動のマウス入力で画面を起こす (入力スレッド側でも直前にロック判定を行う)
+            PostInput(() => _injector.WakeDisplay(), isInput: false);
+        }
         var old = _streamer;
         _streamer = null;
         var video = _video;

@@ -1372,5 +1372,19 @@ sealed class Tests
         telemetry.Reset();
         Equal(0L, telemetry.TotalReceived(), "リセット後の受信");
         Equal(0L, telemetry.TotalDropped(), "リセット後の破棄");
+
+        // 省電力待機で消えた画面を起こす判定
+        Check(DisplayWakePolicy.ShouldWake(DesktopKind.Default, null),
+            "通常デスクトップの実取り込みでは画面を起こす");
+        Check(DisplayWakePolicy.ShouldWake(DesktopKind.SecureConsent, InputSafetyOptions.None),
+            "UAC 確認画面では画面を起こす");
+        Check(!DisplayWakePolicy.ShouldWake(DesktopKind.Blocked, null),
+            "ロック画面・サインイン画面では画面を起こさない");
+        Check(!DisplayWakePolicy.ShouldWake(DesktopKind.Default, new InputSafetyOptions(true, null)),
+            "LogOnly の安全装置では画面を起こさない");
+        Check(!DisplayWakePolicy.ShouldWake(DesktopKind.Default, new InputSafetyOptions(false, 1234)),
+            "OnlyProcessId の安全装置では画面を起こさない");
+        Check(!DisplayWakePolicy.ShouldWake(DesktopKind.Default, null, isRealCapture: false),
+            "合成取り込みでは画面を起こさない");
     }
 }
