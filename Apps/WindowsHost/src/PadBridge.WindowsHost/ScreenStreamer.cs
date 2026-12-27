@@ -375,6 +375,7 @@ public sealed class ScreenStreamer : IDisposable
                     duplication = null;
                     continue;
                 }
+                double? encodeAt = null;
                 try
                 {
                     // 送る直前にデスクトップを確かめる。ロック画面の映像は送らない
@@ -391,13 +392,25 @@ public sealed class ScreenStreamer : IDisposable
                             return;
                         }
                         UpdateCursor(duplication, frameInfo);
-                        OnCapturedTexture(texture);
+                        // 複製フレームを持ったままエンコードすると画面の合成が止まるので、
+                        // 控えたらすぐ解放し、エンコードは解放の後で行う
+                        encodeAt = PrepareCapturedTexture(texture);
                     }
                 }
                 finally
                 {
                     resource.Dispose();
                     duplication.ReleaseFrame();
+                }
+                if (encodeAt is { } time)
+                {
+                    lock (_gate)
+                    {
+                        if (!_disposed)
+                        {
+                            EncodeCurrent(time, isRefresh: false);
+                        }
+                    }
                 }
             }
         }
@@ -507,6 +520,15 @@ public sealed class ScreenStreamer : IDisposable
     /// 取り込んだ 1 枚を控え、レート制限を通ればエンコードする。_gate の中で呼ぶ。
     private void OnCapturedTexture(ID3D11Texture2D texture)
     {
+        if (PrepareCapturedTexture(texture) is { } time)
+        {
+            EncodeCurrent(time, isRefresh: false);
+        }
+    }
+
+    /// 取り込んだ 1 枚を控える。エンコードすべきならその時刻を返す。_gate の中で呼ぶ。
+    private double? PrepareCapturedTexture(ID3D11Texture2D texture)
+    {
         _capturedCount++;
         var description = texture.Description;
         if (description.Format != Format.B8G8R8A8_UNorm)
@@ -526,9 +548,9 @@ public sealed class ScreenStreamer : IDisposable
             _rateSkippedCount++;
             _refresh.Captured(isSent: false, time);
             ScheduleRefresh();
-            return;
+            return null;
         }
-        EncodeCurrent(time, isRefresh: false);
+        return time;
     }
 
     private void EnsureLastSource()
