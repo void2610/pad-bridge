@@ -72,8 +72,6 @@ final class HostSession {
     private(set) var macInputMode: MacInputMode?
     /// Mac の画面がロックされているか。ロック中は映像が止まり、入力も届かないことがあるので、黒いままの理由を表示する。
     private(set) var isMacScreenLocked = false
-    /// Mac の Host のビルドが、この iPad アプリと異なるときの Mac 側のコミット。片方だけ古いと、古い側の挙動を見て取り違える。
-    private(set) var mismatchedHostCommit: String?
     /// Mac の Host のビルド元コミット。「接続の状態」に表示する。古い Host からは届かない。
     private(set) var hostCommit: String?
     /// 表示するディスプレイが切り替わったときや、回線に合わせて画質を変えたときに、短時間だけ表示する通知。Mac が自分で切り替えたときも、何が起きたか分かるように。
@@ -612,7 +610,6 @@ final class HostSession {
             isMacScreenLocked = isLocked
         case let .buildCommit(hostCommit):
             self.hostCommit = hostCommit
-            mismatchedHostCommit = BuildCommit.isMismatch(BuildCommit.current(), hostCommit) ? hostCommit : nil
         case let .videoStats(stats):
             // 映像を止めた直後に届いた分で、止める前の状態を再表示しない
             guard video != nil else { break }

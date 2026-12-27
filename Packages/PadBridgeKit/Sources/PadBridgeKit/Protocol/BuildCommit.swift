@@ -1,7 +1,7 @@
 import Foundation
 
 /// アプリをビルドしたコミット (`just` のビルドが git から Info.plist に埋め込む)。
-/// iPad アプリだけを更新して Mac の Host を古いままにすると、古い側の挙動を見て原因を取り違えるので、接続時に比較して通知する。
+/// iPad アプリだけを更新して Host を古いままにしたときに原因を取り違えないよう、iPad の「接続状況」や Host のメニュー・ログで確認する。
 public enum BuildCommit {
     /// Info.plist に入っているコミット。Xcode からビルドしたときなど、不明なら nil。
     public static func current(in bundle: Bundle = .main) -> String? {
