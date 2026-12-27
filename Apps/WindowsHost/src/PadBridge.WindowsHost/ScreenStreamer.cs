@@ -39,6 +39,16 @@ public sealed class ScreenStreamer : IDisposable
 
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
+    // DXGI 複製と同じデバイスで変換すると VideoProcessor が待つので、
+    // 変換とエンコードは別デバイスで行い、画面は共有テクスチャで渡す
+    private ID3D11Device? _encodeDevice;
+    private ID3D11DeviceContext? _encodeContext;
+    private bool _ownsEncodeDevice;
+    private ID3D11Texture2D? _sharedSource;
+    private IDXGIKeyedMutex? _captureMutex;
+    private IDXGIKeyedMutex? _encodeMutex;
+    private ulong _sharedKey;
+    private bool _sharedReady;
     private IDirect3DDevice? _direct3DDevice;
     private Direct3D11CaptureFramePool? _framePool;
     private GraphicsCaptureSession? _session;
@@ -49,7 +59,6 @@ public sealed class ScreenStreamer : IDisposable
     private ID3D11VideoProcessor? _processor;
     private (int Width, int Height) _processorSourceSize;
     private ID3D11Texture2D? _lastSource;
-    private ID3D11Texture2D? _directSource;
     // DXGI 取り込み用。カーソルを合成した画面と、そのための作業用テクスチャ
     private ID3D11Texture2D? _composedSource;
     private ID3D11Texture2D? _cursorStaging;
@@ -179,13 +188,29 @@ public sealed class ScreenStreamer : IDisposable
                 }
             }
         }
-        adapter?.Dispose();
         using (var multithread = _device.QueryInterface<ID3D11Multithread>())
         {
             multithread.SetMultithreadProtected(true);
         }
+        if (_backend == CaptureBackend.DesktopDuplication)
+        {
+            // 変換とエンコード用の別デバイス。アダプターは取り込む出力と同じものにする
+            D3D11.D3D11CreateDevice(adapter, DriverType.Unknown,
+                DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
+                [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0],
+                out _encodeDevice, out _encodeContext).CheckError();
+            _ownsEncodeDevice = true;
+            using var encodeMultithread = _encodeDevice.QueryInterface<ID3D11Multithread>();
+            encodeMultithread.SetMultithreadProtected(true);
+        }
+        else
+        {
+            _encodeDevice = _device;
+            _encodeContext = _context;
+        }
+        adapter?.Dispose();
 
-        _encoder = VideoEncoder.TryCreate(_device, _context, OutputWidth, OutputHeight, _frameRate, _bitRate.Current)
+        _encoder = VideoEncoder.TryCreate(_encodeDevice, _encodeContext, OutputWidth, OutputHeight, _frameRate, _bitRate.Current)
             ?? throw new InvalidOperationException("使えるビデオエンコーダがありません");
         _encoder.Output += OnEncoded;
         _encoder.Failed += exception => Failed?.Invoke(exception);
@@ -409,12 +434,6 @@ public sealed class ScreenStreamer : IDisposable
                         // 複製フレームを持ったままエンコードすると画面の合成が止まるので、
                         // 控えたらすぐ解放し、エンコードは解放の後で行う
                         encodeAt = PrepareCapturedTexture(texture);
-                        if (_directSource is not null && encodeAt is { } directTime)
-                        {
-                            EncodeCurrent(directTime, isRefresh: false);
-                            _directSource = null;
-                            encodeAt = null;
-                        }
                     }
                 }
                 finally
@@ -559,10 +578,19 @@ public sealed class ScreenStreamer : IDisposable
         }
         _sourceSize = ((int)description.Width, (int)description.Height);
         EnsureLastSource();
-        if (Environment.GetEnvironmentVariable("PADBRIDGE_DUP_DIRECT") is not null
-            && _backend == CaptureBackend.DesktopDuplication)
+        if (_backend == CaptureBackend.DesktopDuplication && _captureMutex is not null)
         {
-            _directSource = texture;
+            AcquireShared(_captureMutex, _sharedKey);
+            try
+            {
+                _context!.CopyResource(_lastSource, texture);
+            }
+            finally
+            {
+                _captureMutex.ReleaseSync(1);
+                _sharedKey = 1;
+                _sharedReady = true;
+            }
         }
         else
         {
@@ -581,6 +609,26 @@ public sealed class ScreenStreamer : IDisposable
         return time;
     }
 
+    // Vortice の AcquireSync は戻り値を返さないので、時間切れを見分けるため直接呼ぶ
+    private static void AcquireShared(IDXGIKeyedMutex mutex, ulong key)
+    {
+        var vtable = Marshal.ReadIntPtr(mutex.NativePointer);
+        var method = Marshal.ReadIntPtr(vtable, 8 * IntPtr.Size);
+        var acquire = Marshal.GetDelegateForFunctionPointer<AcquireSyncDelegate>(method);
+        var result = acquire(mutex.NativePointer, key, 1000);
+        if (result == 0x102) // WAIT_TIMEOUT
+        {
+            throw new TimeoutException("共有テクスチャの順番待ちが時間切れになりました");
+        }
+        if (result < 0)
+        {
+            Marshal.ThrowExceptionForHR(result);
+        }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AcquireSyncDelegate(IntPtr self, ulong key, uint timeoutMilliseconds);
+
     private void EnsureLastSource()
     {
         if (_lastSource is not null
@@ -589,7 +637,14 @@ public sealed class ScreenStreamer : IDisposable
         {
             return;
         }
+        _sharedSource?.Dispose();
+        _sharedSource = null;
+        _captureMutex?.Dispose();
+        _captureMutex = null;
+        _encodeMutex?.Dispose();
+        _encodeMutex = null;
         _lastSource?.Dispose();
+        var shared = _backend == CaptureBackend.DesktopDuplication;
         _lastSource = _device!.CreateTexture2D(new Texture2DDescription
         {
             Width = (uint)_sourceSize.Width,
@@ -600,7 +655,18 @@ public sealed class ScreenStreamer : IDisposable
             SampleDescription = new SampleDescription(1, 0),
             Usage = ResourceUsage.Default,
             BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+            MiscFlags = shared ? ResourceOptionFlags.SharedKeyedMutex : ResourceOptionFlags.None,
         });
+        if (shared)
+        {
+            using var resource = _lastSource.QueryInterface<IDXGIResource>();
+            _sharedSource = _encodeDevice!.OpenSharedResource<ID3D11Texture2D>(
+                resource.SharedHandle);
+            _captureMutex = _lastSource.QueryInterface<IDXGIKeyedMutex>();
+            _encodeMutex = _sharedSource.QueryInterface<IDXGIKeyedMutex>();
+            _sharedKey = 0;
+            _sharedReady = false;
+        }
     }
 
     /// 最後にキャプチャした画像を、拡大範囲で切り出して出力サイズに変換し、エンコードする。
@@ -691,7 +757,7 @@ public sealed class ScreenStreamer : IDisposable
             || _composedSource.Description.Height != _sourceSize.Height)
         {
             _composedSource?.Dispose();
-            _composedSource = _device!.CreateTexture2D(new Texture2DDescription
+            _composedSource = _encodeDevice!.CreateTexture2D(new Texture2DDescription
             {
                 Width = (uint)_sourceSize.Width,
                 Height = (uint)_sourceSize.Height,
@@ -703,7 +769,7 @@ public sealed class ScreenStreamer : IDisposable
                 BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
             });
         }
-        _context!.CopyResource(_composedSource, _lastSource);
+        _encodeContext!.CopyResource(_composedSource, _sharedSource ?? _lastSource);
         if (!_cursorVisible || _cursorShape is null)
         {
             return _composedSource;
@@ -726,18 +792,18 @@ public sealed class ScreenStreamer : IDisposable
         }
         EnsureCursorStaging(shapeWidth, shapeHeight);
         var box = new Vortice.Mathematics.Box(left, top, 0, right, bottom, 1);
-        _context.CopySubresourceRegion(_cursorStaging!, 0, 0, 0, 0, _composedSource, 0, box);
-        var mapped = _context.Map(_cursorStaging!, 0, MapMode.ReadWrite, Vortice.Direct3D11.MapFlags.None);
+        _encodeContext!.CopySubresourceRegion(_cursorStaging!, 0, 0, 0, 0, _composedSource, 0, box);
+        var mapped = _encodeContext.Map(_cursorStaging!, 0, MapMode.ReadWrite, Vortice.Direct3D11.MapFlags.None);
         try
         {
             BlendCursor(mapped, left - _cursorX, top - _cursorY, right - left, bottom - top);
         }
         finally
         {
-            _context.Unmap(_cursorStaging!, 0);
+            _encodeContext.Unmap(_cursorStaging!, 0);
         }
         var stagingBox = new Vortice.Mathematics.Box(0, 0, 0, right - left, bottom - top, 1);
-        _context.CopySubresourceRegion(_composedSource, 0, (uint)left, (uint)top, 0,
+        _encodeContext.CopySubresourceRegion(_composedSource, 0, (uint)left, (uint)top, 0,
             _cursorStaging!, 0, stagingBox);
         return _composedSource;
     }
@@ -752,7 +818,7 @@ public sealed class ScreenStreamer : IDisposable
         _cursorStaging?.Dispose();
         _cursorTexture?.Dispose();
         _cursorStagingSize = (Math.Max(width, 64), Math.Max(height, 64));
-        _cursorStaging = _device!.CreateTexture2D(new Texture2DDescription
+        _cursorStaging = _encodeDevice!.CreateTexture2D(new Texture2DDescription
         {
             Width = (uint)_cursorStagingSize.Width,
             Height = (uint)_cursorStagingSize.Height,
@@ -871,7 +937,7 @@ public sealed class ScreenStreamer : IDisposable
             || _cursorTexture.Description.Height != (uint)cursor.Height)
         {
             _cursorTexture?.Dispose();
-            _cursorTexture = _device!.CreateTexture2D(new Texture2DDescription
+            _cursorTexture = _encodeDevice!.CreateTexture2D(new Texture2DDescription
             {
                 Width = (uint)cursor.Width,
                 Height = (uint)cursor.Height,
@@ -888,7 +954,7 @@ public sealed class ScreenStreamer : IDisposable
         {
             return;
         }
-        _context!.UpdateSubresource(cursor.Bgra, _cursorTexture, 0,
+        _encodeContext!.UpdateSubresource(cursor.Bgra, _cursorTexture, 0,
             (uint)(cursor.Width * 4), 0, null);
         _cursorTextureDirty = false;
     }
@@ -915,10 +981,35 @@ public sealed class ScreenStreamer : IDisposable
     {
         attemptedCursorStream = false;
         _lastCursorSeconds = 0;
+        var sharedAcquired = false;
+        if (_backend == CaptureBackend.DesktopDuplication && _sharedReady
+            && _encodeMutex is not null)
+        {
+            AcquireShared(_encodeMutex, _sharedKey);
+            sharedAcquired = true;
+        }
+        try
+        {
+            ConvertToNv12Inner(forceCpuCursor, out attemptedCursorStream);
+        }
+        finally
+        {
+            if (sharedAcquired)
+            {
+                _encodeMutex!.ReleaseSync(0);
+                _sharedKey = 0;
+            }
+        }
+    }
+
+    private void ConvertToNv12Inner(bool forceCpuCursor, out bool attemptedCursorStream)
+    {
+        attemptedCursorStream = false;
+        _lastCursorSeconds = 0;
         _lastSetStreamSeconds = 0;
         _lastDisposeSeconds = 0;
-        _videoDevice ??= _device!.QueryInterface<ID3D11VideoDevice>();
-        _videoContext ??= _context!.QueryInterface<ID3D11VideoContext>();
+        _videoDevice ??= _encodeDevice!.QueryInterface<ID3D11VideoDevice>();
+        _videoContext ??= _encodeContext!.QueryInterface<ID3D11VideoContext>();
         if (_processor is not null && _processorSourceSize != _sourceSize)
         {
             // 画面の大きさが変わったら作り直す (NV12 のプールは出力サイズのまま使える)
@@ -954,7 +1045,7 @@ public sealed class ScreenStreamer : IDisposable
                 + $"状態上限 {caps.MaxStreamStates}");
             for (var i = _nv12Pool.Count; i < 4; i++)
             {
-                var poolTexture = _device!.CreateTexture2D(new Texture2DDescription
+                var poolTexture = _encodeDevice!.CreateTexture2D(new Texture2DDescription
                 {
                     Width = (uint)OutputWidth,
                     Height = (uint)OutputHeight,
@@ -976,7 +1067,7 @@ public sealed class ScreenStreamer : IDisposable
             // 入力は sRGB の RGB、出力は BT.709 の制限レンジ
             try
             {
-                var videoContext1 = _context!.QueryInterface<ID3D11VideoContext1>();
+                var videoContext1 = _encodeContext!.QueryInterface<ID3D11VideoContext1>();
                 videoContext1.VideoProcessorSetStreamColorSpace1(_processor, 0,
                     Vortice.DXGI.ColorSpaceType.RgbFullG22NoneP709);
                 videoContext1.VideoProcessorSetStreamColorSpace1(_processor, 1,
@@ -995,7 +1086,7 @@ public sealed class ScreenStreamer : IDisposable
         var useCpuCursor = forceCpuCursor
             || (_backend == CaptureBackend.DesktopDuplication
                 && _cursorConverted is { HasInvert: true });
-        var source = useCpuCursor ? ComposeCursor() : _directSource ?? _lastSource!;
+        var source = useCpuCursor ? ComposeCursor() : _sharedSource ?? _lastSource!;
         var viewStartedAt = Now();
         _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
             new VideoProcessorInputViewDescription
@@ -1288,6 +1379,14 @@ public sealed class ScreenStreamer : IDisposable
         _cursorTexture?.Dispose();
         _duplicationOutput?.Dispose();
         _direct3DDevice = null;
+        _sharedSource?.Dispose();
+        _captureMutex?.Dispose();
+        _encodeMutex?.Dispose();
+        if (_ownsEncodeDevice)
+        {
+            _encodeContext?.Dispose();
+            _encodeDevice?.Dispose();
+        }
         _context?.Dispose();
         _device?.Dispose();
     }
