@@ -59,33 +59,54 @@ public sealed class DesktopFollower : IDisposable
         }
     }
 
+    // このスレッドが今付けているデスクトップの、こちらが開いたハンドル。
+    // スレッドが使っている間は閉じず、次の付け替えで前のハンドルを閉じる。
+    // 使っている間に閉じると CloseDesktop が失敗してハンドルが残るため
+    [ThreadStatic]
+    private static IntPtr _threadDesktopHandle;
+
     /// このスレッドを今の入力デスクトップに付け、その種類を返す。
     /// 入力・取り込み・前面ウィンドウの読み取りは、付けたスレッドで行うこと。
     /// 付けられなければ Blocked を返し、呼び出し側は画面も入力も渡さない。
     public DesktopKind AttachCurrentThread()
     {
+        if (!TryAttach(out var kind, out var handle))
+        {
+            return kind;
+        }
+        var previous = _threadDesktopHandle;
+        _threadDesktopHandle = handle;
+        if (previous != IntPtr.Zero && previous != handle)
+        {
+            NativeMethods.CloseDesktop(previous);
+        }
+        return kind;
+    }
+
+    /// 入力デスクトップを開いてこのスレッドに付ける。付けられたら true と、
+    /// こちらが開いたハンドルを返す (閉じるのは呼び出し側。付けている間は閉じない)。
+    private bool TryAttach(out DesktopKind kind, out IntPtr handle)
+    {
+        handle = IntPtr.Zero;
         var desktop = NativeMethods.OpenInputDesktop(0, false,
             NativeMethods.DesktopReadObjects | NativeMethods.DesktopSwitchDesktop
             | NativeMethods.DesktopCreateWindow | NativeMethods.DesktopWriteObjects);
         if (desktop == IntPtr.Zero)
         {
             // 普通の権限ではセキュア デスクトップを開けない。その場合は渡さない側に倒す
-            return DesktopKind.Blocked;
+            kind = DesktopKind.Blocked;
+            return false;
         }
-        try
+        var name = DesktopName(desktop);
+        if (!NativeMethods.SetThreadDesktop(desktop))
         {
-            var name = DesktopName(desktop);
-            if (!NativeMethods.SetThreadDesktop(desktop))
-            {
-                return DesktopKind.Blocked;
-            }
-            return Classify(name);
-        }
-        finally
-        {
-            // SetThreadDesktop の後も、スレッドが使っている間は閉じてよい (参照が残る)
             NativeMethods.CloseDesktop(desktop);
+            kind = DesktopKind.Blocked;
+            return false;
         }
+        handle = desktop;
+        kind = Classify(name, desktop);
+        return true;
     }
 
     /// 一時的にこのスレッドを入力デスクトップへ付け、終わったら元のデスクトップへ戻す。
@@ -93,31 +114,98 @@ public sealed class DesktopFollower : IDisposable
     public IDisposable AttachScope(out DesktopKind kind)
     {
         var previous = NativeMethods.GetThreadDesktop(NativeMethods.GetCurrentThreadId());
-        kind = AttachCurrentThread();
-        return new DesktopScope(previous);
+        var previousHandle = _threadDesktopHandle;
+        if (!TryAttach(out kind, out var handle))
+        {
+            return new DesktopScope(IntPtr.Zero, IntPtr.Zero, previousHandle);
+        }
+        _threadDesktopHandle = handle;
+        return new DesktopScope(previous, handle, previousHandle);
     }
 
-    private sealed class DesktopScope(IntPtr previous) : IDisposable
+    private sealed class DesktopScope(IntPtr previous, IntPtr handle, IntPtr previousHandle)
+        : IDisposable
     {
         public void Dispose()
         {
+            if (handle == IntPtr.Zero)
+            {
+                return;
+            }
+            // 元のデスクトップへ戻してから、開いたハンドルを閉じる
             if (previous != IntPtr.Zero)
             {
                 NativeMethods.SetThreadDesktop(previous);
             }
+            _threadDesktopHandle = previousHandle;
+            NativeMethods.CloseDesktop(handle);
         }
     }
 
-    private DesktopKind Classify(string? desktopName)
+    private DesktopKind Classify(string? desktopName, IntPtr desktop)
     {
         var locked = SessionLockState();
         string? foregroundName = null;
+        var consentWindowPresent = false;
+        var logonUiWindowPresent = false;
         if (string.Equals(desktopName, "Winlogon", StringComparison.OrdinalIgnoreCase)
             && locked == false && _canUseSecureDesktop)
         {
             foregroundName = ForegroundProcessName();
+            // 前面の窓は切り替わりの瞬間に取れないことがある。そのたびに Blocked にすると
+            // iPad の「ロック中」表示が点滅するので、デスクトップ上の窓も見る。
+            // LogonUI の窓が見えれば必ず Blocked (判定は Core)
+            (consentWindowPresent, logonUiWindowPresent) = VisibleConsentOrLogonUi(desktop);
         }
-        return DesktopClassifier.Classify(desktopName, locked, foregroundName, _canUseSecureDesktop);
+        return DesktopClassifier.Classify(desktopName, locked, foregroundName, _canUseSecureDesktop,
+            consentWindowPresent, logonUiWindowPresent);
+    }
+
+    /// そのデスクトップに見える窓のうち、consent.exe と LogonUI.exe のものがあるかどうか。
+    private static (bool Consent, bool LogonUi) VisibleConsentOrLogonUi(IntPtr desktop)
+    {
+        var consent = false;
+        var logonUi = false;
+        var seenProcesses = new HashSet<uint>();
+        NativeMethods.EnumDesktopWindows(desktop, (window, _) =>
+        {
+            if (!NativeMethods.IsWindowVisible(window))
+            {
+                return true;
+            }
+            NativeMethods.GetWindowThreadProcessId(window, out var processId);
+            if (processId == 0 || !seenProcesses.Add(processId))
+            {
+                return true;
+            }
+            var name = ProcessName(processId);
+            if (string.Equals(name, "consent.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                consent = true;
+            }
+            else if (string.Equals(name, "LogonUI.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                logonUi = true;
+            }
+            // 両方分かったら残りは見ない。LogonUI があれば判定は Blocked で決まるが、
+            // consent の有無も記録としてそろえるため、片方だけでは止めない
+            return !(consent && logonUi);
+        }, IntPtr.Zero);
+        return (consent, logonUi);
+    }
+
+    private static string? ProcessName(uint processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById((int)processId);
+            return process.ProcessName + ".exe";
+        }
+        catch
+        {
+            // 終わった直後のプロセスなど。分からなければ渡さない側に倒す
+            return null;
+        }
     }
 
     private static string? DesktopName(IntPtr desktop)
@@ -189,20 +277,7 @@ public sealed class DesktopFollower : IDisposable
             return null;
         }
         NativeMethods.GetWindowThreadProcessId(window, out var processId);
-        if (processId == 0)
-        {
-            return null;
-        }
-        try
-        {
-            using var process = Process.GetProcessById((int)processId);
-            return process.ProcessName + ".exe";
-        }
-        catch
-        {
-            // 終わった直後のプロセスなど。分からなければ渡さない側に倒す
-            return null;
-        }
+        return processId == 0 ? null : ProcessName(processId);
     }
 
     public void Dispose() => _disposed = true;

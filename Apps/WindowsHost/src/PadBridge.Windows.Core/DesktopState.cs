@@ -19,12 +19,16 @@ public static class DesktopClassifier
     /// desktopName は入力デスクトップの名前 (取れなければ null)、
     /// sessionLocked はセッションのロック状態 (分からなければ null)、
     /// foregroundProcessName は入力デスクトップで前面にあるプロセスの名前 (分からなければ null)、
-    /// canUseSecureDesktop は SYSTEM で動いていてセキュア デスクトップを扱えるかどうか。
+    /// canUseSecureDesktop は SYSTEM で動いていてセキュア デスクトップを扱えるかどうか、
+    /// consentWindowPresent はそのデスクトップに見える consent.exe の窓があるかどうか、
+    /// logonUiWindowPresent はそのデスクトップに見える LogonUI.exe の窓があるかどうか。
     public static DesktopKind Classify(
         string? desktopName,
         bool? sessionLocked,
         string? foregroundProcessName,
-        bool canUseSecureDesktop)
+        bool canUseSecureDesktop,
+        bool consentWindowPresent = false,
+        bool logonUiWindowPresent = false)
     {
         if (sessionLocked == true)
         {
@@ -45,9 +49,17 @@ public static class DesktopClassifier
         {
             return DesktopKind.Blocked;
         }
-        // ロックされていない Winlogon でも、UAC の確認 (consent.exe) が前面にあるときだけ通す。
-        // Ctrl+Alt+Del の画面などは LogonUI が前面なので、ここで止まる
+        // LogonUI の窓が見えるときは、ロック・サインイン・Ctrl+Alt+Del の画面なので必ず止める
+        if (logonUiWindowPresent
+            || string.Equals(foregroundProcessName, "LogonUI.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return DesktopKind.Blocked;
+        }
+        // ロックされていない Winlogon でも、UAC の確認 (consent.exe) があるときだけ通す。
+        // 前面の窓は切り替わりの瞬間に取れないことがあり、そのたびにロック中と知らせると
+        // iPad の表示が点滅するので、前面だけでなくデスクトップ上の consent.exe の窓も見る
         return string.Equals(foregroundProcessName, "consent.exe", StringComparison.OrdinalIgnoreCase)
+               || consentWindowPresent
             ? DesktopKind.SecureConsent
             : DesktopKind.Blocked;
     }
