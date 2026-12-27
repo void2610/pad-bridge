@@ -13,6 +13,8 @@ public sealed class DesktopFollower : IDisposable
     private readonly DesktopTransitionTracker _tracker = new();
     private readonly Thread _monitorThread;
     private volatile bool _disposed;
+    private readonly object _attachLogGate = new();
+    private string? _lastAttachFailure;
 
     /// 切り替わったときに呼ばれる。引数は新しい種類と、すべきこと。
     public event Action<DesktopKind, DesktopTransitionTracker.Action>? Changed;
@@ -88,22 +90,26 @@ public sealed class DesktopFollower : IDisposable
     private bool TryAttach(out DesktopKind kind, out IntPtr handle)
     {
         handle = IntPtr.Zero;
-        var desktop = NativeMethods.OpenInputDesktop(0, false,
-            NativeMethods.DesktopReadObjects | NativeMethods.DesktopSwitchDesktop
-            | NativeMethods.DesktopCreateWindow | NativeMethods.DesktopWriteObjects);
+        // 一部の権限だけで開くと、セキュア デスクトップの画面の複製と入力が
+        // 拒否されることがあるので、全権限で開く (開けるのは SYSTEM など限られた相手だけ)
+        var desktop = NativeMethods.OpenInputDesktop(0, false, NativeMethods.GenericAll);
         if (desktop == IntPtr.Zero)
         {
             // 普通の権限ではセキュア デスクトップを開けない。その場合は渡さない側に倒す
+            LogAttachFailure($"OpenInputDesktop エラー {Marshal.GetLastWin32Error()}");
             kind = DesktopKind.Blocked;
             return false;
         }
         var name = DesktopName(desktop);
         if (!NativeMethods.SetThreadDesktop(desktop))
         {
+            LogAttachFailure(
+                $"SetThreadDesktop ({name}) エラー {Marshal.GetLastWin32Error()}");
             NativeMethods.CloseDesktop(desktop);
             kind = DesktopKind.Blocked;
             return false;
         }
+        LogAttachFailure(null);
         handle = desktop;
         kind = Classify(name, desktop);
         return true;
@@ -139,6 +145,23 @@ public sealed class DesktopFollower : IDisposable
             }
             _threadDesktopHandle = previousHandle;
             NativeMethods.CloseDesktop(handle);
+        }
+    }
+
+    // 付け替えの失敗は、同じ理由が続く間は 1 回だけ残す (監視と取り込みが頻繁に呼ぶため)
+    private void LogAttachFailure(string? failure)
+    {
+        lock (_attachLogGate)
+        {
+            if (_lastAttachFailure == failure)
+            {
+                return;
+            }
+            _lastAttachFailure = failure;
+            if (failure is not null)
+            {
+                Log.Write($"入力デスクトップへ付け替えられませんでした: {failure}");
+            }
         }
     }
 

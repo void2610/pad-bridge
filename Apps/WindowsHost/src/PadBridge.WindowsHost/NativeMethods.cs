@@ -374,6 +374,7 @@ public static class NativeMethods
     public const uint DesktopCreateWindow = 0x0002;
     public const uint DesktopWriteObjects = 0x0080;
     public const uint DesktopSwitchDesktop = 0x0100;
+    public const uint GenericAll = 0x10000000;
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool SetThreadDesktop(IntPtr desktop);

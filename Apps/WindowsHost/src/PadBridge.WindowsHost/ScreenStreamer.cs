@@ -378,6 +378,10 @@ public sealed class ScreenStreamer : IDisposable
                         {
                             _keyFrameRequested = true;
                         }
+                        if (!first)
+                        {
+                            Log.Write($"DXGI の取り込みを作り直しました (デスクトップ {kind})");
+                        }
                         if (first)
                         {
                             ready.Set();
