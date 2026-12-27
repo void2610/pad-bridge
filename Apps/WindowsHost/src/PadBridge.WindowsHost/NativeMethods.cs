@@ -401,6 +401,8 @@ public static class NativeMethods
     public struct WtsInfoEx
     {
         public uint Level;
+        // Data 共用体は 8 バイト境界に置かれる (実測: SessionId はオフセット 8)
+        public uint Reserved;
         public WtsInfoExLevel1 DataLevel1;
     }
 
