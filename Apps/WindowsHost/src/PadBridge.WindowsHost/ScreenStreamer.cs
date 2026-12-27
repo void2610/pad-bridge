@@ -94,6 +94,17 @@ public sealed class ScreenStreamer : IDisposable
     private double _lastCursorSeconds;
     private double _lastSetStreamSeconds;
     private double _lastDisposeSeconds;
+    // VideoProcessor の状態変更と入力ビューの解放は GPU と同期して遅いので、
+    // 変わったときだけ設定し、ビューは使い回す (渡すのは複製した参照)
+    private ID3D11VideoProcessorInputView? _sourceInputView;
+    private ID3D11Texture2D? _sourceInputViewTexture;
+    private ID3D11VideoProcessorInputView? _cursorInputView;
+    private ID3D11Texture2D? _cursorInputViewTexture;
+    private (int, int, int, int)? _stream0SourceRect;
+    private (int, int, int, int)? _stream0DestRect;
+    private (int, int, int, int)? _stream1SourceRect;
+    private (int, int, int, int)? _stream1DestRect;
+    private bool _stream1AlphaSet;
     private double _startedAt;
 
     public int OutputWidth { get; }
@@ -729,6 +740,8 @@ public sealed class ScreenStreamer : IDisposable
             return;
         }
         _cursorStaging?.Dispose();
+        _sourceInputView?.Dispose();
+        _cursorInputView?.Dispose();
         _cursorTexture?.Dispose();
         _cursorStagingSize = (Math.Max(width, 64), Math.Max(height, 64));
         _cursorStaging = _device!.CreateTexture2D(new Texture2DDescription
@@ -849,7 +862,9 @@ public sealed class ScreenStreamer : IDisposable
             || _cursorTexture.Description.Width != (uint)cursor.Width
             || _cursorTexture.Description.Height != (uint)cursor.Height)
         {
-            _cursorTexture?.Dispose();
+            _sourceInputView?.Dispose();
+        _cursorInputView?.Dispose();
+        _cursorTexture?.Dispose();
             _cursorTexture = _device!.CreateTexture2D(new Texture2DDescription
             {
                 Width = (uint)cursor.Width,
@@ -905,6 +920,17 @@ public sealed class ScreenStreamer : IDisposable
             _processor = null;
             _processorEnumerator?.Dispose();
             _processorEnumerator = null;
+            _sourceInputView?.Dispose();
+            _sourceInputView = null;
+            _sourceInputViewTexture = null;
+            _cursorInputView?.Dispose();
+            _cursorInputView = null;
+            _cursorInputViewTexture = null;
+            _stream0SourceRect = null;
+            _stream0DestRect = null;
+            _stream1SourceRect = null;
+            _stream1DestRect = null;
+            _stream1AlphaSet = false;
         }
         if (_processor is null)
         {
@@ -970,13 +996,24 @@ public sealed class ScreenStreamer : IDisposable
                 && _cursorConverted is { HasInvert: true });
         var source = useCpuCursor ? ComposeCursor() : _lastSource!;
         var viewStartedAt = Now();
-        var inputView = _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
-            new VideoProcessorInputViewDescription
-            {
-                FourCC = 0,
-                ViewDimension = VideoProcessorInputViewDimension.Texture2D,
-                Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 },
-            });
+        if (_sourceInputView is null || !ReferenceEquals(_sourceInputViewTexture, source))
+        {
+            _sourceInputView?.Dispose();
+            _sourceInputView = _videoDevice.CreateVideoProcessorInputView(
+                source, _processorEnumerator!,
+                new VideoProcessorInputViewDescription
+                {
+                    FourCC = 0,
+                    ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                    Texture2D = new Texture2DVideoProcessorInputView
+                    {
+                        MipSlice = 0,
+                        ArraySlice = 0,
+                    },
+                });
+            _sourceInputViewTexture = source;
+        }
+        var inputView = _sourceInputView.QueryInterface<ID3D11VideoProcessorInputView>();
         _lastViewSeconds = Now() - viewStartedAt;
         _maxInputViewSeconds = Math.Max(_maxInputViewSeconds, _lastViewSeconds);
         var sourceLeft = (int)(_region.X * _sourceSize.Width);
@@ -985,9 +1022,19 @@ public sealed class ScreenStreamer : IDisposable
             sourceLeft + Math.Max((int)(_region.Width * _sourceSize.Width), 2),
             sourceTop + Math.Max((int)(_region.Height * _sourceSize.Height), 2));
         var setStreamStartedAt = Now();
-        _videoContext.VideoProcessorSetStreamSourceRect(_processor, 0, true, sourceRect);
-        _videoContext.VideoProcessorSetStreamDestRect(_processor, 0, true,
-            new Vortice.RawRect(0, 0, OutputWidth, OutputHeight));
+        var stream0Source = (sourceRect.Left, sourceRect.Top, sourceRect.Right, sourceRect.Bottom);
+        if (_stream0SourceRect != stream0Source)
+        {
+            _videoContext.VideoProcessorSetStreamSourceRect(_processor, 0, true, sourceRect);
+            _stream0SourceRect = stream0Source;
+        }
+        var stream0Dest = (0, 0, OutputWidth, OutputHeight);
+        if (_stream0DestRect != stream0Dest)
+        {
+            _videoContext.VideoProcessorSetStreamDestRect(_processor, 0, true,
+                new Vortice.RawRect(0, 0, OutputWidth, OutputHeight));
+            _stream0DestRect = stream0Dest;
+        }
         _lastSetStreamSeconds += Now() - setStreamStartedAt;
         var streams = new List<VideoProcessorStream>
         {
@@ -1015,29 +1062,52 @@ public sealed class ScreenStreamer : IDisposable
                 attemptedCursorStream = true;
                 var cursorStartedAt = Now();
                 EnsureCursorTexture(cursor);
-                cursorView = _videoDevice.CreateVideoProcessorInputView(
-                    _cursorTexture!, _processorEnumerator!,
-                    new VideoProcessorInputViewDescription
-                    {
-                        FourCC = 0,
-                        ViewDimension = VideoProcessorInputViewDimension.Texture2D,
-                        Texture2D = new Texture2DVideoProcessorInputView
+                if (_cursorInputView is null
+                    || !ReferenceEquals(_cursorInputViewTexture, _cursorTexture))
+                {
+                    _cursorInputView?.Dispose();
+                    _cursorInputView = _videoDevice.CreateVideoProcessorInputView(
+                        _cursorTexture!, _processorEnumerator!,
+                        new VideoProcessorInputViewDescription
                         {
-                            MipSlice = 0,
-                            ArraySlice = 0,
-                        },
-                    });
+                            FourCC = 0,
+                            ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                            Texture2D = new Texture2DVideoProcessorInputView
+                            {
+                                MipSlice = 0,
+                                ArraySlice = 0,
+                            },
+                        });
+                    _cursorInputViewTexture = _cursorTexture;
+                }
+                cursorView = _cursorInputView.QueryInterface<ID3D11VideoProcessorInputView>();
                 _lastCursorSeconds = Now() - cursorStartedAt;
                 setStreamStartedAt = Now();
-                _videoContext.VideoProcessorSetStreamSourceRect(_processor, 1, true,
-                    new Vortice.RawRect(placed.Source.X, placed.Source.Y,
-                        placed.Source.X + placed.Source.Width,
-                        placed.Source.Y + placed.Source.Height));
-                _videoContext.VideoProcessorSetStreamDestRect(_processor, 1, true,
-                    new Vortice.RawRect(placed.Dest.X, placed.Dest.Y,
-                        placed.Dest.X + placed.Dest.Width,
-                        placed.Dest.Y + placed.Dest.Height));
-                _videoContext.VideoProcessorSetStreamAlpha(_processor, 1, true, 1.0f);
+                var stream1Source = (placed.Source.X, placed.Source.Y,
+                    placed.Source.X + placed.Source.Width,
+                    placed.Source.Y + placed.Source.Height);
+                if (_stream1SourceRect != stream1Source)
+                {
+                    _videoContext.VideoProcessorSetStreamSourceRect(_processor, 1, true,
+                        new Vortice.RawRect(stream1Source.Item1, stream1Source.Item2,
+                            stream1Source.Item3, stream1Source.Item4));
+                    _stream1SourceRect = stream1Source;
+                }
+                var stream1Dest = (placed.Dest.X, placed.Dest.Y,
+                    placed.Dest.X + placed.Dest.Width,
+                    placed.Dest.Y + placed.Dest.Height);
+                if (_stream1DestRect != stream1Dest)
+                {
+                    _videoContext.VideoProcessorSetStreamDestRect(_processor, 1, true,
+                        new Vortice.RawRect(stream1Dest.Item1, stream1Dest.Item2,
+                            stream1Dest.Item3, stream1Dest.Item4));
+                    _stream1DestRect = stream1Dest;
+                }
+                if (!_stream1AlphaSet)
+                {
+                    _videoContext.VideoProcessorSetStreamAlpha(_processor, 1, true, 1.0f);
+                    _stream1AlphaSet = true;
+                }
                 _lastSetStreamSeconds += Now() - setStreamStartedAt;
                 streams.Add(new VideoProcessorStream
                 {
@@ -1227,6 +1297,8 @@ public sealed class ScreenStreamer : IDisposable
         _lastSource?.Dispose();
         _composedSource?.Dispose();
         _cursorStaging?.Dispose();
+        _sourceInputView?.Dispose();
+        _cursorInputView?.Dispose();
         _cursorTexture?.Dispose();
         _duplicationOutput?.Dispose();
         _direct3DDevice = null;
