@@ -89,6 +89,8 @@ public sealed class ScreenStreamer : IDisposable
     private double _maxSubmitSeconds;
     private double _maxInputViewSeconds;
     private double _maxBltSeconds;
+    private double _lastViewSeconds;
+    private double _lastBltSeconds;
     private double _startedAt;
 
     public int OutputWidth { get; }
@@ -620,7 +622,14 @@ public sealed class ScreenStreamer : IDisposable
         var presentationTime = Later(refreshMicros ?? NowMicros());
         var encodeStartedAt = Now();
         ConvertToNv12();
-        _maxConvertSeconds = Math.Max(_maxConvertSeconds, Now() - encodeStartedAt);
+        var convertSeconds = Now() - encodeStartedAt;
+        _maxConvertSeconds = Math.Max(_maxConvertSeconds, convertSeconds);
+        if (convertSeconds > 0.1)
+        {
+            Log.Write($"変換に {convertSeconds:F3} 秒かかりました "
+                + $"(入力ビュー {_lastViewSeconds:F3} Blt {_lastBltSeconds:F3} "
+                + $"取り込み {_capturedCount} 出力 {_outputCount})");
+        }
         var submitStartedAt = Now();
         var forceKeyFrame = _keyFrameRequested;
         _keyFrameRequested = false;
@@ -961,7 +970,8 @@ public sealed class ScreenStreamer : IDisposable
                 ViewDimension = VideoProcessorInputViewDimension.Texture2D,
                 Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 },
             });
-        _maxInputViewSeconds = Math.Max(_maxInputViewSeconds, Now() - viewStartedAt);
+        _lastViewSeconds = Now() - viewStartedAt;
+        _maxInputViewSeconds = Math.Max(_maxInputViewSeconds, _lastViewSeconds);
         var sourceLeft = (int)(_region.X * _sourceSize.Width);
         var sourceTop = (int)(_region.Y * _sourceSize.Height);
         var sourceRect = new Vortice.RawRect(sourceLeft, sourceTop,
@@ -1031,7 +1041,8 @@ public sealed class ScreenStreamer : IDisposable
             var bltStartedAt = Now();
             _videoContext.VideoProcessorBlt(
                 _processor, currentView, 0, streams.ToArray()).CheckError();
-            _maxBltSeconds = Math.Max(_maxBltSeconds, Now() - bltStartedAt);
+            _lastBltSeconds = Now() - bltStartedAt;
+            _maxBltSeconds = Math.Max(_maxBltSeconds, _lastBltSeconds);
         }
         finally
         {
