@@ -85,6 +85,8 @@ public sealed class ScreenStreamer : IDisposable
     private long _outputCount;
     private long _duplicationTimeoutCount;
     private double _maxEncodeSeconds;
+    private double _maxConvertSeconds;
+    private double _maxSubmitSeconds;
     private double _startedAt;
 
     public int OutputWidth { get; }
@@ -127,6 +129,11 @@ public sealed class ScreenStreamer : IDisposable
         {
             // 取り込む出力を持つアダプターでデバイスを作る (別の GPU の出力は複製できない)
             (adapter, _duplicationOutput) = FindDuplicationOutput(_display);
+            using (var adapter1 = adapter.QueryInterface<IDXGIAdapter1>())
+            {
+                Log.Write($"DXGI のアダプター: {adapter1.Description1.Description} "
+                    + $"出力 {_duplicationOutput.Description.DeviceName}");
+            }
         }
         // アダプターを指定するときは DriverType.Unknown でなければならない
         D3D11.D3D11CreateDevice(adapter,
@@ -565,10 +572,13 @@ public sealed class ScreenStreamer : IDisposable
         var presentationTime = Later(refreshMicros ?? NowMicros());
         var encodeStartedAt = Now();
         ConvertToNv12();
+        _maxConvertSeconds = Math.Max(_maxConvertSeconds, Now() - encodeStartedAt);
+        var submitStartedAt = Now();
         var forceKeyFrame = _keyFrameRequested;
         _keyFrameRequested = false;
         // 範囲はエンコードに渡したときのものを、フレームと一緒に持ち回る
         var encoded = _encoder.Encode(_nv12!, presentationTime, forceKeyFrame, _region);
+        _maxSubmitSeconds = Math.Max(_maxSubmitSeconds, Now() - submitStartedAt);
         _maxEncodeSeconds = Math.Max(_maxEncodeSeconds, Now() - encodeStartedAt);
         if (encoded)
         {
@@ -1111,7 +1121,8 @@ public sealed class ScreenStreamer : IDisposable
         Log.Write($"映像の内訳: 取り込み {_capturedCount} (時間切れ {_duplicationTimeoutCount}) "
             + $"出力 {_outputCount} レート制限 {_rateSkippedCount} "
             + $"受信確認待ちの破棄 {_flowDroppedCount} エンコーダ待ちの破棄 {_encoderBusyDroppedCount} "
-            + $"変換とエンコードの最長 {_maxEncodeSeconds:F3} 秒");
+            + $"変換とエンコードの最長 {_maxEncodeSeconds:F3} 秒 "
+            + $"(変換 {_maxConvertSeconds:F3} 投入 {_maxSubmitSeconds:F3})");
         try
         {
             _session?.Dispose();
