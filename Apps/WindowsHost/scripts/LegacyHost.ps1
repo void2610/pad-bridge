@@ -108,6 +108,10 @@ public static class PadBridgeLegacyLauncher
         IntPtr tokenAttributes, int impersonationLevel, int tokenType, out IntPtr newToken);
 
     [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetTokenInformation(IntPtr token, int informationClass,
+        ref uint information, uint length);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(IntPtr token, int informationClass,
         IntPtr information, uint length, out uint returnedLength);
 
@@ -265,6 +269,13 @@ public static class PadBridgeLegacyLauncher
         var token = DuplicateShellToken(out sessionId, out shellProcessId, out integrity);
         try
         {
+            // CreateProcessWithTokenW は、明示しないと呼び出し側のセッション (0) で
+            // 起動してしまう。複製したトークンのセッションを利用者のものに明示する
+            if (!SetTokenInformation(token, 12, ref sessionId, sizeof(uint)))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error(),
+                    "トークンのセッションを設定できませんでした");
+            }
             IntPtr environment;
             if (!CreateEnvironmentBlock(out environment, token, false))
             {

@@ -125,7 +125,8 @@ function Wait-AgentListening {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $agentSeen = $false
     while ((Get-Date) -lt $deadline) {
-        $agents = Get-AgentProcesses
+        # 単一の要素だと .Count が空になる (Windows PowerShell 5.1) ので @() で包む
+        $agents = @(Get-AgentProcesses)
         if ($agents.Count -gt 0) {
             $agentSeen = $true
             $connections = @(Get-NetTCPConnection -LocalPort $PortToWait -State Listen `
@@ -238,11 +239,11 @@ if ($AllowedStableId.Count -eq 0 -and $existingConfig -and $existingConfig.allow
 
 # Tailscale のアドレスが無ければ実行プロセスは待ち受けられない。
 # 元の Host を止める前に止まる
-if ((Get-TailscaleAddresses).Count -eq 0) {
+if (@(Get-TailscaleAddresses).Count -eq 0) {
     throw 'Tailscale のアドレスがありません。Tailscale が動いているか確かめてから実行してください'
 }
 
-$legacyProcesses = Get-LegacyHost
+$legacyProcesses = @(Get-LegacyHost)
 $legacyWasRunning = $legacyProcesses.Count -gt 0
 $legacyPort = $Port
 $legacyArguments = $null
