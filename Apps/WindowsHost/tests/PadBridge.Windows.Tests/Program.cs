@@ -40,6 +40,7 @@ sealed class Tests
         EncoderPendingWatchdogs();
         ReachableAddressSelection();
         ServicePeerDecisions();
+        AccessMaskDecisions();
         DesktopClassifications();
         ServiceConfigs();
         SupervisorPolicies();
@@ -859,12 +860,84 @@ sealed class Tests
         Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes("not json")) is null, "壊れた whois は null");
         Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes("""{"Node":{"User":42}}""")) is null,
             "識別子のない whois は null");
+        foreach (var broken in new[]
+                 {
+                     """{"Node":null}""", """{"Node":"x"}""", """{"Node":[]}""", """{"Node":42}""",
+                     "null", "\"x\"", "[]", "42",
+                     """{"Node":{"StableID":"nIos","User":42},"UserProfile":"x"}""",
+                     """{"Node":{"StableID":"nIos","User":"42"}}""",
+                 })
+        {
+            Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes(broken)) is null,
+                $"形の違う whois は null ({broken})");
+        }
+        Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes(
+                """{"Node":{"StableID":"nIos","User":42,"Hostinfo":"x"}}""")) is { Os: null },
+            "Hostinfo の形が違えば OS は分からない扱い");
         var status = TailscaleJson.ParseStatusSelf(Encoding.UTF8.GetBytes(
             """{"BackendState":"Running","Self":{"ID":"nSelf","UserID":42,"TailscaleIPs":["100.64.0.1"]}}"""));
         Check(status is { StableId: "nSelf", UserId: 42 }, "status の自分を読める");
         Check(TailscaleJson.ParseStatusSelf(Encoding.UTF8.GetBytes(
             """{"BackendState":"Stopped","Self":{"ID":"nSelf","UserID":42}}""")) is null,
             "Tailscale が止まっていれば自分を特定しない");
+        foreach (var broken in new[]
+                 {
+                     """{"Self":null}""", """{"Self":"x"}""", """{"Self":[]}""",
+                     "null", "\"x\"", "[]",
+                     """{"BackendState":42,"Self":{"ID":"nSelf","UserID":"42"}}""",
+                 })
+        {
+            Check(TailscaleJson.ParseStatusSelf(Encoding.UTF8.GetBytes(broken)) is null,
+                $"形の違う status は null ({broken})");
+        }
+    }
+
+    private void AccessMaskDecisions()
+    {
+        // FileSystemRights の値そのまま。Modify / FullControl は読み取りも含むので、
+        // それらと重なるかで見ると ReadAndExecute まで書ける扱いになってしまう
+        const uint readAndExecute = 131241;
+        const uint read = 131209;
+        const uint write = 278;
+        const uint modify = 197055;
+        const uint fullControl = 2032127;
+        Check(!AccessMaskPolicy.HasWriteAccess(readAndExecute, isDirectory: true, inheritOnly: false),
+            "読み取りと実行だけの許可は書けない (フォルダ)");
+        Check(!AccessMaskPolicy.HasWriteAccess(readAndExecute, isDirectory: false, inheritOnly: false),
+            "読み取りと実行だけの許可は書けない (ファイル)");
+        Check(!AccessMaskPolicy.HasWriteAccess(read, isDirectory: false, inheritOnly: false),
+            "読み取りだけの許可は書けない");
+        Check(!AccessMaskPolicy.HasWriteAccess(0x80000000, isDirectory: false, inheritOnly: false),
+            "GENERIC_READ は書けない");
+        Check(!AccessMaskPolicy.HasWriteAccess(0x20000000, isDirectory: false, inheritOnly: false),
+            "GENERIC_EXECUTE は書けない");
+        Check(AccessMaskPolicy.HasWriteAccess(write, isDirectory: false, inheritOnly: false),
+            "書き込みの許可は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(modify, isDirectory: false, inheritOnly: false),
+            "Modify は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(fullControl, isDirectory: true, inheritOnly: false),
+            "FullControl は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(0x40000000, isDirectory: false, inheritOnly: false),
+            "GENERIC_WRITE は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(0x10000000, isDirectory: false, inheritOnly: false),
+            "GENERIC_ALL は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(AccessMaskPolicy.Delete, isDirectory: false, inheritOnly: false),
+            "削除だけの許可も書ける扱い");
+        Check(AccessMaskPolicy.HasWriteAccess(
+                AccessMaskPolicy.ChangePermissions, isDirectory: false, inheritOnly: false),
+            "許可を変えられる相手は書ける扱い");
+        Check(AccessMaskPolicy.HasWriteAccess(
+                AccessMaskPolicy.TakeOwnership, isDirectory: false, inheritOnly: false),
+            "所有者になれる相手は書ける扱い");
+        Check(AccessMaskPolicy.HasWriteAccess(
+                AccessMaskPolicy.DeleteSubdirectoriesAndFiles, isDirectory: true, inheritOnly: false),
+            "中の物を消せる許可は書ける扱い");
+        Check(!AccessMaskPolicy.HasWriteAccess(write, isDirectory: false, inheritOnly: true),
+            "継承専用の書き込みはファイル自体には効かない");
+        Check(AccessMaskPolicy.HasWriteAccess(write, isDirectory: true, inheritOnly: true),
+            "継承専用の書き込みはフォルダの中の物に効くので書ける扱い");
+        Check(!AccessMaskPolicy.HasWriteAccess(readAndExecute, isDirectory: true, inheritOnly: true),
+            "継承専用の読み取りと実行は書けない");
     }
 
     private void DesktopClassifications()
@@ -886,6 +959,27 @@ sealed class Tests
             "サインイン画面・Ctrl+Alt+Del の画面には渡さない");
         Equal(DesktopKind.Blocked,
             DesktopClassifier.Classify("Winlogon", false, null, true), "前面が分からなければ渡さない");
+        Equal(DesktopKind.SecureConsent,
+            DesktopClassifier.Classify("Winlogon", false, null, true, consentWindowPresent: true),
+            "前面が一瞬取れなくても consent の窓があれば UAC として続ける");
+        Equal(DesktopKind.SecureConsent,
+            DesktopClassifier.Classify("Winlogon", false, "dwm.exe", true, consentWindowPresent: true),
+            "前面が別の窓でも consent の窓があれば UAC として続ける");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, null, true,
+                consentWindowPresent: true, logonUiWindowPresent: true),
+            "LogonUI の窓が見えれば consent があっても渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, "consent.exe", true,
+                consentWindowPresent: true, logonUiWindowPresent: true),
+            "LogonUI の窓が見えれば前面が consent でも渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, "LogonUI.exe", true,
+                consentWindowPresent: true),
+            "前面が LogonUI なら渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", true, null, true, consentWindowPresent: true),
+            "ロック中は consent の窓があっても渡さない");
         Equal(DesktopKind.Blocked,
             DesktopClassifier.Classify("Winlogon", false, "consent.exe", false),
             "SYSTEM でなければセキュア デスクトップは扱わない");
