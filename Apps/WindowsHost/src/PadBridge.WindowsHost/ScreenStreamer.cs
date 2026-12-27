@@ -135,12 +135,36 @@ public sealed class ScreenStreamer : IDisposable
                     + $"出力 {_duplicationOutput.Description.DeviceName}");
             }
         }
-        // アダプターを指定するときは DriverType.Unknown でなければならない
-        D3D11.D3D11CreateDevice(adapter,
-            adapter is null ? DriverType.Hardware : DriverType.Unknown,
+        // まず既定のアダプターで作る。取り込む出力が別の GPU のときだけ、そのアダプターで作り直す
+        // (別の GPU の出力は複製できない)
+        D3D11.D3D11CreateDevice(null, DriverType.Hardware,
             DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
             [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0],
             out _device, out _context).CheckError();
+        using (var dxgiDevice = _device.QueryInterface<IDXGIDevice>())
+        using (var deviceAdapter = dxgiDevice.GetAdapter())
+        using (var deviceAdapter1 = deviceAdapter.QueryInterface<IDXGIAdapter1>())
+        {
+            Log.Write($"D3D11 デバイスのアダプター: {deviceAdapter1.Description1.Description}");
+            if (adapter is not null)
+            {
+                using var outputAdapter1 = adapter.QueryInterface<IDXGIAdapter1>();
+                var deviceLuid = deviceAdapter1.Description1.Luid;
+                var outputLuid = outputAdapter1.Description1.Luid;
+                if (deviceLuid.LowPart != outputLuid.LowPart
+                    || deviceLuid.HighPart != outputLuid.HighPart)
+                {
+                    _context.Dispose();
+                    _device.Dispose();
+                    // アダプターを指定するときは DriverType.Unknown でなければならない
+                    D3D11.D3D11CreateDevice(adapter, DriverType.Unknown,
+                        DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
+                        [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0],
+                        out _device, out _context).CheckError();
+                    Log.Write("出力のアダプターで D3D11 デバイスを作り直しました");
+                }
+            }
+        }
         adapter?.Dispose();
         using (var multithread = _device.QueryInterface<ID3D11Multithread>())
         {
