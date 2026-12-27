@@ -49,6 +49,7 @@ public sealed class ScreenStreamer : IDisposable
     private ID3D11VideoProcessor? _processor;
     private (int Width, int Height) _processorSourceSize;
     private ID3D11Texture2D? _lastSource;
+    private ID3D11Texture2D? _directSource;
     // DXGI 取り込み用。カーソルを合成した画面と、そのための作業用テクスチャ
     private ID3D11Texture2D? _composedSource;
     private ID3D11Texture2D? _cursorStaging;
@@ -408,6 +409,12 @@ public sealed class ScreenStreamer : IDisposable
                         // 複製フレームを持ったままエンコードすると画面の合成が止まるので、
                         // 控えたらすぐ解放し、エンコードは解放の後で行う
                         encodeAt = PrepareCapturedTexture(texture);
+                        if (_directSource is not null && encodeAt is { } directTime)
+                        {
+                            EncodeCurrent(directTime, isRefresh: false);
+                            _directSource = null;
+                            encodeAt = null;
+                        }
                     }
                 }
                 finally
@@ -552,7 +559,15 @@ public sealed class ScreenStreamer : IDisposable
         }
         _sourceSize = ((int)description.Width, (int)description.Height);
         EnsureLastSource();
-        _context!.CopyResource(_lastSource, texture);
+        if (Environment.GetEnvironmentVariable("PADBRIDGE_DUP_DIRECT") is not null
+            && _backend == CaptureBackend.DesktopDuplication)
+        {
+            _directSource = texture;
+        }
+        else
+        {
+            _context!.CopyResource(_lastSource, texture);
+        }
         var time = Now();
         _lastCaptureAt = time;
         // フレームレートを超えた分は送らない
@@ -980,7 +995,7 @@ public sealed class ScreenStreamer : IDisposable
         var useCpuCursor = forceCpuCursor
             || (_backend == CaptureBackend.DesktopDuplication
                 && _cursorConverted is { HasInvert: true });
-        var source = useCpuCursor ? ComposeCursor() : _lastSource!;
+        var source = useCpuCursor ? ComposeCursor() : _directSource ?? _lastSource!;
         var viewStartedAt = Now();
         _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
             new VideoProcessorInputViewDescription
