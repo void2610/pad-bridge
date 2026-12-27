@@ -65,6 +65,11 @@ public sealed class ScreenStreamer : IDisposable
     private ID3D11Texture2D? _cursorTexture;
     private bool _cursorTextureDirty;
     private bool _cursorStreamFailed;
+    // 入力ビューの作成は GPU と同期して遅いことがあるので、テクスチャごとに使い回す
+    private ID3D11VideoProcessorInputView? _sourceInputView;
+    private ID3D11Texture2D? _sourceInputViewTexture;
+    private ID3D11VideoProcessorInputView? _cursorInputView;
+    private ID3D11Texture2D? _cursorInputViewTexture;
     // エンコーダが保持しているテクスチャを上書きしないよう、順に使い回す
     private readonly List<(ID3D11Texture2D Texture, ID3D11VideoProcessorOutputView View)> _nv12Pool = [];
     private int _nv12Index;
@@ -725,6 +730,8 @@ public sealed class ScreenStreamer : IDisposable
             return;
         }
         _cursorStaging?.Dispose();
+        _sourceInputView?.Dispose();
+        _cursorInputView?.Dispose();
         _cursorTexture?.Dispose();
         _cursorStagingSize = (Math.Max(width, 64), Math.Max(height, 64));
         _cursorStaging = _device!.CreateTexture2D(new Texture2DDescription
@@ -845,7 +852,9 @@ public sealed class ScreenStreamer : IDisposable
             || _cursorTexture.Description.Width != (uint)cursor.Width
             || _cursorTexture.Description.Height != (uint)cursor.Height)
         {
-            _cursorTexture?.Dispose();
+            _sourceInputView?.Dispose();
+        _cursorInputView?.Dispose();
+        _cursorTexture?.Dispose();
             _cursorTexture = _device!.CreateTexture2D(new Texture2DDescription
             {
                 Width = (uint)cursor.Width,
@@ -898,6 +907,12 @@ public sealed class ScreenStreamer : IDisposable
             _processor = null;
             _processorEnumerator?.Dispose();
             _processorEnumerator = null;
+            _sourceInputView?.Dispose();
+            _sourceInputView = null;
+            _sourceInputViewTexture = null;
+            _cursorInputView?.Dispose();
+            _cursorInputView = null;
+            _cursorInputViewTexture = null;
         }
         if (_processor is null)
         {
@@ -963,13 +978,24 @@ public sealed class ScreenStreamer : IDisposable
                 && _cursorConverted is { HasInvert: true });
         var source = useCpuCursor ? ComposeCursor() : _lastSource!;
         var viewStartedAt = Now();
-        using var inputView = _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
-            new VideoProcessorInputViewDescription
-            {
-                FourCC = 0,
-                ViewDimension = VideoProcessorInputViewDimension.Texture2D,
-                Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 },
-            });
+        if (_sourceInputView is null || !ReferenceEquals(_sourceInputViewTexture, source))
+        {
+            _sourceInputView?.Dispose();
+            _sourceInputView = _videoDevice.CreateVideoProcessorInputView(
+                source, _processorEnumerator!,
+                new VideoProcessorInputViewDescription
+                {
+                    FourCC = 0,
+                    ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                    Texture2D = new Texture2DVideoProcessorInputView
+                    {
+                        MipSlice = 0,
+                        ArraySlice = 0,
+                    },
+                });
+            _sourceInputViewTexture = source;
+        }
+        var inputView = _sourceInputView;
         _lastViewSeconds = Now() - viewStartedAt;
         _maxInputViewSeconds = Math.Max(_maxInputViewSeconds, _lastViewSeconds);
         var sourceLeft = (int)(_region.X * _sourceSize.Width);
@@ -1005,18 +1031,25 @@ public sealed class ScreenStreamer : IDisposable
             {
                 attemptedCursorStream = true;
                 EnsureCursorTexture(cursor);
-                cursorView = _videoDevice.CreateVideoProcessorInputView(
-                    _cursorTexture!, _processorEnumerator!,
-                    new VideoProcessorInputViewDescription
-                    {
-                        FourCC = 0,
-                        ViewDimension = VideoProcessorInputViewDimension.Texture2D,
-                        Texture2D = new Texture2DVideoProcessorInputView
+                if (_cursorInputView is null
+                    || !ReferenceEquals(_cursorInputViewTexture, _cursorTexture))
+                {
+                    _cursorInputView?.Dispose();
+                    _cursorInputView = _videoDevice.CreateVideoProcessorInputView(
+                        _cursorTexture!, _processorEnumerator!,
+                        new VideoProcessorInputViewDescription
                         {
-                            MipSlice = 0,
-                            ArraySlice = 0,
-                        },
-                    });
+                            FourCC = 0,
+                            ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                            Texture2D = new Texture2DVideoProcessorInputView
+                            {
+                                MipSlice = 0,
+                                ArraySlice = 0,
+                            },
+                        });
+                    _cursorInputViewTexture = _cursorTexture;
+                }
+                cursorView = _cursorInputView;
                 _videoContext.VideoProcessorSetStreamSourceRect(_processor, 1, true,
                     new Vortice.RawRect(placed.Source.X, placed.Source.Y,
                         placed.Source.X + placed.Source.Width,
@@ -1046,7 +1079,8 @@ public sealed class ScreenStreamer : IDisposable
         }
         finally
         {
-            cursorView?.Dispose();
+            // カーソルの入力ビューは使い回すので、ここでは解放しない
+            _ = cursorView;
         }
     }
 
@@ -1211,6 +1245,8 @@ public sealed class ScreenStreamer : IDisposable
         _lastSource?.Dispose();
         _composedSource?.Dispose();
         _cursorStaging?.Dispose();
+        _sourceInputView?.Dispose();
+        _cursorInputView?.Dispose();
         _cursorTexture?.Dispose();
         _duplicationOutput?.Dispose();
         _direct3DDevice = null;
