@@ -18,6 +18,7 @@ exe を置いて起動し、初回は Windows のファイアウォールでプ�
 - `src/PadBridge.WindowsHost`: Windows 用 Host 本体。タスクトレイ常駐。
 - `tools/PadBridge.TestClient`: iPad の代わりになるテスト用クライアント。
 - `tools/PadBridge.TestWindow`: 全画面で表示し、届いた操作を記録するテスト用ウィンドウ。
+- `scripts`: サービスの install / uninstall と、UAC の確認画面を出す確認用スクリプト。
 - `tests/PadBridge.Windows.Tests`: 単体テスト。`golden-messages.json` は
   PadBridgeKit の `ControlMessage` を Swift の `JSONEncoder` で書き出した全メッセージで、
   JSON の形の正解データとして使う。
@@ -70,6 +71,103 @@ exe を置いて起動し、初回は Windows のファイアウォールでプ�
   下はデスクトップの表示。Dock の表示はスタートメニューを開く。
 - 自動起動、レジストリ、ファイアウォールの設定は変更しない。
   通常起動でファイアウォールの確認画面が出たら、許可するかどうかは利用者が決める。
+
+## UAC の確認画面も操作できる形 (サービス)
+
+単体起動の Host は普通の権限で動くので、管理者の確認 (UAC) がセキュア デスクトップに
+出ている間は、画面を取り込めず、入力も届かない (SendInput が拒否される)。
+離れた場所から iPad だけで操作していると、そこで何もできなくなる。
+
+そのための形として、SYSTEM の Windows サービスとして入れる方法がある。
+UAC やサインイン、ファイアウォールの設定は変えず、「はい」を自動で押す仕組みも無い。
+押すかどうかは iPad を持つ人が決める。
+
+### 方式
+
+- サービス `PadBridgeHost` (自動開始、SYSTEM) は通信や取り込みを自分ではせず、
+  サインイン中のコンソールのセッションの `winsta0` に SYSTEM の実行プロセスを
+  1 つ起動する。落ちたら間隔を空けて起動し直し、再起動・サインイン・
+  セッションの切り替わりのあとも自分で立ち上がる。
+- 実行プロセスが通信・取り込み・エンコード・入力を受け持つ。取り込みは
+  DXGI Desktop Duplication で、セキュア デスクトップを取り込めるのは
+  LOCAL_SYSTEM のアプリだけという Microsoft の文書に基づく。カーソルは
+  位置と形を受け取って自分で合成する (色の反転も再現する)。
+- 入力デスクトップ (Default と UAC の Winlogon) の切り替わりに追従する。
+  切り替わっても iPad との接続と映像は切らず、取り込みを作り直して次を
+  キーフレームにする。取り込みが一時的に失敗しても (ACCESS_LOST など) 作り直す。
+  管理者で動く窓が前面のときも操作できる。IME の切り替え・状態の読み取り・
+  表示ディスプレイの切り替えは今までどおり (IME は通常のデスクトップのときだけ)。
+- ロック画面とサインイン画面は対象外。デスクトップの名前だけでは UAC と
+  区別できない (どちらも Winlogon) ので、セッションのロック状態と前面の
+  プロセス (`consent.exe` かどうか) で見分け、分からないときはロック扱いにする。
+  ロック中は今と同じくロック中と知らせ、画面も入力も渡さない。
+- トレイの表示は付けない。状態はサービスの状態と
+  `C:\Program Files\PadBridge\logs\` のログで見る。Bonjour にも登録しない
+  (LAN には開かないため)。iPad からは Tailscale の名前かアドレスでつなぐ。
+  既存の iPad / iPhone アプリのままで使える。
+- 単体起動も今までどおり動く。単体起動では UAC の間はロックと同じ扱いになり、
+  戻ると映像が再開する。
+
+### だれが接続できるか
+
+つながった相手は管理者の「はい」を押せるので、単体起動よりずっと狭くする。
+
+- 待ち受けるのは Tailscale のアドレスだけで、LAN には開かない。
+- 接続のたびに `tailscale whois` と `tailscale status` で tailscaled に問い合わせ、
+  「この PC と同じ利用者」かつ「OS が iOS」の端末だけを通す。名前では決めない
+  (同じ名前の端末が複数ありうる)。ほかの端末は、管理者だけが書ける設定ファイル
+  (`C:\Program Files\PadBridge\service-config.json`) の `allowedStableIds` に
+  変わらない識別子 (StableID) で書いたものだけを通す。
+  確かめられない、時間切れ、Tailscale が止まっているときは断る。
+- ループバックと、この PC 自身のアドレスからの接続は断る。この PC の普通の
+  プログラムが Host につないで自分で UAC を許可する抜け道を作らないため。
+  普通の権限のプロセスから SYSTEM 側へ、入力や設定を渡す口
+  (パイプ、ファイル、ウィンドウメッセージなど) も無い。
+- 実行ファイルは Program Files に置き、管理者だけが書けることをサービスの
+  開始時と実行プロセスの起動時に確かめる。単一ファイル exe の展開先、DLL の
+  検索、一時フォルダ、設定、ログも、普通の利用者が差し替えたりリンクで
+  誘導したりできる場所を SYSTEM に使わせない。外部のコマンド
+  (`tailscale.exe`) は絶対パスで呼ぶ。
+- キーと文字の内容はログに残さない。届いたデータは種類ごとに長さの上限を付け、
+  名乗る前の接続と接続元の確かめの同時数にも上限を付ける。
+
+### 入れ方と戻し方
+
+配る exe を作ってから、管理者の PowerShell で install スクリプトを実行する。
+
+```powershell
+dotnet publish Apps\WindowsHost\src\PadBridge.WindowsHost -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+  -p:PadBridgeCommit=<コミット> -o publish
+.\Apps\WindowsHost\scripts\install-service.ps1 -ExePath .\publish\PadBridge.WindowsHost.exe -AddFirewallRule
+```
+
+install は、今の Host (`%LOCALAPPDATA%\Programs\PadBridge`) を止めて
+ポート 29610 を引き継ぎ、失敗したら元の Host に戻す。ファイアウォールの規則は
+`-AddFirewallRule` を明示したときだけ足す (受信・プライベート ネットワークだけ。
+既存の規則が古い exe のパスに付いている場合に、新しい exe へ同じ範囲で足すため)。
+ほかの端末を通したいときは `-AllowedStableId <StableID>` を足す
+(StableID は `tailscale status --json` や `tailscale whois --json <アドレス>` で分かる)。
+
+戻すときは管理者の PowerShell で uninstall スクリプトを実行する。
+足したもの (サービス、足したファイアウォールの規則、Program Files の下の置き場所)
+を全部消す。`-RestartLegacyHost` を付けると今までの Host を起動し直す。
+
+```powershell
+.\Apps\WindowsHost\scripts\uninstall-service.ps1 -RestartLegacyHost
+```
+
+### 確かめ方
+
+- 単体テストには、接続元の判定 (同じ利用者の iOS、一覧の識別子、ループバック、
+  自分のアドレス、確かめられない相手)、UAC とロックの見分け、デスクトップの
+  切り替わり、設定の読み込み、受信の上限が入っている。
+- 普通の権限の単体起動で DXGI の取り込みとカーソルの合成を試すには
+  `--capture duplication` を付ける (通常のデスクトップが相手)。
+- サービスを入れた後の UAC の確認は、`scripts\Test-UacPrompt.ps1` で無害な
+  Windows 標準のプログラム (メモ帳) の確認画面を出し、iPad から画面が見えて
+  押せるか、ロック中は画面も入力も渡らないか、再起動とサインインのあとに
+  自分で立ち上がるかを見る。時間切れでもメモ帳と確認画面は片付く。
 
 ## ビルドと実行
 
@@ -125,6 +223,12 @@ publish\PadBridge.WindowsHost.exe
   捨て、押したままのキーとボタンを離し、以後の入力を全部止めてログに理由を書く
   (止まったあとは Host を起動し直すまで入力を渡さない)。Win キーや Alt+Tab、
   Alt+Space、Ctrl+Esc、Print Screen などシステム全体に効くキーは渡さずログだけにする。
+
+- `--capture <graphics|duplication>`: 画面の取り込み方。既定は graphics
+  (Windows.Graphics.Capture)。duplication は DXGI Desktop Duplication で、
+  サービスの実行プロセスが使う。単体起動でも通常のデスクトップで試せる。
+- `--service` / `--agent`: サービスとその実行プロセス用。手で起動するものではない
+  (入れ方は上の「UAC の確認画面も操作できる形」)。
 
 どちらも指定しない普段の起動の動作は変わらず、キー入力の内容はログに残らない。
 知らない起動オプションがあると、読み違えたまま通常起動しないよう終了する。
