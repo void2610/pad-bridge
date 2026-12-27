@@ -55,8 +55,15 @@ if ($RestartLegacyHost) {
     } else {
         $legacyArguments = "--port $legacyPort"
     }
+    # 戻すポートを待ち受けているものだけを「すでに動いている」とする。
+    # 同じ exe が別のポートで動いていても、戻すポートの Host は起動する
+    $ownerIds = @(Get-NetTCPConnection -LocalPort $legacyPort -State Listen `
+        -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.OwningProcess } | Select-Object -Unique)
     $running = @(Get-CimInstance Win32_Process -Filter "Name = 'PadBridge.WindowsHost.exe'" |
-        Where-Object { $_.ExecutablePath -eq $legacyExePath })
+        Where-Object {
+            $_.ExecutablePath -eq $legacyExePath -and $ownerIds -contains $_.ProcessId
+        })
     $legacyAlreadyRunning = $running.Count -gt 0
     if (-not $legacyAlreadyRunning) {
         $null = Test-LegacyHostRestart -ExePath $legacyExePath

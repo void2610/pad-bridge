@@ -95,12 +95,67 @@ function Write-JsonFile {
     [IO.File]::WriteAllText($Path, $json, (New-Object Text.UTF8Encoding($false)))
 }
 
+# 入れ替えるポートを待ち受けている元の Host だけを返す。
+# 同じ exe が別のポートで動いていても対象にしない (止めない)
 function Get-LegacyHost {
+    param([Parameter(Mandatory = $true)][int]$Port)
     if (-not (Test-Path -LiteralPath $LegacyExePath)) {
         return @()
     }
+    $ownerIds = @(Get-NetTCPConnection -LocalPort $Port -State Listen `
+        -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.OwningProcess } | Select-Object -Unique)
+    if ($ownerIds.Count -eq 0) {
+        return @()
+    }
     return @(Get-CimInstance Win32_Process -Filter "Name = 'PadBridge.WindowsHost.exe'" |
+        Where-Object {
+            $_.ExecutablePath -eq $LegacyExePath -and $ownerIds -contains $_.ProcessId
+        })
+}
+
+# どのポートでもよいので、待ち受けている元の Host を 1 つ返す (横入れの記録用)。
+# 止める対象の判定には使わない
+function Get-AnyListeningLegacyHost {
+    if (-not (Test-Path -LiteralPath $LegacyExePath)) {
+        return $null
+    }
+    $processes = @(Get-CimInstance Win32_Process `
+        -Filter "Name = 'PadBridge.WindowsHost.exe'" |
         Where-Object { $_.ExecutablePath -eq $LegacyExePath })
+    foreach ($process in $processes) {
+        $listen = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+            Where-Object { $_.OwningProcess -eq $process.ProcessId } |
+            Select-Object -First 1
+        if ($listen) {
+            return [pscustomobject]@{
+                Process = $process
+                Port    = $listen.LocalPort
+            }
+        }
+    }
+    return $null
+}
+
+function Get-LegacyArguments {
+    param($Process, [int]$FallbackPort)
+    $commandLine = $Process.CommandLine
+    if ($commandLine) {
+        $quoted = '"' + $LegacyExePath + '"'
+        if ($commandLine.StartsWith($quoted, [StringComparison]::OrdinalIgnoreCase)) {
+            $arguments = $commandLine.Substring($quoted.Length).Trim()
+            if ($arguments) {
+                return $arguments
+            }
+        } elseif ($commandLine.StartsWith($LegacyExePath,
+                [StringComparison]::OrdinalIgnoreCase)) {
+            $arguments = $commandLine.Substring($LegacyExePath.Length).Trim()
+            if ($arguments) {
+                return $arguments
+            }
+        }
+    }
+    return "--port $FallbackPort"
 }
 
 function Get-AgentProcesses {
@@ -180,6 +235,15 @@ if (-not (Test-Administrator)) {
     throw '管理者の PowerShell で実行してください'
 }
 if ($CheckLegacyRestartOnly) {
+    $targets = @(Get-LegacyHost -Port $Port)
+    if ($targets.Count -eq 0) {
+        Write-Host "ポート $Port を待ち受けている元の Host はありません (止める対象なし)"
+    } else {
+        foreach ($target in $targets) {
+            Write-Host ("止める対象はこの 1 つだけです: PID $($target.ProcessId)、" +
+                "ポート $Port、$($target.ExecutablePath)")
+        }
+    }
     $check = Test-LegacyHostRestart -ExePath $LegacyExePath
     Write-Host ("戻し方の確認が通りました: 確認用の Host PID $($check.ProbeProcessId)、" +
         "ポート $($check.ProbePort)、セッション $($check.ProbeSessionId)、" +
@@ -257,29 +321,33 @@ if (@(Get-TailscaleAddresses).Count -eq 0) {
     throw 'Tailscale のアドレスがありません。Tailscale が動いているか確かめてから実行してください'
 }
 
-$legacyProcesses = @(Get-LegacyHost)
+# 止める対象は、入れ替えるポートを待ち受けている元の Host だけ。
+# 同じ exe が別のポートで動いていても止めない
+$legacyProcesses = @(Get-LegacyHost -Port $Port)
+if ($legacyProcesses.Count -gt 1) {
+    throw ("ポート $Port を待ち受けている元の Host が複数あります" +
+        " (PID $($legacyProcesses.ProcessId -join ', '))。どれを止めるか決められないので止めます")
+}
 $legacyWasRunning = $legacyProcesses.Count -gt 0
 $legacyPort = $Port
 $legacyArguments = $null
 if ($legacyWasRunning) {
-    $legacyListen = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
-        Where-Object { $legacyProcesses.ProcessId -contains $_.OwningProcess } |
-        Select-Object -First 1
-    if ($legacyListen) {
-        $legacyPort = $legacyListen.LocalPort
-    }
     # 今の起動の引数を引き継ぐ (戻すときに同じ形で起動する)
-    $commandLine = $legacyProcesses[0].CommandLine
-    if ($commandLine) {
-        $quoted = '"' + $LegacyExePath + '"'
-        if ($commandLine.StartsWith($quoted, [StringComparison]::OrdinalIgnoreCase)) {
-            $legacyArguments = $commandLine.Substring($quoted.Length).Trim()
-        } elseif ($commandLine.StartsWith($LegacyExePath, [StringComparison]::OrdinalIgnoreCase)) {
-            $legacyArguments = $commandLine.Substring($LegacyExePath.Length).Trim()
+    $legacyArguments = Get-LegacyArguments -Process $legacyProcesses[0] `
+        -FallbackPort $legacyPort
+} elseif ($SideBySide) {
+    # 横入れでは元の Host を止めないが、戻すときのために今の形を記録する
+    $anyLegacy = Get-AnyListeningLegacyHost
+    if ($anyLegacy) {
+        $legacyWasRunning = $true
+        $legacyPort = $anyLegacy.Port
+        $legacyArguments = Get-LegacyArguments -Process $anyLegacy.Process `
+            -FallbackPort $legacyPort
+    } elseif ($existingMarker -and $existingMarker.legacyArguments) {
+        $legacyArguments = $existingMarker.legacyArguments
+        if ($existingMarker.legacyPort) {
+            $legacyPort = [int]$existingMarker.legacyPort
         }
-    }
-    if (-not $legacyArguments) {
-        $legacyArguments = "--port $legacyPort"
     }
 } elseif ($existingMarker -and $existingMarker.legacyArguments) {
     $legacyArguments = $existingMarker.legacyArguments
@@ -289,8 +357,8 @@ if ($legacyWasRunning) {
 }
 
 if ($SideBySide) {
-    if ($legacyWasRunning -and $Port -eq $legacyPort) {
-        throw "-SideBySide では元の Host (ポート $legacyPort) と別の -Port を指定してください"
+    if ($legacyProcesses.Count -gt 0) {
+        throw "-SideBySide では元の Host (ポート $Port) と別の -Port を指定してください"
     }
     $inUse = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
     if ($inUse -and -not $serviceExisted) {
