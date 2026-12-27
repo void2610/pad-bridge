@@ -561,9 +561,18 @@ public sealed class HostServer : IDisposable
                 break;
             case ControlMessage.BuildCommit buildCommit:
                 _clientBuildCommit = buildCommit.Commit;
-                if (OwnBuildCommit is { } own && own != buildCommit.Commit)
+                // 配布済みアプリは不一致の BuildCommit を受けると操作画面の上に警告を出し続けるため、
+                // 相手から同じコミットが届いたときだけ送り返し、違うときはログだけを残す
+                if (OwnBuildCommit is { } own)
                 {
-                    Log.Write($"iPad とビルドが異なります (Host {own}, iPad {buildCommit.Commit})");
+                    if (BuildCommitPolicy.ShouldSendReply(own, buildCommit.Commit))
+                    {
+                        channel.Send(new ControlMessage.BuildCommit(own));
+                    }
+                    else if (own != buildCommit.Commit)
+                    {
+                        Log.Write($"iPad とビルドが異なります (Host {own}, iPad {buildCommit.Commit})");
+                    }
                 }
                 break;
             case ControlMessage.VoiceInput or ControlMessage.MacAudio or ControlMessage.MacAudioCodecMessage:
@@ -620,10 +629,7 @@ public sealed class HostServer : IDisposable
         {
             channel.Send(new ControlMessage.MacScreenLocked(true));
         }
-        if (OwnBuildCommit is { } commit)
-        {
-            channel.Send(new ControlMessage.BuildCommit(commit));
-        }
+        // BuildCommit はここでは送らない (相手から同じコミットが届いたときだけ送り返す)
         RestartIdleTimer(null);
         StateChanged?.Invoke();
     }
@@ -667,17 +673,9 @@ public sealed class HostServer : IDisposable
         AcceptsOpusMicrophone: false,
         Platform: "windows");
 
-    private static string? OwnBuildCommit
-    {
-        get
-        {
-            var version = typeof(HostServer).Assembly
-                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-            return string.IsNullOrEmpty(version) || version == "unknown" || version.Contains('$')
-                ? null
-                : version;
-        }
-    }
+    private static string? OwnBuildCommit =>
+        BuildCommitPolicy.Known(typeof(HostServer).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
 
     private DisplayInfo? ShownDisplay =>
         _selection.ShownId is { } id ? _displays.FirstOrDefault(display => display.Id == id) : null;

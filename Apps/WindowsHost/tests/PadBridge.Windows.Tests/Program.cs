@@ -47,6 +47,7 @@ sealed class Tests
         SupervisorPolicies();
         InboundLimits();
         InputTelemetries();
+        BuildCommitPolicies();
         Console.WriteLine($"passed={_passed} failed={Failed}");
     }
 
@@ -1386,5 +1387,38 @@ sealed class Tests
             "OnlyProcessId の安全装置では画面を起こさない");
         Check(!DisplayWakePolicy.ShouldWake(DesktopKind.Default, null, isRealCapture: false),
             "合成取り込みでは画面を起こさない");
+    }
+
+    private void BuildCommitPolicies()
+    {
+        Equal<string?>("4ebe335", BuildCommitPolicy.Known("4ebe335"), "通常のコミットは有効");
+        Equal<string?>(null, BuildCommitPolicy.Known(null), "null は未知");
+        Equal<string?>(null, BuildCommitPolicy.Known(""), "空文字は未知");
+        Equal<string?>(null, BuildCommitPolicy.Known("   "), "空白だけは未知");
+        Equal<string?>(null, BuildCommitPolicy.Known("unknown"), "unknown は未知");
+        Equal<string?>(null, BuildCommitPolicy.Known("$(PadBridgeCommit)"), "未展開変数は未知");
+
+        Check(BuildCommitPolicy.ShouldSendReply("4ebe335", "4ebe335"),
+            "同じコミットが届いたときだけ送り返す");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "2a44d40"),
+            "違うコミットには送り返さない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "4ebe335-dirty"),
+            "dirty の違いでも送り返さない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "4EBE335"),
+            "大文字小文字が違えば送り返さない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", null),
+            "BuildCommit を送らない古いアプリには送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", ""),
+            "空文字の相手には送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "unknown"),
+            "unknown の相手には送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "$(PADBRIDGE_COMMIT)"),
+            "未展開変数の相手には送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply(null, "4ebe335"),
+            "自分のコミットが null なら送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply("unknown", "unknown"),
+            "双方が unknown でも送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply(null, null),
+            "双方が null なら送らない");
     }
 }
