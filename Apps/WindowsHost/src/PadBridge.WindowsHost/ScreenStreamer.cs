@@ -66,8 +66,6 @@ public sealed class ScreenStreamer : IDisposable
     private bool _cursorTextureDirty;
     private bool _cursorStreamFailed;
     // 入力ビューの作成は GPU と同期して遅いことがあるので、テクスチャごとに使い回す
-    private ID3D11VideoProcessorInputView? _sourceInputView;
-    private ID3D11Texture2D? _sourceInputViewTexture;
     private ID3D11VideoProcessorInputView? _cursorInputView;
     private ID3D11Texture2D? _cursorInputViewTexture;
     // エンコーダが保持しているテクスチャを上書きしないよう、順に使い回す
@@ -730,7 +728,6 @@ public sealed class ScreenStreamer : IDisposable
             return;
         }
         _cursorStaging?.Dispose();
-        _sourceInputView?.Dispose();
         _cursorInputView?.Dispose();
         _cursorTexture?.Dispose();
         _cursorStagingSize = (Math.Max(width, 64), Math.Max(height, 64));
@@ -852,8 +849,7 @@ public sealed class ScreenStreamer : IDisposable
             || _cursorTexture.Description.Width != (uint)cursor.Width
             || _cursorTexture.Description.Height != (uint)cursor.Height)
         {
-            _sourceInputView?.Dispose();
-        _cursorInputView?.Dispose();
+            _cursorInputView?.Dispose();
         _cursorTexture?.Dispose();
             _cursorTexture = _device!.CreateTexture2D(new Texture2DDescription
             {
@@ -907,9 +903,6 @@ public sealed class ScreenStreamer : IDisposable
             _processor = null;
             _processorEnumerator?.Dispose();
             _processorEnumerator = null;
-            _sourceInputView?.Dispose();
-            _sourceInputView = null;
-            _sourceInputViewTexture = null;
             _cursorInputView?.Dispose();
             _cursorInputView = null;
             _cursorInputViewTexture = null;
@@ -1234,7 +1227,6 @@ public sealed class ScreenStreamer : IDisposable
         _lastSource?.Dispose();
         _composedSource?.Dispose();
         _cursorStaging?.Dispose();
-        _sourceInputView?.Dispose();
         _cursorInputView?.Dispose();
         _cursorTexture?.Dispose();
         _duplicationOutput?.Dispose();
