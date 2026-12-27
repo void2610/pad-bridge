@@ -17,8 +17,13 @@ public static class ServiceHost
     private static IntPtr _statusHandle;
     // 登録したコールバックが回収されないよう保持する
     private static readonly ServiceControlHandler HandlerCallback = Handler;
+    private static readonly ServiceMainFunction ServiceMainCallback = ServiceMain;
     private static string _configPath = "";
+    private static int _exitCode;
 
+    /// SCM から起動される入口。StartServiceCtrlDispatcher で SCM につなぎ、
+    /// 実際の開始処理は SCM が呼ぶ ServiceMain の中で行う。
+    /// RegisterServiceCtrlHandlerEx は ServiceMain の中からでないと使えない。
     public static int Run(string configPath)
     {
         _configPath = configPath;
@@ -28,29 +33,47 @@ public static class ServiceHost
             return 2;
         }
         ServiceSecurity.HardenProcess();
+        var table = new[]
+        {
+            new ServiceTableEntry { ServiceName = ServiceName, ServiceMain = ServiceMainCallback },
+            new ServiceTableEntry { ServiceName = null, ServiceMain = null },
+        };
+        // サービスが止まるまで戻らない。SCM から起動されていないとすぐ失敗する
+        if (!StartServiceCtrlDispatcher(table))
+        {
+            Log.Write($"SCM につなげませんでした (エラー {Marshal.GetLastWin32Error()})。"
+                + "サービスとして起動してください");
+            return 2;
+        }
+        return _exitCode;
+    }
+
+    private static void ServiceMain(uint argumentCount, IntPtr arguments)
+    {
         _statusHandle = RegisterServiceCtrlHandlerEx(ServiceName, HandlerCallback, IntPtr.Zero);
         if (_statusHandle == IntPtr.Zero)
         {
-            Log.Write($"サービスの登録に失敗しました (エラー {Marshal.GetLastWin32Error()})。"
-                + "サービスとして起動してください");
-            return 2;
+            Log.Write($"サービスの登録に失敗しました (エラー {Marshal.GetLastWin32Error()})");
+            _exitCode = 2;
+            return;
         }
         ReportStatus(ServiceStartPending, waitHint: 10000);
         try
         {
             ReportStatus(ServiceRunning);
             Log.Write("サービスを開始しました");
+            // 停止・シャットダウンの指示で Supervise が抜け、実行プロセスも終わらせる
             Supervise();
             ReportStatus(ServiceStopPending, waitHint: 10000);
             Log.Write("サービスを停止しました");
             ReportStatus(ServiceStopped);
-            return 0;
+            _exitCode = 0;
         }
         catch (Exception e)
         {
             Log.Write($"サービスが止まりました: {e.Message}");
             ReportStatus(ServiceStopped, exitCode: 1);
-            return 1;
+            _exitCode = 1;
         }
     }
 
@@ -317,6 +340,10 @@ public static class ServiceHost
                 ReportStatus(ServiceStopPending, waitHint: 10000);
                 StopRequested.Set();
                 return 0;
+            case ServiceControlInterrogate:
+                ReportStatus(StopRequested.IsSet ? ServiceStopPending : ServiceRunning,
+                    waitHint: StopRequested.IsSet ? 10000 : 0);
+                return 0;
             case ServiceControlSessionChange:
                 // セッションの切り替わりは監督ループがすぐ気づくよう、待ちを解くだけにする
                 return 0;
@@ -349,6 +376,7 @@ public static class ServiceHost
     private const uint ServiceAcceptShutdown = 0x00000004;
     private const uint ServiceAcceptSessionChange = 0x00000080;
     private const uint ServiceControlStop = 1;
+    private const uint ServiceControlInterrogate = 4;
     private const uint ServiceControlShutdown = 5;
     private const uint ServiceControlSessionChange = 14;
     private const int WtsUserName = 5;
@@ -367,6 +395,15 @@ public static class ServiceHost
 
     private delegate uint ServiceControlHandler(
         uint control, uint eventType, IntPtr eventData, IntPtr context);
+
+    private delegate void ServiceMainFunction(uint argumentCount, IntPtr arguments);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ServiceTableEntry
+    {
+        public string? ServiceName;
+        public ServiceMainFunction? ServiceMain;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ServiceStatus
@@ -411,6 +448,9 @@ public static class ServiceHost
         public uint ProcessId;
         public uint ThreadId;
     }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool StartServiceCtrlDispatcher(ServiceTableEntry[] serviceTable);
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr RegisterServiceCtrlHandlerEx(
