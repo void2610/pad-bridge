@@ -89,7 +89,18 @@ public static class ServiceHost
             if (agent is not null && agent.HasExited)
             {
                 var ranFor = DateTime.UtcNow - agentStartedAt;
-                Log.Write($"実行プロセスが終わりました (終了コード {agent.ExitCode}、"
+                // 自分で起動した Process ではないので、終了コードが読めないことがある。
+                // 読めないことで監督ループごと止まらないようにする
+                string exitCode;
+                try
+                {
+                    exitCode = agent.ExitCode.ToString();
+                }
+                catch (Exception)
+                {
+                    exitCode = "不明";
+                }
+                Log.Write($"実行プロセスが終わりました (終了コード {exitCode}、"
                     + $"{ranFor.TotalSeconds:F0} 秒動いていました)");
                 agent.Dispose();
                 agent = null;
@@ -158,7 +169,10 @@ public static class ServiceHost
             var pid = LaunchAgent(sessionId);
             Log.Write($"実行プロセスを起動しました (セッション {sessionId}、プロセス {pid}、"
                 + $"ポート {config.Port})");
-            return Process.GetProcessById(pid);
+            var agent = Process.GetProcessById(pid);
+            // 終了コードを後で読めるよう、動いているうちにハンドルを開いておく
+            _ = agent.Handle;
+            return agent;
         }
         catch (Exception e)
         {
