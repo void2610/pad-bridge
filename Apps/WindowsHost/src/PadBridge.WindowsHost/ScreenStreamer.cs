@@ -87,6 +87,8 @@ public sealed class ScreenStreamer : IDisposable
     private double _maxEncodeSeconds;
     private double _maxConvertSeconds;
     private double _maxSubmitSeconds;
+    private double _maxInputViewSeconds;
+    private double _maxBltSeconds;
     private double _startedAt;
 
     public int OutputWidth { get; }
@@ -951,6 +953,7 @@ public sealed class ScreenStreamer : IDisposable
             || (_backend == CaptureBackend.DesktopDuplication
                 && _cursorConverted is { HasInvert: true });
         var source = useCpuCursor ? ComposeCursor() : _lastSource!;
+        var viewStartedAt = Now();
         using var inputView = _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
             new VideoProcessorInputViewDescription
             {
@@ -958,6 +961,7 @@ public sealed class ScreenStreamer : IDisposable
                 ViewDimension = VideoProcessorInputViewDimension.Texture2D,
                 Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 },
             });
+        _maxInputViewSeconds = Math.Max(_maxInputViewSeconds, Now() - viewStartedAt);
         var sourceLeft = (int)(_region.X * _sourceSize.Width);
         var sourceTop = (int)(_region.Y * _sourceSize.Height);
         var sourceRect = new Vortice.RawRect(sourceLeft, sourceTop,
@@ -1024,8 +1028,10 @@ public sealed class ScreenStreamer : IDisposable
             }
             var (currentTexture, currentView) = _nv12Pool[_nv12Index++ % _nv12Pool.Count];
             _nv12 = currentTexture;
+            var bltStartedAt = Now();
             _videoContext.VideoProcessorBlt(
                 _processor, currentView, 0, streams.ToArray()).CheckError();
+            _maxBltSeconds = Math.Max(_maxBltSeconds, Now() - bltStartedAt);
         }
         finally
         {
@@ -1169,7 +1175,8 @@ public sealed class ScreenStreamer : IDisposable
             + $"出力 {_outputCount} レート制限 {_rateSkippedCount} "
             + $"受信確認待ちの破棄 {_flowDroppedCount} エンコーダ待ちの破棄 {_encoderBusyDroppedCount} "
             + $"変換とエンコードの最長 {_maxEncodeSeconds:F3} 秒 "
-            + $"(変換 {_maxConvertSeconds:F3} 投入 {_maxSubmitSeconds:F3})");
+            + $"(変換 {_maxConvertSeconds:F3} 入力ビュー {_maxInputViewSeconds:F3} "
+            + $"Blt {_maxBltSeconds:F3} 投入 {_maxSubmitSeconds:F3})");
         try
         {
             _session?.Dispose();
