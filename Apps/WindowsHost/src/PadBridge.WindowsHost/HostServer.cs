@@ -688,7 +688,9 @@ public sealed class HostServer : IDisposable
                             _isVideoQualityReduced = isReduced;
                             _control?.Send(new ControlMessage.VideoQuality(isReduced));
                         }
-                    }));
+                    }),
+                    _options.Backend,
+                    _options.Desktop is { } desktop ? desktop.AttachCurrentThread : null);
                 var created = streamer;
                 streamer.Failed += exception =>
                 {
