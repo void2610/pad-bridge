@@ -5,8 +5,9 @@
 .DESCRIPTION
   元の単体起動の Host を戻すとき、管理者の SSH (セッション 0・管理者権限) から
   Start-Process すると、利用者のデスクトップでは使えない形で起動してしまう。
-  ここではサインイン中のコンソール セッションのシェル (explorer.exe) のトークンを
-  複製して、そのセッションの普通の権限 (Medium) で起動する。
+  管理者だけではトークンのセッションを移せない (SeTcbPrivilege が要る。w1 で実測)
+  ので、一時的なスケジュール タスクをサインイン中の利用者・対話ログオン・
+  普通の権限 (Medium) で登録して起動し、タスクはすぐ消す。
   起動できたかどうかは PID・セッション・整合性レベル・待ち受けまで確かめる。
 #>
 
@@ -19,7 +20,6 @@ function Initialize-LegacyHostLauncher {
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-using System.Text;
 
 public static class PadBridgeLegacyLauncher
 {
@@ -29,42 +29,9 @@ public static class PadBridgeLegacyLauncher
     private const uint TokenAdjustDefault = 0x0080;
     private const uint TokenAdjustSessionId = 0x0100;
     private const uint ProcessQueryInformation = 0x0400;
-    private const uint CreateUnicodeEnvironment = 0x00000400;
     private const int SecurityImpersonation = 2;
     private const int TokenPrimary = 1;
     private const int TokenIntegrityLevel = 25;
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct StartupInfo
-    {
-        public int Size;
-        public string Reserved;
-        public string Desktop;
-        public string Title;
-        public uint X;
-        public uint Y;
-        public uint XSize;
-        public uint YSize;
-        public uint XCountChars;
-        public uint YCountChars;
-        public uint FillAttribute;
-        public uint Flags;
-        public ushort ShowWindow;
-        public ushort Reserved2;
-        public IntPtr Reserved2Pointer;
-        public IntPtr StdInput;
-        public IntPtr StdOutput;
-        public IntPtr StdError;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ProcessInformation
-    {
-        public IntPtr Process;
-        public IntPtr Thread;
-        public uint ProcessId;
-        public uint ThreadId;
-    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct ProcessEntry32
@@ -108,10 +75,6 @@ public static class PadBridgeLegacyLauncher
         IntPtr tokenAttributes, int impersonationLevel, int tokenType, out IntPtr newToken);
 
     [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool SetTokenInformation(IntPtr token, int informationClass,
-        ref uint information, uint length);
-
-    [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(IntPtr token, int informationClass,
         IntPtr information, uint length, out uint returnedLength);
 
@@ -120,18 +83,6 @@ public static class PadBridgeLegacyLauncher
 
     [DllImport("advapi32.dll")]
     private static extern IntPtr GetSidSubAuthority(IntPtr sid, uint subAuthority);
-
-    [DllImport("userenv.dll", SetLastError = true)]
-    private static extern bool CreateEnvironmentBlock(out IntPtr environment, IntPtr token, bool inherit);
-
-    [DllImport("userenv.dll", SetLastError = true)]
-    private static extern bool DestroyEnvironmentBlock(IntPtr environment);
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool CreateProcessWithTokenW(IntPtr token, uint logonFlags,
-        string applicationName, StringBuilder commandLine, uint creationFlags,
-        IntPtr environment, string currentDirectory, ref StartupInfo startupInfo,
-        out ProcessInformation processInformation);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);
@@ -260,69 +211,6 @@ public static class PadBridgeLegacyLauncher
         return string.Format("session={0};shellPid={1};integrity={2}", sessionId, shellProcessId, integrity);
     }
 
-    // サインイン中のセッションの普通の権限で起動し、PID を返す
-    public static int Launch(string exePath, string arguments, string workingDirectory)
-    {
-        uint sessionId;
-        uint shellProcessId;
-        int integrity;
-        var token = DuplicateShellToken(out sessionId, out shellProcessId, out integrity);
-        try
-        {
-            // CreateProcessWithTokenW は、明示しないと呼び出し側のセッション (0) で
-            // 起動してしまう。複製したトークンのセッションを利用者のものに明示する
-            if (!SetTokenInformation(token, 12, ref sessionId, sizeof(uint)))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error(),
-                    "トークンのセッションを設定できませんでした");
-            }
-            IntPtr environment;
-            if (!CreateEnvironmentBlock(out environment, token, false))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error(),
-                    "利用者の環境を作れませんでした");
-            }
-            try
-            {
-                // Desktop は指定しない。セッション 0 から winsta0\default を名指しすると
-                // 付け先のデスクトップへのアクセスが無く、DLL 初期化失敗 (0xC0000142) で
-                // すぐに終わる (w1 で実測)。指定しなければトークンのセッションの
-                // 既定のデスクトップで起動する
-                var startup = new StartupInfo
-                {
-                    Size = Marshal.SizeOf<StartupInfo>(),
-                    Flags = 0x00000001,
-                    ShowWindow = 1,
-                };
-                var commandLine = new StringBuilder();
-                commandLine.Append('"').Append(exePath).Append('"');
-                if (!string.IsNullOrWhiteSpace(arguments))
-                {
-                    commandLine.Append(' ').Append(arguments);
-                }
-                ProcessInformation processInfo;
-                if (!CreateProcessWithTokenW(token, 0, exePath, commandLine,
-                        CreateUnicodeEnvironment, environment, workingDirectory,
-                        ref startup, out processInfo))
-                {
-                    throw new Win32Exception(Marshal.GetLastWin32Error(),
-                        "利用者のセッションで起動できませんでした");
-                }
-                CloseHandle(processInfo.Thread);
-                CloseHandle(processInfo.Process);
-                return (int)processInfo.ProcessId;
-            }
-            finally
-            {
-                DestroyEnvironmentBlock(environment);
-            }
-        }
-        finally
-        {
-            CloseHandle(token);
-        }
-    }
-
     public static int GetIntegrity(int processId)
     {
         var process = OpenProcess(ProcessQueryInformation, false, (uint)processId);
@@ -384,15 +272,23 @@ function Test-LegacyHostRestart {
         throw ("サインイン中のセッションの権限が普通の権限 (Medium) ではありません" +
             " (整合性レベル $($values.integrity))。元の Host を戻せないので止めます")
     }
+    $shell = Get-CimInstance Win32_Process -Filter "ProcessId = $($values.shellPid)"
+    $owner = Invoke-CimMethod -InputObject $shell -MethodName GetOwner
+    if (-not $owner -or -not $owner.User) {
+        throw 'サインイン中の利用者を特定できませんでした。元の Host を戻せないので止めます'
+    }
     return [pscustomobject]@{
         SessionId = [int]$values.session
         ShellPid  = [int]$values.shellPid
         Integrity = [int]$values.integrity
+        UserName  = "$($owner.Domain)\$($owner.User)"
     }
 }
 
 # 元の Host をサインイン中のセッションの普通の権限で起動し、
-# PID・セッション・整合性レベル・ポートの待ち受けまで確かめる
+# PID・セッション・整合性レベル・ポートの待ち受けまで確かめる。
+# 一時的なスケジュール タスクで起動し、タスクは起動を確かめたらすぐ消す
+# (消しても起動した Host は動き続ける。w1 で実測)
 function Start-LegacyHostInUserSession {
     param(
         [Parameter(Mandatory = $true)][string]$ExePath,
@@ -401,19 +297,33 @@ function Start-LegacyHostInUserSession {
         [int]$TimeoutSeconds = 30
     )
     $probe = Test-LegacyHostRestart -ExePath $ExePath
-    $workingDirectory = Split-Path -Parent $ExePath
-    $processId = [PadBridgeLegacyLauncher]::Launch($ExePath, $Arguments, $workingDirectory)
+    $taskName = 'PadBridgeLegacyRestart-' + [Guid]::NewGuid().ToString('N')
+    $processId = $null
     try {
+        $action = New-ScheduledTaskAction -Execute $ExePath -Argument $Arguments `
+            -WorkingDirectory (Split-Path -Parent $ExePath)
+        $principal = New-ScheduledTaskPrincipal -UserId $probe.UserName `
+            -LogonType Interactive -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries `
+            -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+        Register-ScheduledTask -TaskName $taskName -Action $action `
+            -Principal $principal -Settings $settings | Out-Null
+        Start-ScheduledTask -TaskName $taskName
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
         while ((Get-Date) -lt $deadline) {
-            $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
-            if (-not $process) {
-                throw "戻した Host (PID $processId) がすぐに終わりました"
+            $listening = @(Get-NetTCPConnection -LocalPort $Port -State Listen `
+                -ErrorAction SilentlyContinue)
+            foreach ($connection in $listening) {
+                $candidate = Get-CimInstance Win32_Process `
+                    -Filter "ProcessId = $($connection.OwningProcess)" `
+                    -ErrorAction SilentlyContinue
+                if ($candidate -and $candidate.ExecutablePath -eq $ExePath) {
+                    $processId = $candidate.ProcessId
+                    break
+                }
             }
-            $listening = Get-NetTCPConnection -LocalPort $Port -State Listen `
-                -ErrorAction SilentlyContinue |
-                Where-Object { $_.OwningProcess -eq $processId }
-            if ($listening) {
+            if ($processId) {
                 $sessionId = [PadBridgeLegacyLauncher]::GetSession($processId)
                 $integrity = [PadBridgeLegacyLauncher]::GetIntegrity($processId)
                 if ($sessionId -ne $probe.SessionId -or $integrity -ne 8192) {
@@ -429,11 +339,16 @@ function Start-LegacyHostInUserSession {
             }
             Start-Sleep -Milliseconds 500
         }
-        throw "戻した Host (PID $processId) が $TimeoutSeconds 秒以内にポート $Port で待ち受けませんでした"
+        throw "戻した Host が $TimeoutSeconds 秒以内にポート $Port で待ち受けませんでした"
     } catch {
         # 確かめられなかった起動は残さない
-        Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+        if ($processId) {
+            Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+        }
         throw
+    } finally {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false `
+            -ErrorAction SilentlyContinue
     }
 }
 
