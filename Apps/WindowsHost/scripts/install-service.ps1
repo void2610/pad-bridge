@@ -23,6 +23,9 @@
   元の Host への戻しまで進む。経過は -LogPath、結果は -ResultPath の
   ファイルに残る (省略時は %ProgramData%\PadBridge の下)。
 
+  -SimulateListeningFailure は試験用。実行プロセスの待ち受けを確かめたあとに
+  わざと失敗させ、元の Host へ戻す道を通しで試すために使う。
+
   ファイアウォールの規則は -AddFirewallRule を明示したときだけ足す
   (受信・プライベート ネットワークだけ。既存の規則の範囲は広げない)。
   サービスは Tailscale のアドレスだけで待ち受け、接続元は tailscaled へ問い合わせて
@@ -48,6 +51,7 @@ param(
     [switch]$SideBySide,
     [switch]$CheckLegacyRestartOnly,
     [switch]$Detached,
+    [switch]$SimulateListeningFailure,
     [string]$LogPath,
     [string]$ResultPath,
     # 切り離して起動した側が使う内部用。手で指定するものではない
@@ -329,7 +333,7 @@ function Start-DetachedInstall {
         '-DetachedWrapperPath ' + (ConvertTo-PowerShellLiteral $wrapperPath)
     )
     foreach ($name in @('Port', 'HostName', 'AllowedStableId',
-            'AddFirewallRule', 'SideBySide')) {
+            'AddFirewallRule', 'SideBySide', 'SimulateListeningFailure')) {
         if (-not $BoundParameters.ContainsKey($name)) {
             continue
         }
@@ -727,6 +731,10 @@ try {
     Start-Service -Name $ServiceName
     (Get-Service -Name $ServiceName).WaitForStatus('Running', '00:00:30')
     $agent = Wait-AgentListening -PortToWait $Port -TimeoutSeconds 60
+    if ($SimulateListeningFailure) {
+        # 試験用: 待ち受けを確かめたうえで失敗させ、戻す道を通す
+        throw '試験用: 待ち受けの確認をわざと失敗させました (-SimulateListeningFailure)'
+    }
 
     # 待ち受けを確かめてから印を書く (失敗したときは前の印のまま)
     $markerFirewallAdded = $firewallAdded -or
