@@ -342,6 +342,8 @@ public sealed class ScreenStreamer : IDisposable
     {
         IDXGIOutputDuplication? duplication = null;
         var first = true;
+        var currentKind = DesktopKind.Default;
+        var lastFrameAt = Now();
         try
         {
             while (!_disposed)
@@ -378,6 +380,8 @@ public sealed class ScreenStreamer : IDisposable
                         {
                             _keyFrameRequested = true;
                         }
+                        currentKind = kind;
+                        lastFrameAt = Now();
                         if (!first)
                         {
                             Log.Write($"DXGI の取り込みを作り直しました (デスクトップ {kind})");
@@ -407,6 +411,18 @@ public sealed class ScreenStreamer : IDisposable
                 if (result.Code == DxgiWaitTimeout)
                 {
                     _duplicationTimeoutCount++;
+                    // 切り替わり直後に作った複製は、前のデスクトップに結び付いたまま
+                    // セキュア デスクトップのフレームを一切出さないことがある (w1 で実測)。
+                    // 確認画面の間フレームが来なければ、複製を作り直し続ける
+                    if (currentKind == DesktopKind.SecureConsent
+                        && Now() - lastFrameAt > 2)
+                    {
+                        Log.Write("セキュア デスクトップのフレームが来ないので"
+                            + " DXGI の取り込みを作り直します");
+                        duplication.Dispose();
+                        duplication = null;
+                        lastFrameAt = Now();
+                    }
                     continue;
                 }
                 if (!result.Success || resource is null)
@@ -426,6 +442,8 @@ public sealed class ScreenStreamer : IDisposable
                 {
                     // 送る直前にデスクトップを確かめる。ロック画面の映像は送らない
                     var kind = _attachDesktop?.Invoke() ?? DesktopKind.Default;
+                    currentKind = kind;
+                    lastFrameAt = Now();
                     if (kind == DesktopKind.Blocked)
                     {
                         continue;
