@@ -937,6 +937,7 @@ public sealed class ScreenStreamer : IDisposable
         {
             if (_backend == CaptureBackend.DesktopDuplication && !useCpuCursor
                 && !_cursorStreamFailed
+                && Environment.GetEnvironmentVariable("PADBRIDGE_NO_CURSOR_STREAM") is null
                 && _cursorVisible && _cursorConverted is { } cursor
                 && CursorPlacement.InOutputWithSource(_cursorX, _cursorY,
                     cursor.Width, cursor.Height, _sourceSize.Width, _sourceSize.Height,
