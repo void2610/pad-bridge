@@ -18,6 +18,11 @@
   -CheckLegacyRestartOnly を付けると、install はせず、元の Host を空いている
   別のポートで実際に起動して戻し方が使えるかだけを確かめて終わる。
 
+  -Detached を付けると、呼び出しから切り離して (一時的なスケジュール タスクで)
+  install を最後まで走らせる。途中で SSH が切れても、失敗したときの
+  元の Host への戻しまで進む。経過は -LogPath、結果は -ResultPath の
+  ファイルに残る (省略時は %ProgramData%\PadBridge の下)。
+
   ファイアウォールの規則は -AddFirewallRule を明示したときだけ足す
   (受信・プライベート ネットワークだけ。既存の規則の範囲は広げない)。
   サービスは Tailscale のアドレスだけで待ち受け、接続元は tailscaled へ問い合わせて
@@ -41,7 +46,14 @@ param(
     [string]$LegacyExePath = (Join-Path $env:LOCALAPPDATA 'Programs\PadBridge\PadBridge.WindowsHost.exe'),
     [switch]$AddFirewallRule,
     [switch]$SideBySide,
-    [switch]$CheckLegacyRestartOnly
+    [switch]$CheckLegacyRestartOnly,
+    [switch]$Detached,
+    [string]$LogPath,
+    [string]$ResultPath,
+    # 切り離して起動した側が使う内部用。手で指定するものではない
+    [string]$DetachedTaskName,
+    [string]$DetachedWrapperPath,
+    [switch]$InnerRun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,6 +105,35 @@ function Write-JsonFile {
     param([string]$Path, $Value)
     $json = $Value | ConvertTo-Json -Depth 4
     [IO.File]::WriteAllText($Path, $json, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Write-InstallResult {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Status,
+        [string]$Message = '',
+        [string]$LogPathValue = ''
+    )
+    $parent = Split-Path -Parent $Path
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    # 読む側が途中の内容を見ないよう、一時ファイルから置き換える
+    $temporary = "$Path.tmp-$([Guid]::NewGuid().ToString('N'))"
+    Write-JsonFile -Path $temporary -Value ([ordered]@{
+        status     = $Status
+        message    = $Message
+        updatedAt  = (Get-Date).ToString('o')
+        installDir = $InstallDir
+        port       = $Port
+        logPath    = if ($LogPathValue) { $LogPathValue } else { $LogPath }
+    })
+    Move-Item -LiteralPath $temporary -Destination $Path -Force
+}
+
+function ConvertTo-PowerShellLiteral {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
+    return "'" + $Value.Replace("'", "''") + "'"
 }
 
 # 入れ替えるポートを待ち受けている元の Host だけを返す。
@@ -228,6 +269,210 @@ function Stop-PadBridgeService {
     foreach ($agent in Get-AgentProcesses) {
         Stop-Process -Id $agent.ProcessId -Force -ErrorAction SilentlyContinue
     }
+}
+
+# -Detached: 一時的なスケジュール タスクで自分を起動し直し、呼び出しから切り離す。
+# SSH が切れてもタスク側は最後まで (失敗なら元の Host を戻すところまで) 走り、
+# 結果は ResultPath、経過は LogPath に残る。タスクと起動用ファイルは終わりに消す
+function Start-DetachedInstall {
+    param([Parameter(Mandatory = $true)]$BoundParameters)
+    if (-not (Test-Administrator)) {
+        throw '管理者の PowerShell で実行してください'
+    }
+    if ($CheckLegacyRestartOnly) {
+        throw '-Detached と -CheckLegacyRestartOnly は一緒に使えません'
+    }
+    if (-not $ExePath) {
+        throw '-ExePath を指定してください'
+    }
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        throw "exe が見つかりません: $ExePath"
+    }
+    if (-not $PSCommandPath) {
+        throw 'スクリプト ファイルから実行してください (-Detached は自分を起動し直します)'
+    }
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $defaultDir = Join-Path $env:ProgramData 'PadBridge'
+    $resolvedLogPath = if ($LogPath) {
+        [IO.Path]::GetFullPath($LogPath)
+    } else {
+        Join-Path $defaultDir "install-$stamp.log"
+    }
+    $resolvedResultPath = if ($ResultPath) {
+        [IO.Path]::GetFullPath($ResultPath)
+    } else {
+        Join-Path $defaultDir "install-$stamp.result.json"
+    }
+    foreach ($path in @($resolvedLogPath, $resolvedResultPath)) {
+        $parent = Split-Path -Parent $path
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+            if ($parent -eq $defaultDir) {
+                # 結果とログは利用者が読めるようにし、書けるのは管理者だけにする
+                Set-AdminOnlyAcl -Path $parent -AllowUsersReadExecute $true
+            }
+        }
+    }
+    $taskName = 'PadBridgeInstall-' + [Guid]::NewGuid().ToString('N')
+    $wrapperPath = Join-Path (Split-Path -Parent $resolvedResultPath) `
+        "install-$([Guid]::NewGuid().ToString('N')).wrapper.ps1"
+    # 環境で変わるパスは絶対パスにして渡す。Port などは指定されたときだけ渡し、
+    # 既存設定からの引き継ぎを壊さない
+    $arguments = @(
+        '-ExePath ' + (ConvertTo-PowerShellLiteral (Resolve-Path -LiteralPath $ExePath).Path)
+        '-InstallDir ' + (ConvertTo-PowerShellLiteral ([IO.Path]::GetFullPath($InstallDir)))
+        '-LegacyExePath ' + (ConvertTo-PowerShellLiteral ([IO.Path]::GetFullPath($LegacyExePath)))
+        '-TailscalePath ' + (ConvertTo-PowerShellLiteral ([IO.Path]::GetFullPath($TailscalePath)))
+        '-LogPath ' + (ConvertTo-PowerShellLiteral $resolvedLogPath)
+        '-ResultPath ' + (ConvertTo-PowerShellLiteral $resolvedResultPath)
+        '-DetachedTaskName ' + (ConvertTo-PowerShellLiteral $taskName)
+        '-DetachedWrapperPath ' + (ConvertTo-PowerShellLiteral $wrapperPath)
+    )
+    foreach ($name in @('Port', 'HostName', 'AllowedStableId',
+            'AddFirewallRule', 'SideBySide')) {
+        if (-not $BoundParameters.ContainsKey($name)) {
+            continue
+        }
+        $value = $BoundParameters[$name]
+        if ($value -is [Management.Automation.SwitchParameter]) {
+            if ($value.IsPresent) {
+                $arguments += "-$name"
+            }
+        } elseif ($value -is [array]) {
+            $items = @($value | ForEach-Object {
+                ConvertTo-PowerShellLiteral ([string]$_) })
+            $arguments += "-$name @($($items -join ', '))"
+        } elseif ($value -is [int]) {
+            $arguments += "-$name $value"
+        } else {
+            $arguments += "-$name " + (ConvertTo-PowerShellLiteral ([string]$value))
+        }
+    }
+    $wrapper = @(
+        '$ErrorActionPreference = ''Stop'''
+        'try {'
+        '    & ' + (ConvertTo-PowerShellLiteral $PSCommandPath) + ' ' +
+            ($arguments -join ' ')
+        '    exit 0'
+        '} catch {'
+        '    Write-Host "install が失敗しました: $($_.Exception.Message)"'
+        '    exit 1'
+        '}'
+    ) -join "`r`n"
+    [IO.File]::WriteAllText($wrapperPath, $wrapper,
+        (New-Object Text.UTF8Encoding($true)))
+    Set-AdminOnlyAcl -Path $wrapperPath
+    Write-InstallResult -Path $resolvedResultPath -Status 'running' `
+        -Message '切り離して install を開始しました' -LogPathValue $resolvedLogPath
+    $powershell = Join-Path $env:SystemRoot `
+        'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $action = New-ScheduledTaskAction -Execute $powershell `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$wrapperPath`"" `
+        -WorkingDirectory (Get-Location).Path
+    $identityName = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ($identityName -eq 'NT AUTHORITY\SYSTEM') {
+        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' `
+            -LogonType ServiceAccount -RunLevel Highest
+    } else {
+        $principal = New-ScheduledTaskPrincipal -UserId $identityName `
+            -LogonType Interactive -RunLevel Highest
+    }
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+    $settings.Priority = 5
+    Register-ScheduledTask -TaskName $taskName -Action $action `
+        -Principal $principal -Settings $settings | Out-Null
+    try {
+        Start-ScheduledTask -TaskName $taskName
+        # 起動できなかったことを、呼び出し側が分かるうちに伝える
+        $deadline = (Get-Date).AddSeconds(10)
+        $started = $false
+        while ((Get-Date) -lt $deadline) {
+            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            $result = $null
+            if (Test-Path -LiteralPath $resolvedResultPath) {
+                try {
+                    $result = Get-Content -LiteralPath $resolvedResultPath -Raw |
+                        ConvertFrom-Json
+                } catch {
+                    $result = $null
+                }
+            }
+            if (($task -and $task.State -eq 'Running') -or
+                ($result -and $result.status -ne 'running')) {
+                $started = $true
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $started) {
+            $info = Get-ScheduledTaskInfo -TaskName $taskName `
+                -ErrorAction SilentlyContinue
+            throw ("切り離した install を起動できませんでした" +
+                " (タスク $taskName、最後の結果 $($info.LastTaskResult))")
+        }
+    } catch {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false `
+            -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $wrapperPath -Force -ErrorAction SilentlyContinue
+        Write-InstallResult -Path $resolvedResultPath -Status 'failed' `
+            -Message $_.Exception.Message -LogPathValue $resolvedLogPath
+        throw
+    }
+    Write-Host '切り離して install を開始しました。SSH が切れても最後まで走ります。'
+    Write-Host "ログ: $resolvedLogPath"
+    Write-Host "結果: $resolvedResultPath"
+    Write-Host "タスク: $taskName (終わったら消えます)"
+}
+
+$scriptBoundParameters = $PSBoundParameters
+if ($Detached) {
+    Start-DetachedInstall -BoundParameters $scriptBoundParameters
+    return
+}
+if (-not $InnerRun -and ($LogPath -or $ResultPath)) {
+    # ログと結果を残す形で自分を走らせ直す。失敗しても結果ファイルに残す
+    $transcriptStarted = $false
+    if ($LogPath) {
+        $logParent = Split-Path -Parent ([IO.Path]::GetFullPath($LogPath))
+        if ($logParent -and -not (Test-Path -LiteralPath $logParent)) {
+            New-Item -ItemType Directory -Path $logParent -Force | Out-Null
+        }
+        Start-Transcript -LiteralPath $LogPath -Append | Out-Null
+        $transcriptStarted = $true
+    }
+    try {
+        $forward = @{}
+        foreach ($key in $scriptBoundParameters.Keys) {
+            $forward[$key] = $scriptBoundParameters[$key]
+        }
+        $forward['InnerRun'] = $true
+        & $PSCommandPath @forward
+        if ($ResultPath) {
+            Write-InstallResult -Path $ResultPath -Status 'succeeded' `
+                -Message 'install が終わりました'
+        }
+    } catch {
+        if ($ResultPath) {
+            Write-InstallResult -Path $ResultPath -Status 'failed' `
+                -Message $_.Exception.Message
+        }
+        throw
+    } finally {
+        if ($transcriptStarted) {
+            Stop-Transcript | Out-Null
+        }
+        if ($DetachedTaskName) {
+            Unregister-ScheduledTask -TaskName $DetachedTaskName -Confirm:$false `
+                -ErrorAction SilentlyContinue
+        }
+        if ($DetachedWrapperPath) {
+            Remove-Item -LiteralPath $DetachedWrapperPath -Force `
+                -ErrorAction SilentlyContinue
+        }
+    }
+    return
 }
 
 # ---- 事前の確認 (何も止める前に全部確かめる) ----
