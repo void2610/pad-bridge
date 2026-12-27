@@ -431,6 +431,14 @@ try {
 } catch {
     $failure = $_
     Write-Warning "失敗したので元に戻します: $($failure.Exception.Message)"
+    # 戻すとログも消えることがあるので、理由が見えるよう末尾を出す
+    foreach ($logName in @('service.log', 'agent.log')) {
+        $logPath = Join-Path $InstallDir "logs\$logName"
+        if (Test-Path -LiteralPath $logPath) {
+            Write-Warning "$logName の末尾:"
+            Get-Content -LiteralPath $logPath -Tail 10 | ForEach-Object { Write-Warning "  $_" }
+        }
+    }
     $restored = $false
     try {
         Stop-PadBridgeService

@@ -11,6 +11,7 @@
 #>
 
 function Initialize-LegacyHostLauncher {
+    # Windows PowerShell 5.1 の Add-Type は古い C# しか使えない (out var などは書けない)
     if ('PadBridgeLegacyLauncher' -as [type]) {
         return
     }
@@ -133,7 +134,8 @@ public static class PadBridgeLegacyLauncher
 
     private static int IntegrityOfToken(IntPtr token)
     {
-        GetTokenInformation(token, TokenIntegrityLevel, IntPtr.Zero, 0, out var length);
+        uint length;
+        GetTokenInformation(token, TokenIntegrityLevel, IntPtr.Zero, 0, out length);
         if (length == 0)
         {
             throw new Win32Exception(Marshal.GetLastWin32Error(), "整合性レベルを読めませんでした");
@@ -141,7 +143,8 @@ public static class PadBridgeLegacyLauncher
         var buffer = Marshal.AllocHGlobal((int)length);
         try
         {
-            if (!GetTokenInformation(token, TokenIntegrityLevel, buffer, length, out _))
+            uint returned;
+            if (!GetTokenInformation(token, TokenIntegrityLevel, buffer, length, out returned))
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "整合性レベルを読めませんでした");
             }
@@ -171,8 +174,9 @@ public static class PadBridgeLegacyLauncher
             }
             do
             {
+                uint processSession;
                 if (string.Equals(entry.ExeFile, "explorer.exe", StringComparison.OrdinalIgnoreCase)
-                    && ProcessIdToSessionId(entry.ProcessId, out var processSession)
+                    && ProcessIdToSessionId(entry.ProcessId, out processSession)
                     && processSession == sessionId)
                 {
                     return entry.ProcessId;
@@ -210,17 +214,19 @@ public static class PadBridgeLegacyLauncher
         }
         try
         {
-            if (!OpenProcessToken(shell, TokenDuplicate | TokenQuery, out var token))
+            IntPtr token;
+            if (!OpenProcessToken(shell, TokenDuplicate | TokenQuery, out token))
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error(),
                     "シェルのトークンを開けませんでした");
             }
             try
             {
+                IntPtr duplicated;
                 if (!DuplicateTokenEx(token,
                         TokenAssignPrimary | TokenDuplicate | TokenQuery
                         | TokenAdjustDefault | TokenAdjustSessionId,
-                        IntPtr.Zero, SecurityImpersonation, TokenPrimary, out var duplicated))
+                        IntPtr.Zero, SecurityImpersonation, TokenPrimary, out duplicated))
                 {
                     throw new Win32Exception(Marshal.GetLastWin32Error(),
                         "シェルのトークンを複製できませんでした");
@@ -242,7 +248,10 @@ public static class PadBridgeLegacyLauncher
     // 戻し方が使えるかの事前確認。何も起動せず、セッションと整合性レベルだけ返す
     public static string Probe()
     {
-        var token = DuplicateShellToken(out var sessionId, out var shellProcessId, out var integrity);
+        uint sessionId;
+        uint shellProcessId;
+        int integrity;
+        var token = DuplicateShellToken(out sessionId, out shellProcessId, out integrity);
         CloseHandle(token);
         return string.Format("session={0};shellPid={1};integrity={2}", sessionId, shellProcessId, integrity);
     }
@@ -250,10 +259,14 @@ public static class PadBridgeLegacyLauncher
     // サインイン中のセッションの普通の権限で起動し、PID を返す
     public static int Launch(string exePath, string arguments, string workingDirectory)
     {
-        var token = DuplicateShellToken(out _, out _, out _);
+        uint sessionId;
+        uint shellProcessId;
+        int integrity;
+        var token = DuplicateShellToken(out sessionId, out shellProcessId, out integrity);
         try
         {
-            if (!CreateEnvironmentBlock(out var environment, token, false))
+            IntPtr environment;
+            if (!CreateEnvironmentBlock(out environment, token, false))
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error(),
                     "利用者の環境を作れませんでした");
@@ -273,9 +286,10 @@ public static class PadBridgeLegacyLauncher
                 {
                     commandLine.Append(' ').Append(arguments);
                 }
+                ProcessInformation processInfo;
                 if (!CreateProcessWithTokenW(token, 0, exePath, commandLine,
                         CreateUnicodeEnvironment, environment, workingDirectory,
-                        ref startup, out var processInfo))
+                        ref startup, out processInfo))
                 {
                     throw new Win32Exception(Marshal.GetLastWin32Error(),
                         "利用者のセッションで起動できませんでした");
@@ -304,7 +318,8 @@ public static class PadBridgeLegacyLauncher
         }
         try
         {
-            if (!OpenProcessToken(process, TokenQuery, out var token))
+            IntPtr token;
+            if (!OpenProcessToken(process, TokenQuery, out token))
             {
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "トークンを開けませんでした");
             }
@@ -325,7 +340,8 @@ public static class PadBridgeLegacyLauncher
 
     public static int GetSession(int processId)
     {
-        if (!ProcessIdToSessionId((uint)processId, out var sessionId))
+        uint sessionId;
+        if (!ProcessIdToSessionId((uint)processId, out sessionId))
         {
             throw new Win32Exception(Marshal.GetLastWin32Error(), "セッションを読めませんでした");
         }
