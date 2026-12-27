@@ -342,8 +342,9 @@ public sealed class ScreenStreamer : IDisposable
     {
         IDXGIOutputDuplication? duplication = null;
         var first = true;
-        var currentKind = DesktopKind.Default;
-        var lastFrameAt = Now();
+        var policy = new DuplicationCapturePolicy();
+        var createdAt = Now();
+        var recreateStreak = 0;
         try
         {
             while (!_disposed)
@@ -380,8 +381,8 @@ public sealed class ScreenStreamer : IDisposable
                         {
                             _keyFrameRequested = true;
                         }
-                        currentKind = kind;
-                        lastFrameAt = Now();
+                        policy.DuplicationCreated(kind, Now());
+                        createdAt = Now();
                         if (!first)
                         {
                             Log.Write($"DXGI の取り込みを作り直しました (デスクトップ {kind})");
@@ -403,25 +404,26 @@ public sealed class ScreenStreamer : IDisposable
                         }
                         // デスクトップの切り替わり直後は失敗することがある。間隔を空けて作り直す
                         Log.Write($"DXGI の取り込みを作り直せませんでした: {e.Message}。再試行します");
-                        Thread.Sleep(300);
+                        Thread.Sleep(100);
                         continue;
                     }
                 }
-                var result = duplication.AcquireNextFrame(100, out var frameInfo, out var resource);
+                var result = duplication.AcquireNextFrame(50, out var frameInfo, out var resource);
                 if (result.Code == DxgiWaitTimeout)
                 {
                     _duplicationTimeoutCount++;
                     // 切り替わり直後に作った複製は、前のデスクトップに結び付いたまま
-                    // セキュア デスクトップのフレームを一切出さないことがある (w1 で実測)。
-                    // 確認画面の間フレームが来なければ、複製を作り直し続ける
-                    if (currentKind == DesktopKind.SecureConsent
-                        && Now() - lastFrameAt > 2)
+                    // 今のデスクトップのフレームを一切出さないことがある (w1 で実測)。
+                    // 今のデスクトップで 1 枚写すまでは短い間隔で作り直し、
+                    // 写したら止める (動かない確認画面で作り直し続けないため)。
+                    // UAC から Default へ戻るときも同じ
+                    if (policy.ShouldRecreateOnTimeout(Now()))
                     {
-                        Log.Write("セキュア デスクトップのフレームが来ないので"
-                            + " DXGI の取り込みを作り直します");
+                        recreateStreak++;
+                        Log.Write("今のデスクトップのフレームが来ないので"
+                            + $" DXGI の取り込みを作り直します ({recreateStreak} 回目)");
                         duplication.Dispose();
                         duplication = null;
-                        lastFrameAt = Now();
                     }
                     continue;
                 }
@@ -442,11 +444,23 @@ public sealed class ScreenStreamer : IDisposable
                 {
                     // 送る直前にデスクトップを確かめる。ロック画面の映像は送らない
                     var kind = _attachDesktop?.Invoke() ?? DesktopKind.Default;
-                    currentKind = kind;
-                    lastFrameAt = Now();
                     if (kind == DesktopKind.Blocked)
                     {
                         continue;
+                    }
+                    var firstFrame = policy.AwaitingFirstFrame;
+                    var captureScreen = policy.FrameArrived(kind, frameInfo.LastPresentTime);
+                    if (firstFrame)
+                    {
+                        // 作り直した直後の 1 枚は LastPresentTime が 0 でも画面全体が
+                        // 入っていることがある。根拠がログで追えるよう残す
+                        Log.Write($"DXGI の最初のフレーム (デスクトップ {kind}、"
+                            + $"LastPresentTime {frameInfo.LastPresentTime}、"
+                            + $"AccumulatedFrames {frameInfo.AccumulatedFrames}、"
+                            + $"作ってから {(Now() - createdAt) * 1000:F0}ms、"
+                            + $"作り直し {recreateStreak} 回のあと) を"
+                            + (captureScreen ? "写します" : "写しません"));
+                        recreateStreak = 0;
                     }
                     using var texture = resource.QueryInterface<ID3D11Texture2D>();
                     lock (_gate)
@@ -456,7 +470,7 @@ public sealed class ScreenStreamer : IDisposable
                             return;
                         }
                         UpdateCursor(duplication, frameInfo);
-                        if (frameInfo.LastPresentTime == 0)
+                        if (!captureScreen)
                         {
                             // カーソルだけの更新。画面は前回のものを、カーソル位置だけ
                             // 新しくして、通常のフレームと同じ間隔で送る

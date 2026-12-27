@@ -1055,6 +1055,50 @@ sealed class Tests
             tracker.Observe(DesktopKind.Blocked), "ロックに入ったら止める");
         Equal(DesktopTransitionTracker.Action.ResumeFromLock,
             tracker.Observe(DesktopKind.Default), "ロックから戻ったら再開する");
+
+        // DXGI 複製の作り直し判定。UAC の出入りで映るまでの遅れをなくす要
+        var policy = new DuplicationCapturePolicy();
+        policy.DuplicationCreated(DesktopKind.SecureConsent, 100);
+        Check(!policy.ShouldRecreateOnTimeout(100.24), "作ってすぐは作り直さない");
+        Check(policy.ShouldRecreateOnTimeout(100.25), "1 枚も写せなければ 0.25 秒で作り直す");
+        policy.DuplicationCreated(DesktopKind.SecureConsent, 100.25);
+        Check(policy.FrameArrived(DesktopKind.SecureConsent, 0),
+            "作り直した直後の 1 枚は LastPresentTime が 0 でも写す");
+        Check(policy.CapturedOnDesktop, "写せたら今のデスクトップを写せたことにする");
+        Check(!policy.ShouldRecreateOnTimeout(110),
+            "動かない確認画面でフレームが来なくても作り直し続けない");
+        Check(!policy.FrameArrived(DesktopKind.SecureConsent, 0),
+            "2 枚目からは LastPresentTime が 0 ならカーソルだけの更新");
+        Check(policy.FrameArrived(DesktopKind.SecureConsent, 12345),
+            "画面が変わったフレームは写す");
+
+        // UAC から Default へ戻るときも同じ。戻った画面を 1 枚写すまでは作り直す
+        policy.DuplicationCreated(DesktopKind.Default, 200);
+        Check(!policy.CapturedOnDesktop, "デスクトップが変わったら写せたことにしない");
+        Check(policy.ShouldRecreateOnTimeout(200.25), "戻った画面が来なければ 0.25 秒で作り直す");
+        policy.DuplicationCreated(DesktopKind.Default, 200.25);
+        Check(policy.FrameArrived(DesktopKind.Default, 0),
+            "戻った直後の 1 枚も LastPresentTime が 0 でも写す");
+        Check(!policy.ShouldRecreateOnTimeout(210), "戻った画面を写したら作り直しを止める");
+
+        // 作ったときと違うデスクトップで届いた 1 枚では、写せたことにしない
+        var switched = new DuplicationCapturePolicy();
+        switched.DuplicationCreated(DesktopKind.Default, 300);
+        Check(switched.FrameArrived(DesktopKind.SecureConsent, 0),
+            "切り替わり直後の 1 枚自体は写す");
+        Check(!switched.CapturedOnDesktop,
+            "作ったときと違うデスクトップの 1 枚では作り直しを止めない");
+        Check(switched.ShouldRecreateOnTimeout(300.25),
+            "今のデスクトップを写すまで作り直し続ける");
+        switched.DuplicationCreated(DesktopKind.SecureConsent, 300.25);
+        Check(switched.FrameArrived(DesktopKind.SecureConsent, 0)
+              && switched.CapturedOnDesktop,
+            "今のデスクトップで作り直して写せたら止める");
+
+        // ロック中は複製を作らないので、時間切れでも作り直しを要求しない
+        var blocked = new DuplicationCapturePolicy();
+        blocked.DuplicationCreated(DesktopKind.Blocked, 400);
+        Check(!blocked.ShouldRecreateOnTimeout(410), "ロック中は作り直さない");
     }
 
     private void ServiceConfigs()
