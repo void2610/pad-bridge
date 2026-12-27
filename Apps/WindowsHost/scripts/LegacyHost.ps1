@@ -451,3 +451,22 @@ function Get-TailscaleAddresses {
         Where-Object { Test-TailscaleAddress -Address $_.IPAddress } |
         ForEach-Object { $_.IPAddress })
 }
+
+# サービスの実行プロセスの一覧。SYSTEM のプロセスは WMI で ExecutablePath と
+# CommandLine が空になるので、名前・セッション・所有者 (SYSTEM) で見分ける。
+# サービス本体はセッション 0、元の Host は利用者の所有なので、どちらも入らない
+function Get-ServiceAgentProcesses {
+    $agents = @()
+    foreach ($process in Get-CimInstance Win32_Process `
+            -Filter "Name = 'PadBridge.WindowsHost.exe'") {
+        if ($process.SessionId -eq 0) {
+            continue
+        }
+        $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwner `
+            -ErrorAction SilentlyContinue
+        if ($owner -and $owner.User -eq 'SYSTEM') {
+            $agents += $process
+        }
+    }
+    return $agents
+}

@@ -84,8 +84,7 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 }
 
 # 残っている実行プロセスがあれば止める (置き場所を消せるように)
-$agents = Get-CimInstance Win32_Process -Filter "Name = 'PadBridge.WindowsHost.exe'" |
-    Where-Object { $_.ExecutablePath -eq $InstalledExe }
+$agents = Get-ServiceAgentProcesses
 foreach ($agent in $agents) {
     Stop-Process -Id $agent.ProcessId -Force -ErrorAction SilentlyContinue
 }

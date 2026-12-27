@@ -101,8 +101,7 @@ function Get-LegacyHost {
 }
 
 function Get-AgentProcesses {
-    return @(Get-CimInstance Win32_Process -Filter "Name = 'PadBridge.WindowsHost.exe'" |
-        Where-Object { $_.ExecutablePath -eq $InstalledExe -and $_.CommandLine -like '*--agent*' })
+    return @(Get-ServiceAgentProcesses)
 }
 
 function Wait-PortFree {
