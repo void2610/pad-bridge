@@ -169,6 +169,11 @@ install は、今の Host (`%LOCALAPPDATA%\Programs\PadBridge`) のうち
 途中で SSH が切れても最後まで進むよう、`-Detached` を付けると一時的な
 スケジュール タスクで切り離して install を走らせ、経過を `-LogPath`、
 結果を `-ResultPath` のファイルに残す (省略時は `%ProgramData%\PadBridge` の下)。
+タスクは S4U (SYSTEM から実行したときは SYSTEM)・最高の権限でセッション 0 に
+置くので、利用者の画面に窓は出ず、閉じられて途中で止まることもない。
+起動用ファイルは管理者だけが書ける `%ProgramData%\PadBridge` の下に置き、
+普通の権限で先に作られていたフォルダは権限を固め直し、親フォルダと
+ファイル自体の権限を確かめてから起動する。
 `-SimulateListeningFailure` は試験用で、待ち受けを確かめたあとにわざと
 失敗させ、元の Host へ戻す道を通しで試すために使う。
 更新に失敗したときは

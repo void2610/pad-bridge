@@ -19,7 +19,11 @@
   別のポートで実際に起動して戻し方が使えるかだけを確かめて終わる。
 
   -Detached を付けると、呼び出しから切り離して (一時的なスケジュール タスクで)
-  install を最後まで走らせる。途中で SSH が切れても、失敗したときの
+  install を最後まで走らせる。タスクは S4U (SYSTEM から実行したときは SYSTEM)・
+  最高の権限でセッション 0 に置くので、利用者の画面に窓は出ず、閉じられて
+  途中で止まることもない。起動用ファイルは管理者だけが書ける
+  %ProgramData%\PadBridge の下に置き、親フォルダとファイル自体の権限を
+  確かめてから起動する。途中で SSH が切れても、失敗したときの
   元の Host への戻しまで進む。経過は -LogPath、結果は -ResultPath の
   ファイルに残る (省略時は %ProgramData%\PadBridge の下)。
 
@@ -103,6 +107,76 @@ function Set-AdminOnlyAcl {
     }
     $acl.SetOwner($admins)
     Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+# 管理者と SYSTEM 以外が中身を書き換えたり消したりできないか確かめる。
+# -AllowCreate は親フォルダ用で、%ProgramData% のように普通の利用者が
+# フォルダを作れるだけの場所を許す (作れるだけでは、権限を固めた
+# 子フォルダを消したり差し替えたりはできない)
+function Assert-AdminOnlyAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$AllowCreate
+    )
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "リンク先へ誘導されるおそれがあるので止めます: $Path"
+    }
+    $acl = Get-Acl -LiteralPath $Path
+    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -notin @('S-1-5-18', 'S-1-5-32-544')) {
+        throw "所有者が管理者でも SYSTEM でもないので止めます: $Path ($($acl.Owner))"
+    }
+    $rights = [Security.AccessControl.FileSystemRights]
+    $tamper = $rights::Delete -bor $rights::DeleteSubdirectoriesAndFiles -bor
+        $rights::WritePermissions -bor $rights::TakeOwnership
+    if (-not $AllowCreate) {
+        $tamper = $tamper -bor $rights::WriteData -bor $rights::AppendData -bor
+            $rights::WriteExtendedAttributes -bor $rights::WriteAttributes
+    }
+    foreach ($rule in $acl.Access) {
+        if ($rule.AccessControlType -ne 'Allow') {
+            continue
+        }
+        $sid = $null
+        try {
+            $sid = $rule.IdentityReference.Translate(
+                [Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            throw "権限の相手を特定できないので止めます: $Path ($($rule.IdentityReference))"
+        }
+        if ($sid -in @('S-1-5-18', 'S-1-5-32-544')) {
+            continue
+        }
+        if (($rule.FileSystemRights -band $tamper) -ne 0) {
+            throw ("管理者以外が書き換えられる場所なので止めます: $Path " +
+                "($($rule.IdentityReference): $($rule.FileSystemRights))")
+        }
+    }
+}
+
+# 切り離し install の起動用ファイルを置く場所を用意する。普通の権限で
+# 先に作られていたフォルダは、そのままでは中身を差し替えられるので、
+# 管理者だけが書ける権限に固め直してから確かめる
+function Ensure-DetachedDirectory {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $parent = Split-Path -Parent $Path
+    Assert-AdminOnlyAcl -Path $parent -AllowCreate
+    if (Test-Path -LiteralPath $Path) {
+        $item = Get-Item -LiteralPath $Path -Force
+        if (-not $item.PSIsContainer) {
+            throw "フォルダではないものがあるので止めます: $Path"
+        }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "リンク先へ誘導されるおそれがあるので止めます: $Path"
+        }
+    } else {
+        New-Item -ItemType Directory -Path $Path | Out-Null
+    }
+    # 結果とログは利用者が読めるようにし、書けるのは管理者だけにする
+    Set-AdminOnlyAcl -Path $Path -AllowUsersReadExecute $true
+    Assert-AdminOnlyAcl -Path $Path
+    Assert-AdminOnlyAcl -Path $parent -AllowCreate
 }
 
 function Write-JsonFile {
@@ -276,6 +350,10 @@ function Stop-PadBridgeService {
 }
 
 # -Detached: 一時的なスケジュール タスクで自分を起動し直し、呼び出しから切り離す。
+# タスクは S4U (SYSTEM から実行したときは SYSTEM)・最高の権限でセッション 0 に
+# 置く。対話ログオンだと利用者の画面に PowerShell の窓が出て、閉じられると
+# install が途中で止まってしまうため。起動用ファイルは管理者だけが書ける
+# %ProgramData%\PadBridge の下に置き、親フォルダとファイルの権限を確かめる。
 # SSH が切れてもタスク側は最後まで (失敗なら元の Host を戻すところまで) 走り、
 # 結果は ResultPath、経過は LogPath に残る。タスクと起動用ファイルは終わりに消す
 function Start-DetachedInstall {
@@ -296,29 +374,36 @@ function Start-DetachedInstall {
         throw 'スクリプト ファイルから実行してください (-Detached は自分を起動し直します)'
     }
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    # 名前を当てて先に仕掛けられないよう、既定のログと結果にも GUID を入れる
+    $runId = [Guid]::NewGuid().ToString('N')
     $defaultDir = Join-Path $env:ProgramData 'PadBridge'
+    # 起動用ファイルの置き場所は、ログと結果の指定先によらずここに固定する。
+    # 先に普通の権限で作られていても、権限を固め直して確かめてから使う
+    Ensure-DetachedDirectory -Path $defaultDir
     $resolvedLogPath = if ($LogPath) {
         [IO.Path]::GetFullPath($LogPath)
     } else {
-        Join-Path $defaultDir "install-$stamp.log"
+        Join-Path $defaultDir "install-$stamp-$runId.log"
     }
     $resolvedResultPath = if ($ResultPath) {
         [IO.Path]::GetFullPath($ResultPath)
     } else {
-        Join-Path $defaultDir "install-$stamp.result.json"
+        Join-Path $defaultDir "install-$stamp-$runId.result.json"
     }
     foreach ($path in @($resolvedLogPath, $resolvedResultPath)) {
         $parent = Split-Path -Parent $path
         if ($parent -and -not (Test-Path -LiteralPath $parent)) {
             New-Item -ItemType Directory -Path $parent -Force | Out-Null
-            if ($parent -eq $defaultDir) {
-                # 結果とログは利用者が読めるようにし、書けるのは管理者だけにする
-                Set-AdminOnlyAcl -Path $parent -AllowUsersReadExecute $true
+        }
+        if (Test-Path -LiteralPath $path) {
+            $existing = Get-Item -LiteralPath $path -Force
+            if ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "リンク先へ誘導されるおそれがあるので止めます: $path"
             }
         }
     }
     $taskName = 'PadBridgeInstall-' + [Guid]::NewGuid().ToString('N')
-    $wrapperPath = Join-Path (Split-Path -Parent $resolvedResultPath) `
+    $wrapperPath = Join-Path $defaultDir `
         "install-$([Guid]::NewGuid().ToString('N')).wrapper.ps1"
     # 環境で変わるパスは絶対パスにして渡す。Port などは指定されたときだけ渡し、
     # 既存設定からの引き継ぎを壊さない
@@ -363,23 +448,35 @@ function Start-DetachedInstall {
         '    exit 1'
         '}'
     ) -join "`r`n"
-    [IO.File]::WriteAllText($wrapperPath, $wrapper,
-        (New-Object Text.UTF8Encoding($true)))
+    # 先に仕掛けられたファイルやリンクを上書きしないよう、新規作成で書く
+    $wrapperStream = [IO.File]::Open($wrapperPath, [IO.FileMode]::CreateNew,
+        [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $wrapperBytes = (New-Object Text.UTF8Encoding($true)).GetBytes($wrapper)
+        $wrapperStream.Write($wrapperBytes, 0, $wrapperBytes.Length)
+    } finally {
+        $wrapperStream.Dispose()
+    }
     Set-AdminOnlyAcl -Path $wrapperPath
+    Assert-AdminOnlyAcl -Path $wrapperPath
+    Assert-AdminOnlyAcl -Path $defaultDir
+    Assert-AdminOnlyAcl -Path $env:ProgramData -AllowCreate
     Write-InstallResult -Path $resolvedResultPath -Status 'running' `
         -Message '切り離して install を開始しました' -LogPathValue $resolvedLogPath
     $powershell = Join-Path $env:SystemRoot `
         'System32\WindowsPowerShell\v1.0\powershell.exe'
     $action = New-ScheduledTaskAction -Execute $powershell `
-        -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$wrapperPath`"" `
+        -Argument ("-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass " +
+            "-File `"$wrapperPath`"") `
         -WorkingDirectory (Get-Location).Path
     $identityName = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     if ($identityName -eq 'NT AUTHORITY\SYSTEM') {
         $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' `
             -LogonType ServiceAccount -RunLevel Highest
     } else {
+        # S4U はセッション 0 で走るので、利用者の画面に窓が出ない
         $principal = New-ScheduledTaskPrincipal -UserId $identityName `
-            -LogonType Interactive -RunLevel Highest
+            -LogonType S4U -RunLevel Highest
     }
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
@@ -425,6 +522,8 @@ function Start-DetachedInstall {
         throw
     }
     Write-Host '切り離して install を開始しました。SSH が切れても最後まで走ります。'
+    Write-Host "実行の形: $($principal.LogonType)・最高の権限 (セッション 0、窓なし)"
+    Write-Host "起動用ファイル: $wrapperPath (管理者だけが書ける場所、終わったら消えます)"
     Write-Host "ログ: $resolvedLogPath"
     Write-Host "結果: $resolvedResultPath"
     Write-Host "タスク: $taskName (終わったら消えます)"
@@ -447,6 +546,12 @@ if (-not $InnerRun -and ($LogPath -or $ResultPath)) {
         $transcriptStarted = $true
     }
     try {
+        if ($DetachedTaskName) {
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            Write-Host ("切り離し実行: $($identity.Name)、" +
+                "セッション $((Get-Process -Id $PID).SessionId)、" +
+                "管理者 $(Test-Administrator)")
+        }
         $forward = @{}
         foreach ($key in $scriptBoundParameters.Keys) {
             $forward[$key] = $scriptBoundParameters[$key]
