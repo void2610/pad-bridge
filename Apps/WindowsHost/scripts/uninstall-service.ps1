@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   PadBridge Windows Host のサービスを外す (管理者の PowerShell で実行)。
 

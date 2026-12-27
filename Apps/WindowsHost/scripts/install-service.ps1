@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   PadBridge Windows Host を SYSTEM サービスとして入れる (管理者の PowerShell で実行)。
 
@@ -300,7 +300,7 @@ try {
             'Tailscale のアドレスが無い間は待ち続けます。logs\agent.log を見てください')
     }
     Write-Host "入れました: サービス $ServiceName (自動開始)、ポート $Port、置き場所 $InstallDir"
-    Write-Host 'iPad からは Tailscale の名前かアドレスでつないでください (例: <このPCのTailscale名>:'"$Port)"
+    Write-Host "iPad からは Tailscale の名前かアドレスでつないでください (例: <このPCのTailscale名>:$Port)"
     Write-Host 'つながるのは、同じ利用者の iOS 端末と、-AllowedStableId で足した端末だけです。'
 } catch {
     Write-Warning "失敗したので元に戻します: $($_.Exception.Message)"
