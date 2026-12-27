@@ -87,13 +87,17 @@ UAC やサインイン、ファイアウォールの設定は変えず、「は�
 - サービス `PadBridgeHost` (自動開始、SYSTEM) は通信や取り込みを自分ではせず、
   サインイン中のコンソールのセッションの `winsta0` に SYSTEM の実行プロセスを
   1 つ起動する。落ちたら間隔を空けて起動し直し、再起動・サインイン・
-  セッションの切り替わりのあとも自分で立ち上がる。
+  セッションの切り替わりのあとも自分で立ち上がる。実行プロセスは
+  Job object (KILL_ON_JOB_CLOSE) に入れるので、サービスのプロセスだけが
+  落ちても実行プロセスが残らず、起動し直した 1 組だけが立ち上がる。
 - 実行プロセスが通信・取り込み・エンコード・入力を受け持つ。取り込みは
   DXGI Desktop Duplication で、セキュア デスクトップを取り込めるのは
   LOCAL_SYSTEM のアプリだけという Microsoft の文書に基づく。カーソルは
   位置と形を受け取って自分で合成する (色の反転も再現する)。
   変換とエンコードは複製とは別の D3D11 デバイスで行い、画面は共有テクスチャで
   渡す。同じデバイスで変換すると VideoProcessor が画面の合成と同期して待つため。
+  画面が止まっていてカーソルだけが動くときも、カーソルを合成したフレームを
+  フレームレートどおりに送る (静止画の再送の 0.1 秒間隔には回さない)。
 - 入力デスクトップ (Default と UAC の Winlogon) の切り替わりに追従する。
   切り替わっても iPad との接続と映像は切らず、取り込みを作り直して次を
   キーフレームにする。取り込みが一時的に失敗しても (ACCESS_LOST など) 作り直す。
@@ -149,12 +153,24 @@ dotnet publish Apps\WindowsHost\src\PadBridge.WindowsHost -c Release -r win-x64 
 .\Apps\WindowsHost\scripts\install-service.ps1 -ExePath .\publish\PadBridge.WindowsHost.exe -AddFirewallRule
 ```
 
-install は、今の Host (`%LOCALAPPDATA%\Programs\PadBridge`) を止めて
-ポート 29610 を引き継ぐ。実行プロセスが 60 秒以内に Tailscale のアドレスで
+install は、今の Host (`%LOCALAPPDATA%\Programs\PadBridge`) のうち
+入れ替えるポート (既定 29610) を待ち受けている 1 つだけを止めて、
+そのポートを引き継ぐ。同じ exe が別のポートで動いていても止めない。
+実行プロセスが 60 秒以内に Tailscale のアドレスで
 待ち受けなければ失敗として元に戻し、元の Host をサインイン中のセッションの
 普通の権限で、今の起動の引数のまま起動し直して、待ち受けまで確かめる。
 戻し方は一時的なスケジュール タスクでサインイン中の利用者として起動し、
-タスクはすぐ消す。戻し方が使えるかは、元の Host を止める前に確かめる。
+タスクはすぐ消す。タスクの実行時間の制限は無し (PT0S) で優先度は普通にする。
+戻し方が使えるかは、元の Host を止める前に、空いている別のポートで
+元の Host を実際に起動し、セッション・整合性レベル・待ち受けまで見てから
+終わらせて確かめる。確認だけを走らせるには `-CheckLegacyRestartOnly` を付ける
+(止める対象の PID も表示する)。
+
+途中で SSH が切れても最後まで進むよう、`-Detached` を付けると一時的な
+スケジュール タスクで切り離して install を走らせ、経過を `-LogPath`、
+結果を `-ResultPath` のファイルに残す (省略時は `%ProgramData%\PadBridge` の下)。
+`-SimulateListeningFailure` は試験用で、待ち受けを確かめたあとにわざと
+失敗させ、元の Host へ戻す道を通しで試すために使う。
 更新に失敗したときは
 前の版のサービスに戻し、その待ち受けまで確かめる。
 スクリプトは `scripts` フォルダごと使う (`LegacyHost.ps1` が必要)。
