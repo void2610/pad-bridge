@@ -849,6 +849,9 @@ public sealed class ScreenStreamer : IDisposable
             };
             _processorEnumerator = _videoDevice.CreateVideoProcessorEnumerator(content);
             _processor = _videoDevice.CreateVideoProcessor(_processorEnumerator, 0);
+            var caps = _processorEnumerator.VideoProcessorCaps;
+            Log.Write($"VideoProcessor: 入力ストリーム上限 {caps.MaxInputStreams} "
+                + $"状態上限 {caps.MaxStreamStates}");
             for (var i = _nv12Pool.Count; i < 4; i++)
             {
                 var poolTexture = _device!.CreateTexture2D(new Texture2DDescription

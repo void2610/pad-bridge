@@ -694,7 +694,7 @@ public sealed class HostServer : IDisposable
                 var created = streamer;
                 streamer.Failed += exception =>
                 {
-                    Log.Write($"映像を続けられませんでした: {exception.Message}");
+                    Log.Write($"映像を続けられませんでした: {exception}");
                     _ = Task.Run(() =>
                     {
                         lock (_gate)
