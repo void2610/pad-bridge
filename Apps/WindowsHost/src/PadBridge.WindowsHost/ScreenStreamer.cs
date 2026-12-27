@@ -79,6 +79,8 @@ public sealed class ScreenStreamer : IDisposable
     private long _flowDroppedCount;
     private long _encoderBusyDroppedCount;
     private long _outputCount;
+    private long _duplicationTimeoutCount;
+    private double _maxEncodeSeconds;
     private double _startedAt;
 
     public int OutputWidth { get; }
@@ -324,6 +326,7 @@ public sealed class ScreenStreamer : IDisposable
                 var result = duplication.AcquireNextFrame(100, out var frameInfo, out var resource);
                 if (result.Code == DxgiWaitTimeout)
                 {
+                    _duplicationTimeoutCount++;
                     continue;
                 }
                 if (!result.Success || resource is null)
@@ -550,11 +553,14 @@ public sealed class ScreenStreamer : IDisposable
             return;
         }
         var presentationTime = Later(refreshMicros ?? NowMicros());
+        var encodeStartedAt = Now();
         ConvertToNv12();
         var forceKeyFrame = _keyFrameRequested;
         _keyFrameRequested = false;
         // 範囲はエンコードに渡したときのものを、フレームと一緒に持ち回る
-        if (_encoder.Encode(_nv12!, presentationTime, forceKeyFrame, _region))
+        var encoded = _encoder.Encode(_nv12!, presentationTime, forceKeyFrame, _region);
+        _maxEncodeSeconds = Math.Max(_maxEncodeSeconds, Now() - encodeStartedAt);
+        if (encoded)
         {
             _lastEncodedAt = time;
         }
@@ -982,6 +988,10 @@ public sealed class ScreenStreamer : IDisposable
         _refreshTimer.Dispose();
         // 取り込みスレッドが止まってから、使っているものを解放する
         _captureThread?.Join(TimeSpan.FromSeconds(2));
+        Log.Write($"映像の内訳: 取り込み {_capturedCount} (時間切れ {_duplicationTimeoutCount}) "
+            + $"出力 {_outputCount} レート制限 {_rateSkippedCount} "
+            + $"受信確認待ちの破棄 {_flowDroppedCount} エンコーダ待ちの破棄 {_encoderBusyDroppedCount} "
+            + $"変換とエンコードの最長 {_maxEncodeSeconds:F3} 秒");
         try
         {
             _session?.Dispose();
