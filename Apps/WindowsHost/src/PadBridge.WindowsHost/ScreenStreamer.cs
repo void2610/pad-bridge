@@ -978,24 +978,13 @@ public sealed class ScreenStreamer : IDisposable
                 && _cursorConverted is { HasInvert: true });
         var source = useCpuCursor ? ComposeCursor() : _lastSource!;
         var viewStartedAt = Now();
-        if (_sourceInputView is null || !ReferenceEquals(_sourceInputViewTexture, source))
-        {
-            _sourceInputView?.Dispose();
-            _sourceInputView = _videoDevice.CreateVideoProcessorInputView(
-                source, _processorEnumerator!,
-                new VideoProcessorInputViewDescription
-                {
-                    FourCC = 0,
-                    ViewDimension = VideoProcessorInputViewDimension.Texture2D,
-                    Texture2D = new Texture2DVideoProcessorInputView
-                    {
-                        MipSlice = 0,
-                        ArraySlice = 0,
-                    },
-                });
-            _sourceInputViewTexture = source;
-        }
-        var inputView = _sourceInputView;
+        using var inputView = _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
+            new VideoProcessorInputViewDescription
+            {
+                FourCC = 0,
+                ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 },
+            });
         _lastViewSeconds = Now() - viewStartedAt;
         _maxInputViewSeconds = Math.Max(_maxInputViewSeconds, _lastViewSeconds);
         var sourceLeft = (int)(_region.X * _sourceSize.Width);
