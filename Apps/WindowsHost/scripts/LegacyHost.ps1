@@ -304,9 +304,13 @@ function Start-LegacyHostInUserSession {
             -WorkingDirectory (Split-Path -Parent $ExePath)
         $principal = New-ScheduledTaskPrincipal -UserId $probe.UserName `
             -LogonType Interactive -RunLevel Limited
+        # 実行時間の制限は無し (PT0S)。制限があると、タスクを消したあとも
+        # 動いている Host に制限が効いて止められるおそれがある。
+        # 優先度は普通 (5)。既定の 7 は通常より低い優先度になる
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries `
-            -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+            -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+        $settings.Priority = 5
         Register-ScheduledTask -TaskName $taskName -Action $action `
             -Principal $principal -Settings $settings | Out-Null
         Start-ScheduledTask -TaskName $taskName
