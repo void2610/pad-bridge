@@ -360,7 +360,7 @@ public static class ControlMessageJson
     {
         try
         {
-            using var document = JsonDocument.Parse(utf8Json.ToArray());
+            using var document = JsonDocument.Parse(utf8Json.ToArray(), new JsonDocumentOptions { MaxDepth = 32 });
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
@@ -410,7 +410,7 @@ public static class ControlMessageJson
                 "scroll" => new ControlMessage.Scroll(GetDouble(args, "dx"), GetDouble(args, "dy")),
                 "key" => new ControlMessage.Key(GetInt(args, "usage"), GetBool(args, "isDown"),
                     (KeyModifiers)GetInt(args, "modifiers")),
-                "insertText" => new ControlMessage.InsertText(GetString(args, "_0")),
+                "insertText" => new ControlMessage.InsertText(GetString(args, "_0", maxLength: 8192)),
                 "voiceInput" => new ControlMessage.VoiceInput(GetBool(args, "isActive")),
                 "voiceInputState" => new ControlMessage.VoiceInputState(GetBool(args, "isActive")),
                 "desktopSwipe" => new ControlMessage.DesktopSwipe(GetString(args, "_0") switch
@@ -436,7 +436,10 @@ public static class ControlMessageJson
                     _ => throw new FormatException(),
                 }),
                 "displays" => new ControlMessage.Displays(
-                    args.GetProperty("_0").EnumerateArray().Select(DisplayFromJson).ToList(),
+                    args.GetProperty("_0").ValueKind == JsonValueKind.Array
+                    && args.GetProperty("_0").GetArrayLength() <= 32
+                        ? args.GetProperty("_0").EnumerateArray().Select(DisplayFromJson).ToList()
+                        : throw new FormatException(),
                     GetUInt32(args, "shownID")),
                 "selectDisplay" => new ControlMessage.SelectDisplay(GetUInt32(args, "id")),
                 "moveFrontWindow" => new ControlMessage.MoveFrontWindow(GetUInt32(args, "toDisplay")),
@@ -501,8 +504,13 @@ public static class ControlMessageJson
             _ => throw new FormatException(),
         });
 
-    private static string GetString(JsonElement json, string key) =>
-        json.GetProperty(key).GetString() ?? throw new FormatException();
+    // 文字列に上限を付ける。SYSTEM で動く Host が、際限ない長さの入力でメモリを使わないため。
+    // 文字入力だけは貼り付けを考えて長めにする
+    private static string GetString(JsonElement json, string key, int maxLength = 256)
+    {
+        var value = json.GetProperty(key).GetString() ?? throw new FormatException();
+        return value.Length <= maxLength ? value : throw new FormatException();
+    }
 
     private static bool GetBool(JsonElement json, string key) => json.GetProperty(key).GetBoolean();
     private static int GetInt(JsonElement json, string key) => json.GetProperty(key).GetInt32();

@@ -39,6 +39,11 @@ sealed class Tests
         InputSafetyGates();
         EncoderPendingWatchdogs();
         ReachableAddressSelection();
+        ServicePeerDecisions();
+        DesktopClassifications();
+        ServiceConfigs();
+        SupervisorPolicies();
+        InboundLimits();
         Console.WriteLine($"passed={_passed} failed={Failed}");
     }
 
@@ -797,5 +802,175 @@ sealed class Tests
         Equal("末尾|<Enter>", Describe("末尾\n"), "末尾の改行");
         Equal("", Describe(""), "空文字");
         Equal("👋|<Enter>|a", Describe("👋\na"), "サロゲートペアを壊さない");
+    }
+
+    private void ServicePeerDecisions()
+    {
+        var self = new TailscaleSelf("nSelf", 42, ["100.64.0.1"]);
+        var own = new List<IPAddress>
+        {
+            IPAddress.Parse("100.64.0.1"), IPAddress.Parse("192.168.1.10"),
+            IPAddress.Parse("fd7a:115c:a1e0::1"),
+        };
+        var ios = new TailscalePeer("nIos", 42, "iOS");
+        var remote = IPAddress.Parse("100.64.0.2");
+        Equal(ServicePeerPolicy.Decision.AllowedSameUserIos,
+            ServicePeerPolicy.Decide(remote, own, ios, self, []), "同じ利用者の iOS は通す");
+        Equal(ServicePeerPolicy.Decision.DeniedNotAllowed,
+            ServicePeerPolicy.Decide(remote, own, ios with { UserId = 7 }, self, []),
+            "別の利用者の iOS は断る");
+        Equal(ServicePeerPolicy.Decision.DeniedNotAllowed,
+            ServicePeerPolicy.Decide(remote, own, ios with { Os = "macOS" }, self, []),
+            "同じ利用者でも iOS 以外は断る");
+        Equal(ServicePeerPolicy.Decision.DeniedNotAllowed,
+            ServicePeerPolicy.Decide(remote, own, ios with { Os = null }, self, []),
+            "OS が分からなければ断る");
+        Equal(ServicePeerPolicy.Decision.AllowedListed,
+            ServicePeerPolicy.Decide(remote, own, new TailscalePeer("nMac", 7, "macOS"), self, ["nMac"]),
+            "管理者が識別子で足した端末は通す");
+        Equal(ServicePeerPolicy.Decision.DeniedNotAllowed,
+            ServicePeerPolicy.Decide(remote, own, new TailscalePeer("nOther", 7, "macOS"), self, ["nMac"]),
+            "名前ではなく識別子で決める");
+        Equal(ServicePeerPolicy.Decision.DeniedLoopback,
+            ServicePeerPolicy.Decide(IPAddress.Parse("127.0.0.1"), own, ios, self, ["nIos"]),
+            "ループバックは一覧にあっても断る");
+        Equal(ServicePeerPolicy.Decision.DeniedLoopback,
+            ServicePeerPolicy.Decide(IPAddress.Parse("::1"), own, ios, self, []), "IPv6 ループバックも断る");
+        Equal(ServicePeerPolicy.Decision.DeniedOwnAddress,
+            ServicePeerPolicy.Decide(IPAddress.Parse("192.168.1.10"), own, ios, self, ["nIos"]),
+            "自分の LAN アドレスは断る");
+        Equal(ServicePeerPolicy.Decision.DeniedOwnAddress,
+            ServicePeerPolicy.Decide(IPAddress.Parse("::ffff:100.64.0.1"), own, ios, self, []),
+            "IPv4 対応の形の自分のアドレスも断る");
+        Equal(ServicePeerPolicy.Decision.DeniedOwnAddress,
+            ServicePeerPolicy.Decide(remote, own, ios with { StableId = "nSelf" }, self, ["nSelf"]),
+            "自分自身の識別子は断る");
+        Equal(ServicePeerPolicy.Decision.DeniedUnverified,
+            ServicePeerPolicy.Decide(remote, own, null, self, []), "whois が取れなければ断る");
+        Equal(ServicePeerPolicy.Decision.DeniedUnverified,
+            ServicePeerPolicy.Decide(remote, own, ios, null, []), "自分を特定できなければ断る");
+
+        var whois = TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes(
+            """{"Node":{"StableID":"nIos","User":42,"Hostinfo":{"Hostname":"localhost","OS":"iOS"}},"UserProfile":{"ID":42}}"""));
+        Check(whois is { StableId: "nIos", UserId: 42, Os: "iOS" }, "whois を読める");
+        Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes(
+            """{"Node":{"StableID":"nIos","User":42},"UserProfile":{"ID":7}}""")) is null,
+            "whois の利用者が食い違えば信用しない");
+        Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes("not json")) is null, "壊れた whois は null");
+        Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes("""{"Node":{"User":42}}""")) is null,
+            "識別子のない whois は null");
+        var status = TailscaleJson.ParseStatusSelf(Encoding.UTF8.GetBytes(
+            """{"BackendState":"Running","Self":{"ID":"nSelf","UserID":42,"TailscaleIPs":["100.64.0.1"]}}"""));
+        Check(status is { StableId: "nSelf", UserId: 42 }, "status の自分を読める");
+        Check(TailscaleJson.ParseStatusSelf(Encoding.UTF8.GetBytes(
+            """{"BackendState":"Stopped","Self":{"ID":"nSelf","UserID":42}}""")) is null,
+            "Tailscale が止まっていれば自分を特定しない");
+    }
+
+    private void DesktopClassifications()
+    {
+        Equal(DesktopKind.Default,
+            DesktopClassifier.Classify("Default", false, "explorer.exe", true), "通常のデスクトップ");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Default", true, "explorer.exe", true), "ロック中は Default でも渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Default", null, "explorer.exe", true), "ロック状態不明は渡さない");
+        Equal(DesktopKind.SecureConsent,
+            DesktopClassifier.Classify("Winlogon", false, "consent.exe", true), "UAC の確認画面");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", true, "consent.exe", true), "ロック中は UAC でも渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", null, "consent.exe", true), "分からなければロック扱い");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, "LogonUI.exe", true),
+            "サインイン画面・Ctrl+Alt+Del の画面には渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, null, true), "前面が分からなければ渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, "consent.exe", false),
+            "SYSTEM でなければセキュア デスクトップは扱わない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Screen-saver", false, null, true), "知らないデスクトップには渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify(null, false, null, true), "名前が取れなければ渡さない");
+
+        var tracker = new DesktopTransitionTracker(DesktopKind.Default);
+        Equal(DesktopTransitionTracker.Action.RecaptureWithKeyFrame,
+            tracker.Observe(DesktopKind.SecureConsent), "UAC へ切り替わったら取り直してキーフレーム");
+        Equal(DesktopTransitionTracker.Action.None,
+            tracker.Observe(DesktopKind.SecureConsent), "変わらなければ何もしない");
+        Equal(DesktopTransitionTracker.Action.RecaptureWithKeyFrame,
+            tracker.Observe(DesktopKind.Default), "UAC から戻っても取り直す");
+        Equal(DesktopTransitionTracker.Action.SuspendForLock,
+            tracker.Observe(DesktopKind.Blocked), "ロックに入ったら止める");
+        Equal(DesktopTransitionTracker.Action.ResumeFromLock,
+            tracker.Observe(DesktopKind.Default), "ロックから戻ったら再開する");
+    }
+
+    private void ServiceConfigs()
+    {
+        var config = ServiceConfig.Parse(
+            """{"port":29610,"hostName":"PC","allowedStableIds":["nMac","nMac"],"tailscalePath":"C:\\Program Files\\Tailscale\\tailscale.exe"}""",
+            "fallback", out var error);
+        Check(config is { Port: 29610, HostName: "PC" } && config.AllowedStableIds.Count == 1 && error is null,
+            "設定を読める (重なった識別子は 1 つに)");
+        var defaults = ServiceConfig.Parse("{}", "fallback", out _);
+        Check(defaults is { Port: ServiceConfig.DefaultPort, HostName: "fallback" }
+              && defaults.AllowedStableIds.Count == 0, "空の設定は既定値");
+        Check(ServiceConfig.Parse("""{"port":80}""", "x", out error) is null && error is not null,
+            "小さいポートは断る");
+        Check(ServiceConfig.Parse("""{"allowedStableIds":["has space"]}""", "x", out _) is null,
+            "空白入りの識別子は断る");
+        Check(ServiceConfig.Parse("""{"allowedStableIds":[42]}""", "x", out _) is null,
+            "文字列でない識別子は断る");
+        Check(ServiceConfig.Parse("""{"tailscalePath":"tailscale.exe"}""", "x", out _) is null,
+            "相対パスの tailscale は断る");
+        Check(ServiceConfig.Parse("""{"tailscalePath":"C:\\Windows\\System32\\cmd.exe"}""", "x", out _) is null,
+            "tailscale.exe 以外は断る");
+        Check(ServiceConfig.Parse("not json", "x", out _) is null, "壊れた設定は断る");
+    }
+
+    private void SupervisorPolicies()
+    {
+        Equal(AgentSupervisorPolicy.Action.Launch, AgentSupervisorPolicy.Decide(1, null), "セッションがあれば起動");
+        Equal(AgentSupervisorPolicy.Action.Keep, AgentSupervisorPolicy.Decide(1, 1), "同じセッションならそのまま");
+        Equal(AgentSupervisorPolicy.Action.RelaunchInNewSession,
+            AgentSupervisorPolicy.Decide(2, 1), "セッションが変わったら起動し直す");
+        Equal(AgentSupervisorPolicy.Action.StopAndWait,
+            AgentSupervisorPolicy.Decide(null, 1), "サインインがなければ止めて待つ");
+        Equal(AgentSupervisorPolicy.Action.Keep, AgentSupervisorPolicy.Decide(null, null), "どちらもなければ待つ");
+        Check(AgentSupervisorPolicy.RestartDelay(1) < AgentSupervisorPolicy.RestartDelay(3)
+              && AgentSupervisorPolicy.RestartDelay(99) == TimeSpan.FromSeconds(30),
+            "起動し直しの間隔は空けて上限がある");
+
+        var gate = new ConnectionGate(maxPending: 2, maxVerifying: 1);
+        Check(gate.TryEnterPending() && gate.TryEnterPending() && !gate.TryEnterPending(),
+            "名乗る前の接続に上限がある");
+        gate.ExitPending();
+        Check(gate.TryEnterPending(), "空けば受け付ける");
+        Check(gate.TryEnterVerifying() && !gate.TryEnterVerifying(), "確かめの同時数に上限がある");
+        gate.ExitVerifying();
+        Check(gate.TryEnterVerifying(), "確かめが終われば次を受ける");
+
+        var placed = CursorPlacement.InOutput(100, 50, 32, 32, 1920, 1080, VideoRegion.Full, 960, 540);
+        Check(placed == (50, 25, 16, 16), $"カーソルを出力座標へ移す ({placed})");
+        Check(CursorPlacement.InOutput(-40, 0, 32, 32, 1920, 1080, VideoRegion.Full, 1920, 1080) is null,
+            "画面の外のカーソルは出さない");
+        var clipped = CursorPlacement.InOutput(-10, 0, 32, 32, 1920, 1080, VideoRegion.Full, 1920, 1080);
+        Check(clipped == (0, 0, 22, 32), $"端のカーソルは切り取る ({clipped})");
+    }
+
+    private void InboundLimits()
+    {
+        Equal(64u * 1024, Wire.MaxInboundPayloadLength(Wire.KindControl), "操作の上限");
+        Equal(1024u * 1024, Wire.MaxInboundPayloadLength(Wire.KindAudio), "音声の上限");
+        Equal(64u * 1024, Wire.MaxInboundPayloadLength(99), "知らない種類の上限");
+        var longName = "{\"hello\":{\"role\":\"control\",\"deviceName\":\""
+            + new string('a', 1000) + "\",\"maxVideoWidth\":0,\"maxVideoHeight\":0}}";
+        Check(ControlMessageJson.Decode(Encoding.UTF8.GetBytes(longName)) is null,
+            "長すぎる端末名を読み飛ばす");
+        var longText = "{\"insertText\":{\"_0\":\"" + new string('a', 9000) + "\"}}";
+        Check(ControlMessageJson.Decode(Encoding.UTF8.GetBytes(longText)) is null,
+            "長すぎる文字入力を読み飛ばす");
     }
 }
