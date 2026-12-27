@@ -35,6 +35,7 @@ public sealed class ScreenStreamer : IDisposable
     private readonly VideoFlowControl _flow;
     private readonly BitRateController _bitRate;
     private readonly StillFrameRefresh _refresh = new();
+    private readonly CursorFramePacer _cursorPacer;
     private readonly System.Threading.Timer _refreshTimer;
 
     private ID3D11Device? _device;
@@ -141,6 +142,7 @@ public sealed class ScreenStreamer : IDisposable
         (OutputWidth, OutputHeight) = CaptureSize.Fitting(display.PixelWidth, display.PixelHeight, maxWidth, maxHeight);
         MaximumBitRate = CaptureSize.BitRate(OutputWidth, OutputHeight);
         _flow = new VideoFlowControl(isAcknowledged);
+        _cursorPacer = new CursorFramePacer(frameRate);
         _bitRate = new BitRateController(MaximumBitRate, initial: initialBitRate);
         _refreshTimer = new System.Threading.Timer(_ => RefreshTick(), null, Timeout.Infinite, Timeout.Infinite);
     }
@@ -415,6 +417,7 @@ public sealed class ScreenStreamer : IDisposable
                     continue;
                 }
                 double? encodeAt = null;
+                var isCursorOnly = false;
                 try
                 {
                     // 送る直前にデスクトップを確かめる。ロック画面の映像は送らない
@@ -433,17 +436,26 @@ public sealed class ScreenStreamer : IDisposable
                         UpdateCursor(duplication, frameInfo);
                         if (frameInfo.LastPresentTime == 0)
                         {
-                            // カーソルだけの更新。画面は前回のものを、カーソル位置だけ新しくして送る
+                            // カーソルだけの更新。画面は前回のものを、カーソル位置だけ
+                            // 新しくして、通常のフレームと同じ間隔で送る
+                            // (静止画の再送へ回すと 0.1 秒間隔の 10fps になる)
                             if (_sharedReady)
                             {
-                                _refresh.Requested(Now());
+                                var cursorTime = Now();
+                                if (_cursorPacer.Moved(cursorTime, _lastEncodedAt))
+                                {
+                                    encodeAt = cursorTime;
+                                    isCursorOnly = true;
+                                }
                                 ScheduleRefresh();
                             }
-                            continue;
                         }
-                        // 複製フレームを持ったままエンコードすると画面の合成が止まるので、
-                        // 控えたらすぐ解放し、エンコードは解放の後で行う
-                        encodeAt = PrepareCapturedTexture(texture);
+                        else
+                        {
+                            // 複製フレームを持ったままエンコードすると画面の合成が止まるので、
+                            // 控えたらすぐ解放し、エンコードは解放の後で行う
+                            encodeAt = PrepareCapturedTexture(texture);
+                        }
                     }
                 }
                 finally
@@ -457,7 +469,16 @@ public sealed class ScreenStreamer : IDisposable
                     {
                         if (!_disposed)
                         {
-                            EncodeCurrent(time, isRefresh: false);
+                            var submitted = EncodeCurrent(time, isRefresh: false);
+                            if (isCursorOnly)
+                            {
+                                _cursorPacer.Encoded(submitted, time);
+                            }
+                            else if (submitted)
+                            {
+                                _cursorPacer.Clear();
+                            }
+                            ScheduleRefresh();
                         }
                     }
                 }
@@ -678,11 +699,12 @@ public sealed class ScreenStreamer : IDisposable
     }
 
     /// 最後にキャプチャした画像を、拡大範囲で切り出して出力サイズに変換し、エンコードする。
-    private void EncodeCurrent(double time, bool isRefresh, long? refreshMicros = null)
+    /// エンコーダへ渡せたら true。
+    private bool EncodeCurrent(double time, bool isRefresh, long? refreshMicros = null)
     {
         if (_lastSource is null || _encoder is null)
         {
-            return;
+            return false;
         }
         var canSend = _videoChannel.PendingSendCount < 4 && _flow.CanSend(time);
         if (!isRefresh)
@@ -702,7 +724,7 @@ public sealed class ScreenStreamer : IDisposable
             {
                 _flowDroppedCount++;
             }
-            return;
+            return false;
         }
         _encoder.ResetStalePendingIfNeeded();
         if (_encoder.PendingCount >= VideoEncoder.MaxPendingFrames)
@@ -715,7 +737,7 @@ public sealed class ScreenStreamer : IDisposable
                 _refresh.Captured(isSent: false, time);
                 ScheduleRefresh();
             }
-            return;
+            return false;
         }
         var presentationTime = Later(refreshMicros ?? NowMicros());
         var encodeStartedAt = Now();
@@ -745,6 +767,7 @@ public sealed class ScreenStreamer : IDisposable
             _keyFrameRequested = forceKeyFrame || _keyFrameRequested;
             _encoderBusyDroppedCount++;
         }
+        return encoded;
     }
 
     // ACK の突き合わせは「その時刻以下のフレーム全部が到達」という前提なので、時刻は必ず前に進める
@@ -1301,9 +1324,17 @@ public sealed class ScreenStreamer : IDisposable
         {
             return;
         }
-        if (_refresh.Deadline is { } deadline)
+        // 静止画の再送とカーソルだけの更新の、早いほうの期限で起こす
+        var deadline = (_refresh.Deadline, _cursorPacer.Deadline) switch
         {
-            var delay = Math.Max(deadline - Now(), 0);
+            ({ } refresh, { } cursor) => Math.Min(refresh, cursor),
+            ({ } refresh, null) => refresh,
+            (null, { } cursor) => cursor,
+            _ => (double?)null,
+        };
+        if (deadline is { } next)
+        {
+            var delay = Math.Max(next - Now(), 0);
             _refreshTimer.Change(TimeSpan.FromSeconds(delay), Timeout.InfiniteTimeSpan);
         }
         else
@@ -1321,11 +1352,22 @@ public sealed class ScreenStreamer : IDisposable
                 return;
             }
             var time = Now();
+            if (_cursorPacer.Fire(time))
+            {
+                // カーソルだけの更新。静止画の再送より先に、フレームレートで送る
+                var submitted = EncodeCurrent(time, isRefresh: false);
+                _cursorPacer.Encoded(submitted, time);
+                ScheduleRefresh();
+                return;
+            }
             var canSend = _videoChannel.PendingSendCount < 4 && _flow.CanSend(time);
             var micros = Math.Max(NowMicros(), _lastPresentationTimeMicros + 1000);
             if (_refresh.Fire(time, canSend, micros))
             {
-                EncodeCurrent(time, isRefresh: true, refreshMicros: micros);
+                if (EncodeCurrent(time, isRefresh: true, refreshMicros: micros))
+                {
+                    _cursorPacer.Clear();
+                }
             }
             ScheduleRefresh();
         }

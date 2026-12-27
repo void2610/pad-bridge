@@ -26,6 +26,7 @@ sealed class Tests
         FlowControl();
         BitRate();
         StillRefresh();
+        CursorFramePacing();
         CaptureSizes();
         Regions();
         DisplayLists();
@@ -415,6 +416,60 @@ sealed class Tests
         refresh.Captured(isSent: false, time: 2.0);
         Check(!refresh.Fire(2.25, canSend: false, 4000), "輻輳中は再送しない");
         Check(refresh.Fire(2.35, canSend: true, 4000), "輻輳が解けたら再送する");
+    }
+
+    private void CursorFramePacing()
+    {
+        // カーソルだけの更新は、静止画の再送 (0.1 秒間隔) ではなく
+        // フレームレート (60fps) の間隔で送る
+        var pacer = new CursorFramePacer(60);
+        Check(pacer.Moved(time: 0, lastEncodedAt: -1), "最初のカーソル更新はすぐ送る");
+        pacer.Encoded(submitted: true, time: 0);
+        Equal<double?>(null, pacer.Deadline, "送れたら予定なし");
+        Check(!pacer.Moved(time: 0.008, lastEncodedAt: 0), "間隔より早い更新は待つ");
+        Check(!pacer.Fire(0.014), "期限前は送らない");
+        Check(pacer.Fire(0.015), "フレーム間隔で送る");
+        pacer.Encoded(submitted: true, time: 0.015);
+
+        // 渡せなかった分は次の間隔で送り直す (最後の位置を落とさない)
+        Check(pacer.Moved(time: 0.04, lastEncodedAt: 0.015), "間隔が空けばすぐ送る");
+        pacer.Encoded(submitted: false, time: 0.04);
+        Check(!pacer.Fire(0.05), "渡せなかった直後は待つ");
+        Check(pacer.Fire(0.057), "次の間隔で送り直す");
+        pacer.Encoded(submitted: true, time: 0.057);
+
+        // 60fps で動き続ければ 1 秒にほぼ 60 回送る
+        pacer = new CursorFramePacer(60);
+        var sent = 0;
+        var lastEncodedAt = -1.0;
+        for (var frame = 0; frame < 60; frame++)
+        {
+            var time = frame / 60.0;
+            if (pacer.Moved(time, lastEncodedAt) || pacer.Fire(time))
+            {
+                sent++;
+                lastEncodedAt = time;
+                pacer.Encoded(submitted: true, time);
+            }
+        }
+        Check(sent >= 58, $"60fps のカーソル更新はほぼ全部送る (sent={sent})");
+
+        // フレームレートより速く動いても、送る回数はフレームレートまで
+        pacer = new CursorFramePacer(60);
+        sent = 0;
+        lastEncodedAt = -1.0;
+        for (var step = 0; step <= 1000; step++)
+        {
+            var time = step / 1000.0;
+            if (pacer.Moved(time, lastEncodedAt) || pacer.Fire(time))
+            {
+                sent++;
+                lastEncodedAt = time;
+                pacer.Encoded(submitted: true, time);
+            }
+        }
+        Check(sent is >= 55 and <= 70,
+            $"速いカーソル更新もフレームレートまで (sent={sent})");
     }
 
     private void CaptureSizes()
