@@ -15,6 +15,9 @@
   別のものを使い (既定 29611)、ファイアウォールの規則は足さない。
   確認が終わったら uninstall-service.ps1 で外せる。
 
+  -CheckLegacyRestartOnly を付けると、install はせず、元の Host を空いている
+  別のポートで実際に起動して戻し方が使えるかだけを確かめて終わる。
+
   ファイアウォールの規則は -AddFirewallRule を明示したときだけ足す
   (受信・プライベート ネットワークだけ。既存の規則の範囲は広げない)。
   サービスは Tailscale のアドレスだけで待ち受け、接続元は tailscaled へ問い合わせて
@@ -29,7 +32,6 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
     [string]$ExePath,
     [string]$InstallDir = (Join-Path $env:ProgramFiles 'PadBridge'),
     [int]$Port = 29610,
@@ -38,7 +40,8 @@ param(
     [string]$TailscalePath = (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'),
     [string]$LegacyExePath = (Join-Path $env:LOCALAPPDATA 'Programs\PadBridge\PadBridge.WindowsHost.exe'),
     [switch]$AddFirewallRule,
-    [switch]$SideBySide
+    [switch]$SideBySide,
+    [switch]$CheckLegacyRestartOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -175,6 +178,17 @@ function Stop-PadBridgeService {
 # ---- 事前の確認 (何も止める前に全部確かめる) ----
 if (-not (Test-Administrator)) {
     throw '管理者の PowerShell で実行してください'
+}
+if ($CheckLegacyRestartOnly) {
+    $check = Test-LegacyHostRestart -ExePath $LegacyExePath
+    Write-Host ("戻し方の確認が通りました: 確認用の Host PID $($check.ProbeProcessId)、" +
+        "ポート $($check.ProbePort)、セッション $($check.ProbeSessionId)、" +
+        "整合性レベル $($check.ProbeIntegrity)。確認用の Host は終わらせました。")
+    Write-Host 'install はしていません。元の Host は止めていません。'
+    return
+}
+if (-not $ExePath) {
+    throw '-ExePath を指定してください'
 }
 if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
     throw "exe が見つかりません: $ExePath"

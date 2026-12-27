@@ -253,9 +253,9 @@ public static class PadBridgeLegacyLauncher
 "@
 }
 
-# 戻し方が使えるかを、元の Host を止める前に確かめる。
+# サインイン中のセッションと利用者を特定する。何も起動しない。
 # 使えなければ例外を投げる (呼び出し側は元の Host を止めずに終わる)
-function Test-LegacyHostRestart {
+function Get-LegacyHostSessionProbe {
     param([Parameter(Mandatory = $true)][string]$ExePath)
     if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
         throw "元の Host の exe が見つかりません: $ExePath"
@@ -296,9 +296,15 @@ function Start-LegacyHostInUserSession {
         [Parameter(Mandatory = $true)][int]$Port,
         [int]$TimeoutSeconds = 30
     )
-    $probe = Test-LegacyHostRestart -ExePath $ExePath
+    $probe = Get-LegacyHostSessionProbe -ExePath $ExePath
     $taskName = 'PadBridgeLegacyRestart-' + [Guid]::NewGuid().ToString('N')
     $processId = $null
+    # 失敗したときに、今回起動した分だけを片付けられるよう先に控える
+    # (別のポートで動いている同じ exe は触らない)
+    $existingProcessIds = @(Get-CimInstance Win32_Process `
+        -Filter "Name = 'PadBridge.WindowsHost.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -eq $ExePath } |
+        ForEach-Object { $_.ProcessId })
     try {
         $action = New-ScheduledTaskAction -Execute $ExePath -Argument $Arguments `
             -WorkingDirectory (Split-Path -Parent $ExePath)
@@ -322,7 +328,8 @@ function Start-LegacyHostInUserSession {
                 $candidate = Get-CimInstance Win32_Process `
                     -Filter "ProcessId = $($connection.OwningProcess)" `
                     -ErrorAction SilentlyContinue
-                if ($candidate -and $candidate.ExecutablePath -eq $ExePath) {
+                if ($candidate -and $candidate.ExecutablePath -eq $ExePath -and
+                    $existingProcessIds -notcontains $candidate.ProcessId) {
                     $processId = $candidate.ProcessId
                     break
                 }
@@ -334,25 +341,108 @@ function Start-LegacyHostInUserSession {
                     throw ("戻した Host のセッションか権限が違います" +
                         " (セッション $sessionId、整合性レベル $integrity)")
                 }
+                $priorityClass = $null
+                try {
+                    $priorityClass = (Get-Process -Id $processId).PriorityClass.ToString()
+                } catch {
+                    $priorityClass = $null
+                }
                 return [pscustomobject]@{
-                    ProcessId = $processId
-                    SessionId = $sessionId
-                    Integrity = $integrity
-                    Port      = $Port
+                    ProcessId     = $processId
+                    SessionId     = $sessionId
+                    Integrity     = $integrity
+                    Port          = $Port
+                    PriorityClass = $priorityClass
                 }
             }
             Start-Sleep -Milliseconds 500
         }
         throw "戻した Host が $TimeoutSeconds 秒以内にポート $Port で待ち受けませんでした"
     } catch {
-        # 確かめられなかった起動は残さない
-        if ($processId) {
+        # 確かめられなかった起動は残さない。別のポートへ逃げて待ち受けた分も含め、
+        # 今回増えた同じ exe のプロセスだけを止める
+        $startedProcessIds = @(Get-CimInstance Win32_Process `
+            -Filter "Name = 'PadBridge.WindowsHost.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.ExecutablePath -eq $ExePath -and
+                $existingProcessIds -notcontains $_.ProcessId
+            } |
+            ForEach-Object { $_.ProcessId })
+        foreach ($startedProcessId in $startedProcessIds) {
+            Stop-Process -Id $startedProcessId -Force -ErrorAction SilentlyContinue
+        }
+        if ($processId -and $startedProcessIds -notcontains $processId) {
             Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
         }
         throw
     } finally {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false `
             -ErrorAction SilentlyContinue
+    }
+}
+
+# 戻し方が本当に使えるかを、元の Host を止める前に確かめる。
+# トークンを読むだけでなく、空いている別のポートで元の Host を実際に起動し、
+# 利用者のセッション・整合性レベル 8192・待ち受けまで見て、終わらせてから戻る。
+# 確認用の起動はループバックだけ・入力はログのみにし、本物の設定とログは触らない。
+# 使えなければ例外を投げる (呼び出し側は元の Host を止めずに終わる)
+function Test-LegacyHostRestart {
+    param([Parameter(Mandatory = $true)][string]$ExePath)
+    $probe = Get-LegacyHostSessionProbe -ExePath $ExePath
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    try {
+        $listener.Start()
+        $probePort = ([Net.IPEndPoint]$listener.LocalEndpoint).Port
+    } finally {
+        $listener.Stop()
+    }
+    $stamp = [Guid]::NewGuid().ToString('N')
+    $probeLog = Join-Path $env:TEMP "padbridge-legacy-probe-$stamp.log"
+    $probeSettings = Join-Path $env:TEMP "padbridge-legacy-probe-$stamp.json"
+    $arguments = "--port $probePort --loopback --input-log-only" +
+        " --log `"$probeLog`" --settings `"$probeSettings`""
+    $started = $null
+    try {
+        $started = Start-LegacyHostInUserSession -ExePath $ExePath `
+            -Arguments $arguments -Port $probePort
+        if ($started.SessionId -ne $probe.SessionId -or $started.Integrity -ne 8192) {
+            throw ("確認用の Host のセッションか権限が違います" +
+                " (セッション $($started.SessionId)、整合性レベル $($started.Integrity))")
+        }
+    } finally {
+        if ($started) {
+            Stop-Process -Id $started.ProcessId -Force -ErrorAction SilentlyContinue
+            $deadline = (Get-Date).AddSeconds(10)
+            while ((Get-Date) -lt $deadline -and
+                (Get-Process -Id $started.ProcessId -ErrorAction SilentlyContinue)) {
+                Start-Sleep -Milliseconds 250
+            }
+            if (Get-Process -Id $started.ProcessId -ErrorAction SilentlyContinue) {
+                throw "確認用の Host (PID $($started.ProcessId)) を終わらせられませんでした"
+            }
+            $deadline = (Get-Date).AddSeconds(10)
+            while ((Get-Date) -lt $deadline -and
+                (Get-NetTCPConnection -LocalPort $probePort -State Listen `
+                    -ErrorAction SilentlyContinue)) {
+                Start-Sleep -Milliseconds 250
+            }
+            if (Get-NetTCPConnection -LocalPort $probePort -State Listen `
+                    -ErrorAction SilentlyContinue) {
+                throw "確認用の Host のポート $probePort が空きませんでした"
+            }
+        }
+        Remove-Item -LiteralPath $probeLog, $probeSettings -Force `
+            -ErrorAction SilentlyContinue
+    }
+    return [pscustomobject]@{
+        SessionId      = $probe.SessionId
+        ShellPid       = $probe.ShellPid
+        Integrity      = $probe.Integrity
+        UserName       = $probe.UserName
+        ProbeProcessId = $started.ProcessId
+        ProbePort      = $probePort
+        ProbeSessionId = $started.SessionId
+        ProbeIntegrity = $started.Integrity
     }
 }
 
