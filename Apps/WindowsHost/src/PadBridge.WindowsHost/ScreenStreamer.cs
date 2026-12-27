@@ -94,12 +94,7 @@ public sealed class ScreenStreamer : IDisposable
     private double _lastCursorSeconds;
     private double _lastSetStreamSeconds;
     private double _lastDisposeSeconds;
-    // VideoProcessor の状態変更と入力ビューの解放は GPU と同期して遅いので、
-    // 変わったときだけ設定し、ビューは使い回す (渡すのは複製した参照)
-    private ID3D11VideoProcessorInputView? _sourceInputView;
-    private ID3D11Texture2D? _sourceInputViewTexture;
-    private ID3D11VideoProcessorInputView? _cursorInputView;
-    private ID3D11Texture2D? _cursorInputViewTexture;
+    // VideoProcessor の状態変更は GPU と同期して遅いので、変わったときだけ設定する
     private (int, int, int, int)? _stream0SourceRect;
     private (int, int, int, int)? _stream0DestRect;
     private (int, int, int, int)? _stream1SourceRect;
@@ -740,8 +735,6 @@ public sealed class ScreenStreamer : IDisposable
             return;
         }
         _cursorStaging?.Dispose();
-        _sourceInputView?.Dispose();
-        _cursorInputView?.Dispose();
         _cursorTexture?.Dispose();
         _cursorStagingSize = (Math.Max(width, 64), Math.Max(height, 64));
         _cursorStaging = _device!.CreateTexture2D(new Texture2DDescription
@@ -862,9 +855,7 @@ public sealed class ScreenStreamer : IDisposable
             || _cursorTexture.Description.Width != (uint)cursor.Width
             || _cursorTexture.Description.Height != (uint)cursor.Height)
         {
-            _sourceInputView?.Dispose();
-        _cursorInputView?.Dispose();
-        _cursorTexture?.Dispose();
+            _cursorTexture?.Dispose();
             _cursorTexture = _device!.CreateTexture2D(new Texture2DDescription
             {
                 Width = (uint)cursor.Width,
@@ -920,12 +911,6 @@ public sealed class ScreenStreamer : IDisposable
             _processor = null;
             _processorEnumerator?.Dispose();
             _processorEnumerator = null;
-            _sourceInputView?.Dispose();
-            _sourceInputView = null;
-            _sourceInputViewTexture = null;
-            _cursorInputView?.Dispose();
-            _cursorInputView = null;
-            _cursorInputViewTexture = null;
             _stream0SourceRect = null;
             _stream0DestRect = null;
             _stream1SourceRect = null;
@@ -996,24 +981,13 @@ public sealed class ScreenStreamer : IDisposable
                 && _cursorConverted is { HasInvert: true });
         var source = useCpuCursor ? ComposeCursor() : _lastSource!;
         var viewStartedAt = Now();
-        if (_sourceInputView is null || !ReferenceEquals(_sourceInputViewTexture, source))
-        {
-            _sourceInputView?.Dispose();
-            _videoDevice.CreateVideoProcessorInputView(
-                source, _processorEnumerator!,
-                new VideoProcessorInputViewDescription
-                {
-                    FourCC = 0,
-                    ViewDimension = VideoProcessorInputViewDimension.Texture2D,
-                    Texture2D = new Texture2DVideoProcessorInputView
-                    {
-                        MipSlice = 0,
-                        ArraySlice = 0,
-                    },
-                }, out _sourceInputView).CheckError();
-            _sourceInputViewTexture = source;
-        }
-        var inputView = new ID3D11VideoProcessorInputView(_sourceInputView!.NativePointer);
+        _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
+            new VideoProcessorInputViewDescription
+            {
+                FourCC = 0,
+                ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0, ArraySlice = 0 },
+            }, out var inputView).CheckError();
         _lastViewSeconds = Now() - viewStartedAt;
         _maxInputViewSeconds = Math.Max(_maxInputViewSeconds, _lastViewSeconds);
         var sourceLeft = (int)(_region.X * _sourceSize.Width);
@@ -1062,25 +1036,18 @@ public sealed class ScreenStreamer : IDisposable
                 attemptedCursorStream = true;
                 var cursorStartedAt = Now();
                 EnsureCursorTexture(cursor);
-                if (_cursorInputView is null
-                    || !ReferenceEquals(_cursorInputViewTexture, _cursorTexture))
-                {
-                    _cursorInputView?.Dispose();
-                    _videoDevice.CreateVideoProcessorInputView(
-                        _cursorTexture!, _processorEnumerator!,
-                        new VideoProcessorInputViewDescription
+                _videoDevice.CreateVideoProcessorInputView(
+                    _cursorTexture!, _processorEnumerator!,
+                    new VideoProcessorInputViewDescription
+                    {
+                        FourCC = 0,
+                        ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+                        Texture2D = new Texture2DVideoProcessorInputView
                         {
-                            FourCC = 0,
-                            ViewDimension = VideoProcessorInputViewDimension.Texture2D,
-                            Texture2D = new Texture2DVideoProcessorInputView
-                            {
-                                MipSlice = 0,
-                                ArraySlice = 0,
-                            },
-                        }, out _cursorInputView).CheckError();
-                    _cursorInputViewTexture = _cursorTexture;
-                }
-                cursorView = new ID3D11VideoProcessorInputView(_cursorInputView!.NativePointer);
+                            MipSlice = 0,
+                            ArraySlice = 0,
+                        },
+                    }, out cursorView).CheckError();
                 _lastCursorSeconds = Now() - cursorStartedAt;
                 setStreamStartedAt = Now();
                 var stream1Source = (placed.Source.X, placed.Source.Y,
@@ -1129,9 +1096,14 @@ public sealed class ScreenStreamer : IDisposable
         }
         finally
         {
+            // 入力ビューの解放は GPU と同期して遅いことがあるので、別のスレッドへ回す
             var disposeStartedAt = Now();
-            cursorView?.Dispose();
-            inputView.Dispose();
+            var views = (inputView, cursorView);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                views.cursorView?.Dispose();
+                views.inputView.Dispose();
+            });
             _lastDisposeSeconds = Now() - disposeStartedAt;
         }
     }
@@ -1297,8 +1269,6 @@ public sealed class ScreenStreamer : IDisposable
         _lastSource?.Dispose();
         _composedSource?.Dispose();
         _cursorStaging?.Dispose();
-        _sourceInputView?.Dispose();
-        _cursorInputView?.Dispose();
         _cursorTexture?.Dispose();
         _duplicationOutput?.Dispose();
         _direct3DDevice = null;
