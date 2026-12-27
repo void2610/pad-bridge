@@ -20,6 +20,10 @@ public static class ServiceHost
     private static readonly ServiceMainFunction ServiceMainCallback = ServiceMain;
     private static string _configPath = "";
     private static int _exitCode;
+    // 実行プロセスを入れる Job object。サービスのプロセスが落ちたら
+    // ハンドルが閉じて、実行プロセスも一緒に終わる (KILL_ON_JOB_CLOSE)。
+    // 残った実行プロセスがポートを持ったままだと、起動し直した 2 つ目が待ち受けられない
+    private static IntPtr _agentJob;
 
     /// SCM から起動される入口。StartServiceCtrlDispatcher で SCM につなぎ、
     /// 実際の開始処理は SCM が呼ぶ ServiceMain の中で行う。
@@ -146,6 +150,11 @@ public static class ServiceHost
             StopRequested.Wait(TimeSpan.FromMilliseconds(500));
         }
         StopAgent(agent);
+        if (_agentJob != IntPtr.Zero)
+        {
+            NativeMethods.CloseHandle(_agentJob);
+            _agentJob = IntPtr.Zero;
+        }
     }
 
     private static Process? TryLaunch(uint sessionId, out uint launchedSession)
@@ -267,17 +276,42 @@ public static class ServiceHost
                 try
                 {
                     Marshal.Copy(environment, 0, environmentHandle, environment.Length);
+                    // 止めた状態で作り、Job object に入れてから動かす。
+                    // 入れられなければ起動しない (サービスだけ落ちて残る形を作らない)
                     if (!CreateProcessAsUser(sessionToken, exePath, commandLine,
                             IntPtr.Zero, IntPtr.Zero, false,
-                            CreateUnicodeEnvironment | CreateNoWindow,
+                            CreateUnicodeEnvironment | CreateNoWindow | CreateSuspended,
                             environmentHandle, ServiceSecurity.InstallDirectory,
                             ref startup, out var processInfo))
                     {
                         throw new InvalidOperationException(
                             $"実行プロセスを作れませんでした (エラー {Marshal.GetLastWin32Error()})");
                     }
-                    NativeMethods.CloseHandle(processInfo.Thread);
-                    NativeMethods.CloseHandle(processInfo.Process);
+                    try
+                    {
+                        if (!AssignProcessToJobObject(EnsureAgentJob(), processInfo.Process))
+                        {
+                            throw new InvalidOperationException(
+                                "実行プロセスを Job object に入れられませんでした"
+                                + $" (エラー {Marshal.GetLastWin32Error()})");
+                        }
+                        if (ResumeThread(processInfo.Thread) == uint.MaxValue)
+                        {
+                            throw new InvalidOperationException(
+                                "実行プロセスを動かせませんでした"
+                                + $" (エラー {Marshal.GetLastWin32Error()})");
+                        }
+                    }
+                    catch
+                    {
+                        TerminateProcess(processInfo.Process, 1);
+                        throw;
+                    }
+                    finally
+                    {
+                        NativeMethods.CloseHandle(processInfo.Thread);
+                        NativeMethods.CloseHandle(processInfo.Process);
+                    }
                     return (int)processInfo.ProcessId;
                 }
                 finally
@@ -294,6 +328,38 @@ public static class ServiceHost
         {
             NativeMethods.CloseHandle(token);
         }
+    }
+
+    /// 実行プロセス用の Job object。サービスのプロセスが終われば実行プロセスも終わる。
+    private static IntPtr EnsureAgentJob()
+    {
+        if (_agentJob != IntPtr.Zero)
+        {
+            return _agentJob;
+        }
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero)
+        {
+            throw new InvalidOperationException(
+                $"Job object を作れませんでした (エラー {Marshal.GetLastWin32Error()})");
+        }
+        var limits = new JobObjectExtendedLimitInformation
+        {
+            BasicLimitInformation = new JobObjectBasicLimitInformation
+            {
+                LimitFlags = JobObjectLimitKillOnJobClose,
+            },
+        };
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformationClass,
+                ref limits, Marshal.SizeOf<JobObjectExtendedLimitInformation>()))
+        {
+            var error = Marshal.GetLastWin32Error();
+            NativeMethods.CloseHandle(job);
+            throw new InvalidOperationException(
+                $"Job object の制限を設定できませんでした (エラー {error})");
+        }
+        _agentJob = job;
+        return job;
     }
 
     /// SYSTEM の環境に、展開先と一時フォルダ (管理者だけ書ける場所) を足した環境ブロックを作る。
@@ -405,7 +471,10 @@ public static class ServiceHost
     private const int TokenSessionIdClass = 12;
     private const uint CreateUnicodeEnvironment = 0x00000400;
     private const uint CreateNoWindow = 0x08000000;
+    private const uint CreateSuspended = 0x00000004;
     private const uint StartfUseShowWindow = 0x00000001;
+    private const int JobObjectExtendedLimitInformationClass = 9;
+    private const uint JobObjectLimitKillOnJobClose = 0x00002000;
 
     private delegate uint ServiceControlHandler(
         uint control, uint eventType, IntPtr eventData, IntPtr context);
@@ -463,6 +532,42 @@ public static class ServiceHost
         public uint ThreadId;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectBasicLimitInformation
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectExtendedLimitInformation
+    {
+        public JobObjectBasicLimitInformation BasicLimitInformation;
+        public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool StartServiceCtrlDispatcher(ServiceTableEntry[] serviceTable);
 
@@ -498,4 +603,20 @@ public static class ServiceHost
         string commandLine, IntPtr processAttributes, IntPtr threadAttributes,
         bool inheritHandles, uint creationFlags, IntPtr environment, string currentDirectory,
         ref StartupInfo startupInfo, out ProcessInformation processInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr jobAttributes, string? name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr job, int informationClass,
+        ref JobObjectExtendedLimitInformation information, int informationLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr thread);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 }
