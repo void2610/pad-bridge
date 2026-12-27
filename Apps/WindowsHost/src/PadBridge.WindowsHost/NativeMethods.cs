@@ -365,4 +365,57 @@ public static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern int DisplayConfigGetDeviceInfo(ref DisplayConfigSourceDeviceName request);
+    // 入力デスクトップへの付け替えと、セッションのロック状態
+    public const uint DesktopCreateWindow = 0x0002;
+    public const uint DesktopWriteObjects = 0x0080;
+    public const uint DesktopSwitchDesktop = 0x0100;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetThreadDesktop(IntPtr desktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr GetThreadDesktop(uint threadId);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint WTSGetActiveConsoleSessionId();
+
+    public const int WtsSessionInfoEx = 25;
+    public const int WtsSessionStateLock = 0;
+    public const int WtsSessionStateUnlock = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WtsInfoExLevel1
+    {
+        public uint SessionId;
+        public int SessionState;
+        public int SessionFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WtsInfoEx
+    {
+        public uint Level;
+        public WtsInfoExLevel1 DataLevel1;
+    }
+
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool WTSQuerySessionInformation(IntPtr server, uint sessionId,
+        int infoClass, out IntPtr buffer, out uint bytesReturned);
+
+    [DllImport("wtsapi32.dll")]
+    public static extern void WTSFreeMemory(IntPtr buffer);
+
+    // DLL の検索先を、システムと exe のフォルダだけに絞る (普通の利用者が置いた DLL を読まないため)
+    public const uint LoadLibrarySearchApplicationDir = 0x00000200;
+    public const uint LoadLibrarySearchSystem32 = 0x00000800;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetDefaultDllDirectories(uint directoryFlags);
+
 }

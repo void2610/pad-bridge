@@ -32,11 +32,15 @@ public sealed class InputInjector
     private readonly TimeSpan _repeatInterval;
 
     private readonly Action<Action> _post;
+    private readonly Func<DesktopKind>? _desktopKind;
+    private long _sendFailureCount;
 
     /// post は入力キューへ処理を積むためのもの。キーリピートも同じキューで送る。
-    public InputInjector(Action<Action> post, InputSafetyOptions? safety = null)
+    public InputInjector(Action<Action> post, InputSafetyOptions? safety = null,
+        Func<DesktopKind>? desktopKind = null)
     {
         _post = post;
+        _desktopKind = desktopKind;
         _safety = safety ?? InputSafetyOptions.None;
         _gate = new InputGate(_safety.OnlyProcessId);
         // Windows のキーボード設定の「表示までの待ち時間」と「表示の間隔」に合わせる
@@ -168,6 +172,19 @@ public sealed class InputInjector
 
     /// 接続が切れたときに、押しっぱなしのボタンやキーが残らないよう全部離す。
     public void ReleaseAll() => ReleaseHeldInput();
+
+    /// ロック画面へ入ったとき用。解放の入力をロック画面へ送らないよう、
+    /// 送らずに押しっぱなしの記録だけを忘れる。
+    public void ForgetHeldInput()
+    {
+        StopKeyRepeat();
+        _pressedButtons.Clear();
+        _pressedUsages.Clear();
+        _suppressedUsages.Clear();
+        _heldModifiers.RemoveAll();
+    }
+
+    private bool IsDefaultDesktop => _desktopKind is null || _desktopKind() == DesktopKind.Default;
 
     /// 入力以外の操作が対象プロセスの条件から外れたときに、以後の入力を全部止める。
     public void StopForSafety(string reason)
@@ -346,6 +363,11 @@ public sealed class InputInjector
         // 英数・かなは IME の切・入
         if (usage is KeyMapping.UsageEisu or KeyMapping.UsageKana)
         {
+            // UAC の確認画面では IME を切り替えない (戻ったときに今までどおり使えるようにする)
+            if (!IsDefaultDesktop)
+            {
+                return;
+            }
             if (isDown && PassesGate(isSystemKey: false, needsPoint: false, null,
                     usage == KeyMapping.UsageKana ? "かな (IME を入)" : "英数 (IME を切)"))
             {
@@ -543,6 +565,10 @@ public sealed class InputInjector
     /// 3 本指スワイプ。左右は仮想デスクトップの切り替え、上はタスクビュー、下はデスクトップの表示。
     private void DesktopSwipe(SwipeDirection direction)
     {
+        if (!IsDefaultDesktop)
+        {
+            return;
+        }
         var description = direction switch
         {
             SwipeDirection.Left => "仮想デスクトップを右へ (Win+Ctrl+→)",
@@ -580,6 +606,10 @@ public sealed class InputInjector
     /// Dock の表示にあたるものとして、スタートメニューを開く。
     private void ShowStartMenu()
     {
+        if (!IsDefaultDesktop)
+        {
+            return;
+        }
         if (!PassesGate(isSystemKey: true, needsPoint: false, null, "スタートメニュー (Win)"))
         {
             return;
@@ -770,7 +800,13 @@ public sealed class InputInjector
             System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.Input>());
         if (sent != inputs.Length)
         {
-            Log.Write($"入力を送れませんでした ({sent}/{inputs.Length})");
+            // 内容は残さず、エラー番号だけ残す。続くときは間引く
+            var error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            if (++_sendFailureCount == 1 || _sendFailureCount % 100 == 0)
+            {
+                Log.Write($"入力を送れませんでした ({sent}/{inputs.Length}、エラー {error}、"
+                    + $"通算 {_sendFailureCount} 件)");
+            }
         }
     }
 }

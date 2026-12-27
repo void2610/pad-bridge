@@ -7,6 +7,103 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        // サービスと、その実行プロセスは、単体起動とは別の入口にする。
+        // 普通の権限のプロセスから SYSTEM 側へ入力や設定を渡す口は作らない
+        if (args.Contains("--service"))
+        {
+            return RunService(args);
+        }
+        if (args.Contains("--agent"))
+        {
+            return RunAgent(args);
+        }
+        return RunStandalone(args);
+    }
+
+    private static int RunService(string[] args)
+    {
+        if (UnknownOption(args, ["--service"], ["--config"]) is { } unknown)
+        {
+            Log.SetPath(null);
+            Log.Write($"知らない起動オプションです: {unknown}");
+            return 2;
+        }
+        var configPath = ConfigPath(args);
+        Log.SetPath(Path.Combine(ServiceSecurity.InstallDirectory, "logs", "service.log"),
+            toConsole: false);
+        return ServiceHost.Run(configPath);
+    }
+
+    private static int RunAgent(string[] args)
+    {
+        var configPath = ConfigPath(args);
+        Log.SetPath(Path.Combine(ServiceSecurity.InstallDirectory, "logs", "agent.log"),
+            toConsole: false);
+        if (UnknownOption(args, ["--agent"], ["--config"]) is { } unknown)
+        {
+            Log.Write($"知らない起動オプションです: {unknown}");
+            return 2;
+        }
+        if (!ServiceSecurity.IsSystem)
+        {
+            Log.Write("実行プロセスは SYSTEM で実行してください");
+            return 2;
+        }
+        if (!NativeMethods.ProcessIdToSessionId((uint)Environment.ProcessId, out var sessionId)
+            || sessionId == 0)
+        {
+            Log.Write("実行プロセスはサインイン中のセッションで実行してください");
+            return 2;
+        }
+        ServiceSecurity.HardenProcess();
+        if (ServiceSecurity.VerifyInstall(configPath) is { } problem)
+        {
+            Log.Write($"起動しません: {problem}");
+            return 2;
+        }
+        var config = ServiceConfig.Parse(File.ReadAllText(configPath),
+            Environment.MachineName, out var error);
+        if (config is null)
+        {
+            Log.Write($"起動しません: {error}");
+            return 2;
+        }
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var tailscaleProblem = ServiceSecurity.IsUnderDirectory(config.TailscalePath, programFiles)
+            ? ServiceSecurity.VerifyAdminOnlyWritable(config.TailscalePath)
+            : "Program Files の下にありません";
+        if (tailscaleProblem is not null)
+        {
+            Log.Write($"起動しません: tailscale.exe を信用できません: {tailscaleProblem}");
+            return 2;
+        }
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+
+        using var desktop = new DesktopFollower(canUseSecureDesktop: true);
+        desktop.ProbeInitial();
+        var settings = HostSettings.Load(
+            Path.Combine(ServiceSecurity.InstallDirectory, "settings.json"), Log.Write);
+        var verifier = new TailscaleVerifier(config.TailscalePath, config.AllowedStableIds);
+        using var server = new HostServer(new HostOptions(
+            LoopbackOnly: false, config.Port, config.HostName, settings,
+            Backend: CaptureBackend.DesktopDuplication,
+            Desktop: desktop, Verifier: verifier, ExactPort: true));
+        // トレイは出さない。状態はログとサービスの状態で見る
+        using var form = new HostForm(server, console: false, desktop, showTray: false);
+        server.Start();
+        Log.Write($"実行プロセスを開始しました (セッション {sessionId}、ポート {config.Port})");
+        Application.Run(form);
+        return 0;
+    }
+
+    private static string ConfigPath(string[] args) =>
+        OptionValue(args, "--config")
+        ?? Path.Combine(ServiceSecurity.InstallDirectory, "service-config.json");
+
+    private static int RunStandalone(string[] args)
+    {
         var loopbackOnly = args.Contains("--loopback");
         var console = args.Contains("--console");
         var port = OptionValue(args, "--port") is { } portText && int.TryParse(portText, out var parsed)
@@ -16,11 +113,20 @@ public static class Program
         var hostName = OptionValue(args, "--host-name") ?? Environment.MachineName;
         Log.SetPath(OptionValue(args, "--log"));
         // 安全装置の指定を読み違えたまま通常起動しないよう、知らないオプションは止める
-        if (UnknownOption(args) is { } unknown)
+        if (UnknownOption(args,
+                ["--loopback", "--console", "--input-log-only"],
+                ["--port", "--host-name", "--log", "--settings", "--input-only-process", "--capture"])
+            is { } unknown)
         {
             Log.Write($"知らない起動オプションです: {unknown}");
             return 2;
         }
+        var backend = OptionValue(args, "--capture") switch
+        {
+            null or "graphics" => CaptureBackend.GraphicsCapture,
+            "duplication" => CaptureBackend.DesktopDuplication,
+            var other => throw new ArgumentException($"--capture の値が違います: {other}"),
+        };
         var onlyProcessText = OptionValue(args, "--input-only-process");
         int? onlyProcessId = null;
         if (args.Contains("--input-only-process"))
@@ -60,9 +166,13 @@ public static class Program
             return 1;
         }
 
+        // 単体起動ではセキュア デスクトップを扱えないので、UAC の間はロックと同じ扱いにする
+        using var desktop = new DesktopFollower(canUseSecureDesktop: false);
+        desktop.ProbeInitial();
         var settings = HostSettings.Load(OptionValue(args, "--settings"), Log.Write);
-        using var server = new HostServer(new HostOptions(loopbackOnly, port, hostName, settings, safety));
-        using var form = new HostForm(server, console);
+        using var server = new HostServer(new HostOptions(loopbackOnly, port, hostName, settings,
+            safety, Backend: backend, Desktop: desktop));
+        using var form = new HostForm(server, console, desktop);
 
         // Bonjour には実際に待ち受けているポートを登録する。待ち受けに成功してから登録し、
         // ポートが変わったら登録し直す。ループバックだけのときは登録しない
@@ -124,13 +234,8 @@ public static class Program
         return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
     }
 
-    private static string? UnknownOption(string[] args)
+    private static string? UnknownOption(string[] args, string[] flags, string[] valued)
     {
-        var flags = new[] { "--loopback", "--console", "--input-log-only" };
-        var valued = new[]
-        {
-            "--port", "--host-name", "--log", "--settings", "--input-only-process",
-        };
         for (var i = 0; i < args.Length; i++)
         {
             if (flags.Contains(args[i]))
@@ -148,10 +253,11 @@ public static class Program
     }
 }
 
-/// タスクトレイ常駐と、画面構成・ロック・前面ウィンドウ・IME の監視。
+/// タスクトレイ常駐と、画面構成・前面ウィンドウ・IME の監視。ロックと UAC の判定は DesktopFollower が持つ。
 public sealed class HostForm : Form
 {
     private readonly HostServer _server;
+    private readonly DesktopFollower _desktop;
     private readonly NotifyIcon _trayIcon;
     private readonly ToolStripMenuItem _statusItem;
     private readonly ContextMenuStrip _menu;
@@ -161,9 +267,10 @@ public sealed class HostForm : Form
     private NativeMethods.WinEventProc? _foregroundCallback;
     private bool _isExiting;
 
-    public HostForm(HostServer server, bool console)
+    public HostForm(HostServer server, bool console, DesktopFollower desktop, bool showTray = true)
     {
         _server = server;
+        _desktop = desktop;
         Text = "PadBridge";
         ShowInTaskbar = false;
         WindowState = FormWindowState.Minimized;
@@ -183,7 +290,7 @@ public sealed class HostForm : Form
             Icon = LoadAppIcon(),
             Text = "PadBridge",
             ContextMenuStrip = menu,
-            Visible = !console,
+            Visible = showTray && !console,
         };
         server.StateChanged += () =>
         {
@@ -193,10 +300,19 @@ public sealed class HostForm : Form
             }
         };
         _inputModeTimer = new System.Windows.Forms.Timer { Interval = 500 };
-        _inputModeTimer.Tick += (_, _) => _server.SetInputMode(CurrentInputMode());
+        _inputModeTimer.Tick += (_, _) =>
+        {
+            // UAC の確認画面やロック画面の IME は読まない
+            if (_desktop.Current == DesktopKind.Default)
+            {
+                _server.SetInputMode(CurrentInputMode());
+            }
+        };
         _inputModeTimer.Start();
-        _server.SetScreenLocked(IsScreenLocked());
-        _server.SetInputMode(CurrentInputMode());
+        if (_desktop.Current == DesktopKind.Default)
+        {
+            _server.SetInputMode(CurrentInputMode());
+        }
     }
 
     /// トレイに残さず終了する。メニューと Ctrl+C の両方から使う。
@@ -266,7 +382,6 @@ public sealed class HostForm : Form
     {
         base.OnLoad(e);
         Hide();
-        NativeMethods.WTSRegisterSessionNotification(Handle, NativeMethods.NotifyForThisSession);
         _foregroundCallback = (_, _, _, _, _, _, _) => _server.ForegroundWindowChanged();
         _foregroundHook = NativeMethods.SetWinEventHook(NativeMethods.EventSystemForeground,
             NativeMethods.EventSystemForeground, IntPtr.Zero, _foregroundCallback, 0, 0,
@@ -279,17 +394,6 @@ public sealed class HostForm : Form
         if (message.Msg == NativeMethods.WmDisplayChange)
         {
             _server.DisplaysMayHaveChanged();
-        }
-        else if (message.Msg == NativeMethods.WmWtsSessionChange)
-        {
-            if ((int)message.WParam == NativeMethods.WtsSessionLock)
-            {
-                _server.SetScreenLocked(true);
-            }
-            else if ((int)message.WParam == NativeMethods.WtsSessionUnlock)
-            {
-                _server.SetScreenLocked(false);
-            }
         }
         base.WndProc(ref message);
     }
@@ -317,48 +421,8 @@ public sealed class HostForm : Form
             {
                 NativeMethods.UnhookWinEvent(_foregroundHook);
             }
-            if (IsHandleCreated)
-            {
-                NativeMethods.WTSUnRegisterSessionNotification(Handle);
-            }
         }
         base.Dispose(disposing);
-    }
-
-    /// ロック中かどうか。入力デスクトップが Winlogon ならロック中。
-    private static bool IsScreenLocked()
-    {
-        var desktop = NativeMethods.OpenInputDesktop(0, false, NativeMethods.DesktopReadObjects);
-        if (desktop == IntPtr.Zero)
-        {
-            return true;
-        }
-        try
-        {
-            NativeMethods.GetUserObjectInformation(desktop, NativeMethods.UoiName, IntPtr.Zero, 0, out var needed);
-            if (needed == 0)
-            {
-                return false;
-            }
-            var buffer = System.Runtime.InteropServices.Marshal.AllocHGlobal((int)needed);
-            try
-            {
-                if (!NativeMethods.GetUserObjectInformation(desktop, NativeMethods.UoiName, buffer, needed, out _))
-                {
-                    return false;
-                }
-                var name = System.Runtime.InteropServices.Marshal.PtrToStringUni(buffer);
-                return string.Equals(name, "Winlogon", StringComparison.OrdinalIgnoreCase);
-            }
-            finally
-            {
-                System.Runtime.InteropServices.Marshal.FreeHGlobal(buffer);
-            }
-        }
-        finally
-        {
-            NativeMethods.CloseDesktop(desktop);
-        }
     }
 
     /// 前面ウィンドウの IME 状態から、英数・かなを判定する。iPad のキーバーの表示に使う。

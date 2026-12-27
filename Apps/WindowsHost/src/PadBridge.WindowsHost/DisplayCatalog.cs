@@ -7,6 +7,7 @@ public sealed record DisplayInfo(
     uint Id,
     IntPtr Monitor,
     string Name,
+    string DeviceName,
     DisplayRect Bounds,
     DisplayRect WorkArea,
     bool IsMain,
@@ -50,6 +51,7 @@ public static class DisplayCatalog
                 IdFor(devicePath.Length > 0 ? devicePath : info.DeviceName),
                 handle,
                 friendlyName,
+                info.DeviceName,
                 ToRect(info.Monitor),
                 ToRect(info.Work),
                 (info.Flags & NativeMethods.MonitorInfoPrimary) != 0,
@@ -137,8 +139,15 @@ public static class Log
 {
     private static readonly object Gate = new();
     private static string? _path;
+    private static bool _toConsole = true;
+    // サービスとして常駐してもディスクを埋めないよう、大きくなったら 1 世代だけ残して回す
+    private const long MaxLogBytes = 5 * 1024 * 1024;
 
-    public static void SetPath(string? path) => _path = path;
+    public static void SetPath(string? path, bool toConsole = true)
+    {
+        _path = path;
+        _toConsole = toConsole;
+    }
 
     // キー入力と文字入力の内容は残さない
     public static void Write(string message)
@@ -146,11 +155,19 @@ public static class Log
         var line = $"{DateTime.Now:HH:mm:ss.fff} {message}";
         lock (Gate)
         {
-            Console.WriteLine(line);
+            if (_toConsole)
+            {
+                Console.WriteLine(line);
+            }
             if (_path is { } path)
             {
                 try
                 {
+                    var info = new FileInfo(path);
+                    if (info.Exists && info.Length > MaxLogBytes)
+                    {
+                        File.Move(path, path + ".1", overwrite: true);
+                    }
                     File.AppendAllText(path, line + Environment.NewLine);
                 }
                 catch

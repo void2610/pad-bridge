@@ -1,7 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
-using System.Threading.Channels;
+using System.Collections.Concurrent;
 using PadBridge.Windows.Core;
 
 namespace PadBridge.WindowsHost;
@@ -11,7 +11,15 @@ public sealed record HostOptions(
     int Port,
     string HostName,
     HostSettings Settings,
-    InputSafetyOptions? Safety = null);
+    InputSafetyOptions? Safety = null,
+    CaptureBackend Backend = CaptureBackend.GraphicsCapture,
+    DesktopFollower? Desktop = null,
+    TailscaleVerifier? Verifier = null,
+    bool ExactPort = false)
+{
+    /// サービスの実行プロセスとして動いているか。接続元を Tailscale の相手だけに絞る。
+    public bool IsServiceAgent => Verifier is not null;
+}
 
 /// iPad からの接続を受け付け、画面を送って操作を受ける。Mac 版の HostServer と同じ振る舞い。
 public sealed class HostServer : IDisposable
@@ -22,14 +30,16 @@ public sealed class HostServer : IDisposable
     private readonly HostOptions _options;
     private readonly object _gate = new();
     private readonly HashSet<MessageChannel> _pending = [];
-    private readonly Channel<Action> _inputQueue = Channel.CreateUnbounded<Action>();
+    // 名乗る前の接続と、接続元の確かめの同時数に上限を付ける
+    private readonly ConnectionGate _connectionGate = new(maxPending: 8, maxVerifying: 4);
+    private readonly BlockingCollection<(Action Action, bool IsInput)> _inputQueue = new();
     private readonly InputInjector _injector;
     private readonly DisplaySelection _selection = new();
     private readonly System.Threading.Timer _idleTimer;
     private readonly System.Threading.Timer _statsTimer;
     private readonly System.Threading.Timer _displayTimer;
 
-    private TcpListener? _listener;
+    private List<TcpListener> _listeners = [];
     private int? _listeningPort;
     private string? _listenError;
     private IntPtr _powerRequest;
@@ -46,6 +56,9 @@ public sealed class HostServer : IDisposable
     private string? _clientBuildCommit;
     private InputMode? _inputMode;
     private bool _isScreenLocked;
+    private DesktopKind _desktopKind = DesktopKind.Default;
+    private bool _videoSuspendedForLock;
+    private string _listenAddressSignature = "";
     private int _displayRefreshGeneration;
     private int _foregroundGeneration;
     private int _streamerGeneration;
@@ -94,10 +107,21 @@ public sealed class HostServer : IDisposable
     public IReadOnlyList<string> ReachableEndpoints() =>
         ListeningPort is { } port ? ReachableEndpoints(port) : [];
 
-    private IReadOnlyList<string> ReachableEndpoints(int port) =>
-        _options.LoopbackOnly
-            ? [$"127.0.0.1:{port}"]
-            : ReachableAddresses.Endpoints(LocalAddresses.ReadReachable(), port);
+    private IReadOnlyList<string> ReachableEndpoints(int port)
+    {
+        if (_options.LoopbackOnly)
+        {
+            return [$"127.0.0.1:{port}"];
+        }
+        if (_options.IsServiceAgent)
+        {
+            return LocalAddresses.ReadTailscale()
+                .Where(address => address.AddressFamily == AddressFamily.InterNetwork)
+                .Select(address => $"{address}:{port}")
+                .ToList();
+        }
+        return ReachableAddresses.Endpoints(LocalAddresses.ReadReachable(), port);
+    }
 
     /// 実際に待ち受けているポート。待ち受けていない間は null。
     /// Bonjour にはこのポートを登録する (待ち受けに成功してから)。
@@ -115,21 +139,43 @@ public sealed class HostServer : IDisposable
     public HostServer(HostOptions options)
     {
         _options = options;
-        _injector = new InputInjector(action => _inputQueue.Writer.TryWrite(action), options.Safety);
+        _desktopKind = options.Desktop?.Current ?? DesktopKind.Default;
+        _isScreenLocked = _desktopKind == DesktopKind.Blocked;
+        _injector = new InputInjector(action => PostInput(action), options.Safety,
+            options.Desktop is null ? null : () => _desktopKind);
         _idleTimer = new System.Threading.Timer(_ => ReleaseIdleSession(), null, Timeout.Infinite, Timeout.Infinite);
         _statsTimer = new System.Threading.Timer(_ => SendStats(), null, Timeout.Infinite, Timeout.Infinite);
         _displayTimer = new System.Threading.Timer(_ => RefreshDisplays(), null,
             TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
-        _ = InputLoop();
+        // 入力は専用スレッドで送る。入力デスクトップへ付けたスレッドを共有プールへ戻さないため
+        new Thread(InputLoop) { IsBackground = true, Name = "PadBridge.Input" }.Start();
+        if (options.Desktop is { } desktop)
+        {
+            desktop.Changed += OnDesktopChanged;
+        }
         RefreshDisplays(initial: true);
     }
 
-    private async Task InputLoop()
+    private void InputLoop()
     {
-        await foreach (var action in _inputQueue.Reader.ReadAllAsync())
+        foreach (var (action, isInput) in _inputQueue.GetConsumingEnumerable())
         {
             try
             {
+                if (_options.Desktop is { } desktop)
+                {
+                    // 送る直前に今の入力デスクトップへ付け、種類を確かめる。
+                    // ロック画面・サインイン画面へは入力を渡さない
+                    var kind = desktop.AttachCurrentThread();
+                    lock (_gate)
+                    {
+                        _desktopKind = kind;
+                    }
+                    if (isInput && kind == DesktopKind.Blocked)
+                    {
+                        continue;
+                    }
+                }
                 action();
             }
             catch (Exception e)
@@ -139,7 +185,17 @@ public sealed class HostServer : IDisposable
         }
     }
 
-    private void PostInput(Action action) => _inputQueue.Writer.TryWrite(action);
+    private void PostInput(Action action, bool isInput = true)
+    {
+        try
+        {
+            _inputQueue.Add((action, isInput));
+        }
+        catch (InvalidOperationException)
+        {
+            // 終了処理中
+        }
+    }
 
     public void Start()
     {
@@ -150,50 +206,91 @@ public sealed class HostServer : IDisposable
     {
         while (!_stopped)
         {
-            var listener = TryListen();
-            if (listener is null)
+            var listeners = TryListen();
+            if (listeners.Count == 0)
             {
-                // どの候補も開けなかった。理由はトレイに出したまま、少し待って試し直す
+                // 開けなかった。理由は状態に出したまま、少し待って試し直す
                 StateChanged?.Invoke();
                 await Task.Delay(2000);
                 continue;
             }
-            _listener = listener;
+            _listeners = listeners;
             StateChanged?.Invoke();
+            using var generation = new CancellationTokenSource();
+            var acceptTasks = listeners.Select(listener => AcceptLoop(listener, generation.Token)).ToList();
             try
             {
-                while (!_stopped)
+                // Tailscale のアドレスが変わったら待ち受けを作り直す (接続中の相手は切らない)
+                while (!_stopped && acceptTasks.All(task => !task.IsCompleted))
                 {
-                    var client = await listener.AcceptTcpClientAsync();
-                    Accept(client);
+                    await Task.Delay(5000);
+                    if (_options.IsServiceAgent
+                        && AddressSignature(ListenAddresses()) != _listenAddressSignature)
+                    {
+                        Log.Write("Tailscale のアドレスが変わったので待ち受けを作り直します");
+                        break;
+                    }
                 }
-            }
-            catch (Exception e) when (!_stopped)
-            {
-                Log.Write($"待ち受けが止まりました: {e.Message}。2 秒後に作り直します");
-                lock (_gate)
+                var faulted = acceptTasks.FirstOrDefault(task => task.IsFaulted);
+                if (faulted is not null && !_stopped)
                 {
-                    _listeningPort = null;
-                    _listenError = e.Message;
+                    Log.Write($"待ち受けが止まりました: {faulted.Exception?.InnerException?.Message}。作り直します");
+                    lock (_gate)
+                    {
+                        _listeningPort = null;
+                        _listenError = faulted.Exception?.InnerException?.Message;
+                    }
+                    StateChanged?.Invoke();
+                    await Task.Delay(2000);
                 }
-                StateChanged?.Invoke();
-                await Task.Delay(2000);
             }
             finally
             {
-                listener.Stop();
+                generation.Cancel();
+                foreach (var listener in listeners)
+                {
+                    listener.Stop();
+                }
             }
         }
     }
 
+    private async Task AcceptLoop(TcpListener listener, CancellationToken cancellation)
+    {
+        while (!_stopped)
+        {
+            var client = await listener.AcceptTcpClientAsync(cancellation);
+            _ = AcceptAsync(client);
+        }
+    }
+
+    private static string AddressSignature(IEnumerable<IPAddress> addresses) =>
+        string.Join(",", addresses.Select(address => address.ToString()).Order());
+
     /// 候補のポートを決まった順に試し、最初に開けたもので待ち受ける。
     /// 既定のポートが OS に予約されていて開けない PC でも、別のポートでつながるようにする。
-    private TcpListener? TryListen()
+    /// サービスの実行プロセスでは、設定のポートで Tailscale のアドレスだけを待ち受ける。
+    private List<TcpListener> TryListen()
     {
         string? requestedError = null;
-        foreach (var port in ListenPorts.Candidates(_options.Port))
+        var addresses = ListenAddresses();
+        _listenAddressSignature = AddressSignature(addresses);
+        if (addresses.Count == 0)
         {
-            foreach (var address in ListenAddresses())
+            lock (_gate)
+            {
+                _listeningPort = null;
+                _listenError = "Tailscale のアドレスがありません";
+            }
+            return [];
+        }
+        var ports = _options.ExactPort
+            ? [_options.Port]
+            : ListenPorts.Candidates(_options.Port);
+        foreach (var port in ports)
+        {
+            var started = new List<TcpListener>();
+            foreach (var address in addresses)
             {
                 var listener = new TcpListener(address, port);
                 try
@@ -204,13 +301,12 @@ public sealed class HostServer : IDisposable
                         listener.Server.DualMode = true;
                     }
                     listener.Start();
-                    lock (_gate)
+                    started.Add(listener);
+                    if (!_options.IsServiceAgent)
                     {
-                        _listeningPort = port;
-                        _listenError = requestedError;
+                        // 単体起動は 1 つ開ければよい (IPv6 両対応か IPv4)
+                        break;
                     }
-                    Log.Write($"ポート {port} で待ち受けています{(_options.LoopbackOnly ? " (ループバックのみ)" : "")}");
-                    return listener;
                 }
                 catch (SocketException e)
                 {
@@ -222,33 +318,84 @@ public sealed class HostServer : IDisposable
                     Log.Write($"ポート {port} ({address}) を開けませんでした: {e.Message}");
                 }
             }
+            if (started.Count > 0)
+            {
+                lock (_gate)
+                {
+                    _listeningPort = port;
+                    _listenError = requestedError;
+                }
+                Log.Write($"ポート {port} で待ち受けています"
+                    + $"{(_options.LoopbackOnly ? " (ループバックのみ)" : "")}"
+                    + $"{(_options.IsServiceAgent ? " (Tailscale のみ)" : "")}");
+                return started;
+            }
         }
         lock (_gate)
         {
             _listeningPort = null;
             _listenError = requestedError;
         }
-        return null;
+        return [];
     }
 
-    private IEnumerable<IPAddress> ListenAddresses()
+    private List<IPAddress> ListenAddresses()
     {
         if (_options.LoopbackOnly)
         {
-            yield return IPAddress.Loopback;
-            yield break;
+            return [IPAddress.Loopback];
+        }
+        if (_options.IsServiceAgent)
+        {
+            // LAN には開かない。つながった相手が UAC の「はい」を押せるため
+            return LocalAddresses.ReadTailscale();
         }
         // IPv6 が無効な PC では IPv6Any が開けないので、そのときは IPv4 だけで待ち受ける
-        yield return IPAddress.IPv6Any;
-        yield return IPAddress.Any;
+        return [IPAddress.IPv6Any, IPAddress.Any];
     }
 
-    private void Accept(TcpClient client)
+    private async Task AcceptAsync(TcpClient client)
     {
         var address = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
-        if (address is null || !PeerAddressPolicy.IsAllowed(address, LocalAddresses.Read()))
+        if (address is null)
+        {
+            client.Close();
+            return;
+        }
+        if (_options.Verifier is { } verifier)
+        {
+            if (!_connectionGate.TryEnterVerifying())
+            {
+                Log.Write($"確かめ中の接続が多いので断りました: {address}");
+                client.Close();
+                return;
+            }
+            ServicePeerPolicy.Decision decision;
+            try
+            {
+                decision = await verifier.VerifyAsync(address);
+            }
+            finally
+            {
+                _connectionGate.ExitVerifying();
+            }
+            if (!ServicePeerPolicy.IsAllowed(decision) || _stopped)
+            {
+                Log.Write($"接続を断りました: {address} ({decision})");
+                client.Close();
+                return;
+            }
+            Log.Write($"接続を許可しました: {address} ({decision})");
+        }
+        else if (!PeerAddressPolicy.IsAllowed(address, LocalAddresses.Read()))
         {
             Log.Write($"LAN と Tailscale の外からの接続を断りました: {address}");
+            client.Close();
+            return;
+        }
+        if (!_connectionGate.TryEnterPending())
+        {
+            Log.Write($"名乗る前の接続が多いので断りました: {address}");
             client.Close();
             return;
         }
@@ -265,12 +412,23 @@ public sealed class HostServer : IDisposable
         {
             lock (_gate)
             {
-                if (_pending.Remove(channel))
+                if (RemovePending(channel))
                 {
                     channel.Close();
                 }
             }
         });
+    }
+
+    /// 名乗る前の接続の一覧から外す。外せたら上限の数も戻す。_gate の中で呼ぶ。
+    private bool RemovePending(MessageChannel channel)
+    {
+        if (!_pending.Remove(channel))
+        {
+            return false;
+        }
+        _connectionGate.ExitPending();
+        return true;
     }
 
     private void OnReceived(MessageChannel channel, WireMessage wire)
@@ -337,7 +495,11 @@ public sealed class HostServer : IDisposable
             case ControlMessage.MouseMove or ControlMessage.MouseButtonMessage or ControlMessage.Scroll
                 or ControlMessage.Key or ControlMessage.InsertText or ControlMessage.DesktopSwipe
                 or ControlMessage.ShowDock or ControlMessage.ReleaseHeldInput:
-                PostInput(() => _injector.Handle(message));
+                // ロック画面・サインイン画面へは入力を渡さない (入力スレッドでも直前に確かめる)
+                if (_desktopKind != DesktopKind.Blocked)
+                {
+                    PostInput(() => _injector.Handle(message));
+                }
                 break;
             case ControlMessage.RequestKeyFrame:
                 _streamer?.RequestKeyFrame();
@@ -391,7 +553,7 @@ public sealed class HostServer : IDisposable
             }
             CloseSession();
         }
-        _pending.Remove(channel);
+        RemovePending(channel);
         _control = channel;
         _clientName = deviceName;
         _videoFrameRate = PreferredFrameRate.Normal;
@@ -429,14 +591,22 @@ public sealed class HostServer : IDisposable
             return;
         }
         StopVideo();
-        _pending.Remove(channel);
+        RemovePending(channel);
         _video = channel;
         _videoMaxSize = (Math.Max(maxWidth, 2), Math.Max(maxHeight, 2));
         _isVideoQualityReduced = false;
         channel.Send(new ControlMessage.AcknowledgeVideoFrames());
         _control.Send(new ControlMessage.HostStatusMessage(Status()));
         RestartIdleTimer(null);
-        ScheduleStreamer(inherit: null);
+        if (_desktopKind == DesktopKind.Blocked)
+        {
+            // ロック中は映像を始めない。戻ったら ResumeFromLock で始める
+            _videoSuspendedForLock = true;
+        }
+        else
+        {
+            ScheduleStreamer(inherit: null);
+        }
         StateChanged?.Invoke();
     }
 
@@ -469,6 +639,11 @@ public sealed class HostServer : IDisposable
     // キャプチャとエンコーダの作成は時間がかかるので、ロックの外で行う (その間も入力を受ける)
     private void ScheduleStreamer((bool IsAcknowledged, int BitRate, double? RoundTrip)? inherit)
     {
+        if (_desktopKind == DesktopKind.Blocked)
+        {
+            _videoSuspendedForLock = _video is not null;
+            return;
+        }
         var generation = ++_streamerGeneration;
         var old = _streamer;
         _streamer = null;
@@ -571,6 +746,7 @@ public sealed class HostServer : IDisposable
 
     private void StopVideo()
     {
+        _videoSuspendedForLock = false;
         _streamerGeneration++;
         _statsTimer.Change(Timeout.Infinite, Timeout.Infinite);
         var streamer = _streamer;
@@ -602,7 +778,7 @@ public sealed class HostServer : IDisposable
     {
         lock (_gate)
         {
-            _pending.Remove(channel);
+            RemovePending(channel);
             if (channel == _control)
             {
                 Log.Write("iPad との接続が切れました");
@@ -723,18 +899,20 @@ public sealed class HostServer : IDisposable
     {
         _videoRegion = VideoRegion.Full;
         var display = ShownDisplay;
-        PostInput(() =>
+        PostInput(() => _injector.SetDisplay(display), isInput: false);
+        if (movePointer && _desktopKind == DesktopKind.Default)
         {
-            _injector.SetDisplay(display);
-            if (movePointer)
-            {
-                _injector.MoveToDisplayCenter();
-            }
-        });
+            PostInput(() => _injector.MoveToDisplayCenter());
+        }
     }
 
     private void MoveFrontWindow(uint toDisplay)
     {
+        // UAC の確認画面やロック画面のウィンドウは動かさない
+        if (_desktopKind != DesktopKind.Default)
+        {
+            return;
+        }
         // 安全装置: ログだけの確認では SetWindowPos に渡さず、対象プロセスを限る確認では
         // 前面のウィンドウが対象のものでなければ捨てて以後の入力を止める
         if (_options.Safety?.LogOnly == true)
@@ -836,7 +1014,7 @@ public sealed class HostServer : IDisposable
             var update = _selection.UpdateList(list, _options.Settings.PreferredDisplayId);
             if (initial)
             {
-                PostInput(() => _injector.SetDisplay(ShownDisplay));
+                PostInput(() => _injector.SetDisplay(ShownDisplay), isInput: false);
                 return;
             }
             if (signature == previousSignature && !update.NeedsAnnouncement)
@@ -850,7 +1028,7 @@ public sealed class HostServer : IDisposable
             else
             {
                 var shown = ShownDisplay;
-                PostInput(() => _injector.SetDisplay(shown));
+                PostInput(() => _injector.SetDisplay(shown), isInput: false);
             }
             if (update.NeedsAnnouncement && _selection.Announcement is { } announcement)
             {
@@ -892,7 +1070,8 @@ public sealed class HostServer : IDisposable
             }
             lock (_gate)
             {
-                if (_control is null || _video is null || !_selection.HasMultipleDisplays)
+                if (_control is null || _video is null || !_selection.HasMultipleDisplays
+                    || _desktopKind != DesktopKind.Default)
                 {
                     return;
                 }
@@ -920,8 +1099,64 @@ public sealed class HostServer : IDisposable
         });
     }
 
+    /// 入力デスクトップが切り替わった。接続は切らず、映像と入力を追従させる。
+    private void OnDesktopChanged(DesktopKind kind, DesktopTransitionTracker.Action action)
+    {
+        lock (_gate)
+        {
+            _desktopKind = kind;
+            var locked = kind == DesktopKind.Blocked;
+            if (_isScreenLocked != locked)
+            {
+                _isScreenLocked = locked;
+                _control?.Send(new ControlMessage.MacScreenLocked(locked));
+            }
+            switch (action)
+            {
+                case DesktopTransitionTracker.Action.SuspendForLock:
+                    // ロック画面の映像を送らないよう取り込みを止め、押しっぱなしは
+                    // ロック画面へ解放を送らずに忘れる。映像の接続自体は残す
+                    SuspendStreamerForLock();
+                    PostInput(() => _injector.ForgetHeldInput(), isInput: false);
+                    break;
+                case DesktopTransitionTracker.Action.ResumeFromLock:
+                    if (_video is not null && _videoSuspendedForLock)
+                    {
+                        _videoSuspendedForLock = false;
+                        ScheduleStreamer(inherit: null);
+                    }
+                    break;
+                case DesktopTransitionTracker.Action.RecaptureWithKeyFrame:
+                    // Default と UAC の切り替わり。取り込みを作り直し、次をキーフレームにする
+                    _streamer?.NotifyDesktopChanged();
+                    break;
+            }
+            StateChanged?.Invoke();
+        }
+    }
+
+    private void SuspendStreamerForLock()
+    {
+        _streamerGeneration++;
+        _statsTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        var streamer = _streamer;
+        _streamer = null;
+        if (streamer is not null)
+        {
+            _ = Task.Run(streamer.Dispose);
+        }
+        SetSleepPrevention(false);
+        _videoSuspendedForLock = _video is not null;
+    }
+
+    /// 互換用。ロック状態の判定は DesktopFollower が持ち、ここでは通知だけを受ける。
     public void SetScreenLocked(bool isLocked)
     {
+        // DesktopFollower があるときは、そちらの判定が正
+        if (_options.Desktop is not null)
+        {
+            return;
+        }
         lock (_gate)
         {
             if (_isScreenLocked == isLocked)
@@ -929,10 +1164,17 @@ public sealed class HostServer : IDisposable
                 return;
             }
             _isScreenLocked = isLocked;
+            _desktopKind = isLocked ? DesktopKind.Blocked : DesktopKind.Default;
             _control?.Send(new ControlMessage.MacScreenLocked(isLocked));
-            if (!isLocked)
+            if (isLocked)
             {
-                RestartStreamer();
+                SuspendStreamerForLock();
+                PostInput(() => _injector.ForgetHeldInput(), isInput: false);
+            }
+            else if (_video is not null && _videoSuspendedForLock)
+            {
+                _videoSuspendedForLock = false;
+                ScheduleStreamer(inherit: null);
             }
         }
     }
@@ -941,12 +1183,12 @@ public sealed class HostServer : IDisposable
     {
         lock (_gate)
         {
-            if (_inputMode == mode)
+            if (_desktopKind != DesktopKind.Default || _inputMode == mode)
             {
                 return;
             }
             _inputMode = mode;
-            PostInput(() => _injector.KnownImeOpen = mode == InputMode.Kana);
+            PostInput(() => _injector.KnownImeOpen = mode == InputMode.Kana, isInput: false);
             _control?.Send(new ControlMessage.MacInputMode(mode));
         }
     }
@@ -1003,9 +1245,9 @@ public sealed class HostServer : IDisposable
             CloseSession();
             foreach (var channel in _pending.ToList())
             {
+                RemovePending(channel);
                 channel.Close();
             }
-            _pending.Clear();
         }
         SetSleepPrevention(false);
         if (_powerRequest != IntPtr.Zero)
@@ -1013,10 +1255,13 @@ public sealed class HostServer : IDisposable
             NativeMethods.CloseHandle(_powerRequest);
             _powerRequest = IntPtr.Zero;
         }
-        _listener?.Stop();
+        foreach (var listener in _listeners)
+        {
+            listener.Stop();
+        }
         _idleTimer.Dispose();
         _statsTimer.Dispose();
         _displayTimer.Dispose();
-        _inputQueue.Writer.TryComplete();
+        _inputQueue.CompleteAdding();
     }
 }

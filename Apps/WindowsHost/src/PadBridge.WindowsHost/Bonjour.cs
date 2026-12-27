@@ -170,4 +170,31 @@ public static class LocalAddresses
         }
         return ReachableAddresses.Select(candidates);
     }
+    /// この PC の全インターフェースのアドレス。自分のアドレスからの接続を断るために使う。
+    public static List<IPAddress> ReadAll()
+    {
+        var result = new List<IPAddress>();
+        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (adapter.OperationalStatus != OperationalStatus.Up)
+            {
+                continue;
+            }
+            foreach (var unicast in adapter.GetIPProperties().UnicastAddresses)
+            {
+                if (unicast.Address.AddressFamily is AddressFamily.InterNetwork
+                    or AddressFamily.InterNetworkV6)
+                {
+                    result.Add(unicast.Address);
+                }
+            }
+        }
+        return result;
+    }
+
+    /// Tailscale のアドレスだけ。サービスとして動くときはここだけで待ち受ける。
+    public static List<IPAddress> ReadTailscale() =>
+        ReadAll().Where(address => PeerAddressPolicy.IsTailscaleAddress(
+            ServicePeerPolicy.Unmapped(address).GetAddressBytes())).ToList();
+
 }

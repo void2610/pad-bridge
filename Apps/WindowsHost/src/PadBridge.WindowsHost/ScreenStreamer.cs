@@ -11,6 +11,16 @@ using WinRT;
 
 namespace PadBridge.WindowsHost;
 
+/// 画面の取り込み方。
+public enum CaptureBackend
+{
+    /// Windows.Graphics.Capture。単体起動用。カーソルも一緒に写る。
+    GraphicsCapture,
+    /// DXGI Desktop Duplication。SYSTEM の実行プロセス用で、UAC のセキュア
+    /// デスクトップも取り込める。カーソルは自分で合成する。
+    DesktopDuplication,
+}
+
 /// ディスプレイをキャプチャしてエンコードし、映像用の接続へ送る。Mac 版の ScreenStreamer に対応する。
 /// 受信確認 (ACK) が遅れているフレームは、エンコードする前に破棄する。
 public sealed class ScreenStreamer : IDisposable
@@ -19,6 +29,8 @@ public sealed class ScreenStreamer : IDisposable
     private readonly DisplayInfo _display;
     private readonly int _frameRate;
     private readonly Action<bool> _onQualityChange;
+    private readonly CaptureBackend _backend;
+    private readonly Func<DesktopKind>? _attachDesktop;
     private readonly object _gate = new();
     private readonly VideoFlowControl _flow;
     private readonly BitRateController _bitRate;
@@ -35,7 +47,20 @@ public sealed class ScreenStreamer : IDisposable
     private ID3D11VideoContext? _videoContext;
     private ID3D11VideoProcessorEnumerator? _processorEnumerator;
     private ID3D11VideoProcessor? _processor;
+    private (int Width, int Height) _processorSourceSize;
     private ID3D11Texture2D? _lastSource;
+    // DXGI 取り込み用。カーソルを合成した画面と、そのための作業用テクスチャ
+    private ID3D11Texture2D? _composedSource;
+    private ID3D11Texture2D? _cursorStaging;
+    private (int Width, int Height) _cursorStagingSize;
+    private IDXGIOutput1? _duplicationOutput;
+    private Thread? _captureThread;
+    private volatile bool _duplicationNeedsRecreate;
+    private bool _cursorVisible;
+    private int _cursorX;
+    private int _cursorY;
+    private byte[]? _cursorShape;
+    private OutduplPointerShapeInfo _cursorShapeInfo;
     // エンコーダが保持しているテクスチャを上書きしないよう、順に使い回す
     private readonly List<(ID3D11Texture2D Texture, ID3D11VideoProcessorOutputView View)> _nv12Pool = [];
     private int _nv12Index;
@@ -70,13 +95,17 @@ public sealed class ScreenStreamer : IDisposable
 
     public ScreenStreamer(MessageChannel videoChannel, DisplayInfo display, int maxWidth, int maxHeight,
         int frameRate, VideoRegion region, bool isAcknowledged, int? initialBitRate, double? smoothedRoundTrip,
-        Action<bool> onQualityChange)
+        Action<bool> onQualityChange,
+        CaptureBackend backend = CaptureBackend.GraphicsCapture,
+        Func<DesktopKind>? attachDesktop = null)
     {
         _videoChannel = videoChannel;
         _display = display;
         _frameRate = frameRate;
         _region = region;
         _onQualityChange = onQualityChange;
+        _backend = backend;
+        _attachDesktop = attachDesktop;
         _smoothedRoundTrip = smoothedRoundTrip;
         (OutputWidth, OutputHeight) = CaptureSize.Fitting(display.PixelWidth, display.PixelHeight, maxWidth, maxHeight);
         MaximumBitRate = CaptureSize.BitRate(OutputWidth, OutputHeight);
@@ -87,42 +116,299 @@ public sealed class ScreenStreamer : IDisposable
 
     public void Start()
     {
-        D3D11.D3D11CreateDevice(null, DriverType.Hardware,
+        IDXGIAdapter? adapter = null;
+        if (_backend == CaptureBackend.DesktopDuplication)
+        {
+            // 取り込む出力を持つアダプターでデバイスを作る (別の GPU の出力は複製できない)
+            (adapter, _duplicationOutput) = FindDuplicationOutput(_display);
+        }
+        D3D11.D3D11CreateDevice(adapter, DriverType.Hardware,
             DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
             [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0],
             out _device, out _context).CheckError();
+        adapter?.Dispose();
         using (var multithread = _device.QueryInterface<ID3D11Multithread>())
         {
             multithread.SetMultithreadProtected(true);
         }
-        using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
-        CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.NativePointer, out var inspectable);
-        _direct3DDevice = MarshalInspectable<IDirect3DDevice>.FromAbi(inspectable);
 
         _encoder = VideoEncoder.TryCreate(_device, _context, OutputWidth, OutputHeight, _frameRate, _bitRate.Current)
             ?? throw new InvalidOperationException("使えるビデオエンコーダがありません");
         _encoder.Output += OnEncoded;
         _encoder.Failed += exception => Failed?.Invoke(exception);
+        _startedAt = Now();
 
-        var item = CreateCaptureItem(_display.Monitor);
-        _sourceSize = (item.Size.Width, item.Size.Height);
-        _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
-            _direct3DDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, item.Size);
-        _framePool.FrameArrived += OnFrameArrived;
-        _session = _framePool.CreateCaptureSession(item);
-        _session.IsCursorCaptureEnabled = true;
+        if (_backend == CaptureBackend.DesktopDuplication)
+        {
+            _sourceSize = (_display.PixelWidth, _display.PixelHeight);
+            StartDuplicationThread();
+        }
+        else
+        {
+            using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
+            CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.NativePointer, out var inspectable);
+            _direct3DDevice = MarshalInspectable<IDirect3DDevice>.FromAbi(inspectable);
+            var item = CreateCaptureItem(_display.Monitor);
+            _sourceSize = (item.Size.Width, item.Size.Height);
+            _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
+                _direct3DDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, item.Size);
+            _framePool.FrameArrived += OnFrameArrived;
+            _session = _framePool.CreateCaptureSession(item);
+            _session.IsCursorCaptureEnabled = true;
+            try
+            {
+                // キャプチャ中の黄色い枠を出さない (Windows 11)
+                _session.IsBorderRequired = false;
+            }
+            catch
+            {
+                // 古い Windows では枠が出る
+            }
+            _session.StartCapture();
+        }
+        Log.Write($"映像を開始しました: {_display.Name} {_display.PixelWidth}x{_display.PixelHeight} -> {OutputWidth}x{OutputHeight} ({_encoder.Name}、{_backend})");
+    }
+
+    /// デスクトップが切り替わった。取り込みを作り直し、次をキーフレームにする。
+    /// 接続と映像のチャネルは切らない。
+    public void NotifyDesktopChanged()
+    {
+        _duplicationNeedsRecreate = true;
+        lock (_gate)
+        {
+            _keyFrameRequested = true;
+            _refresh.Requested(Now());
+            ScheduleRefresh();
+        }
+    }
+
+    private static (IDXGIAdapter Adapter, IDXGIOutput1 Output) FindDuplicationOutput(DisplayInfo display)
+    {
+        using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+        IDXGIOutput1? byBounds = null;
+        IDXGIAdapter? byBoundsAdapter = null;
+        for (uint adapterIndex = 0;
+             factory.EnumAdapters1(adapterIndex, out var adapter).Success;
+             adapterIndex++)
+        {
+            for (uint outputIndex = 0;
+                 adapter.EnumOutputs(outputIndex, out var output).Success;
+                 outputIndex++)
+            {
+                var description = output.Description;
+                var output1 = output.QueryInterface<IDXGIOutput1>();
+                output.Dispose();
+                if (!description.AttachedToDesktop)
+                {
+                    output1.Dispose();
+                    continue;
+                }
+                if (string.Equals(description.DeviceName, display.DeviceName,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    byBounds?.Dispose();
+                    byBoundsAdapter?.Dispose();
+                    return (adapter, output1);
+                }
+                var bounds = description.DesktopCoordinates;
+                if (byBounds is null
+                    && bounds.Left == display.Bounds.X && bounds.Top == display.Bounds.Y
+                    && bounds.Right - bounds.Left == display.PixelWidth
+                    && bounds.Bottom - bounds.Top == display.PixelHeight)
+                {
+                    byBounds = output1;
+                    // アダプターは後で使うので、複製して保持する
+                    byBoundsAdapter = adapter.QueryInterface<IDXGIAdapter>();
+                }
+                else
+                {
+                    output1.Dispose();
+                }
+            }
+            adapter.Dispose();
+        }
+        if (byBounds is not null && byBoundsAdapter is not null)
+        {
+            return (byBoundsAdapter, byBounds);
+        }
+        throw new InvalidOperationException($"DXGI の出力が見つかりません: {display.DeviceName}");
+    }
+
+    private void StartDuplicationThread()
+    {
+        using var ready = new ManualResetEventSlim(false);
+        Exception? startError = null;
+        _captureThread = new Thread(() => DuplicationLoop(ready, error => startError = error))
+        {
+            IsBackground = true,
+            Name = "PadBridge.DuplicationCapture",
+        };
+        _captureThread.Start();
+        if (!ready.Wait(TimeSpan.FromSeconds(10)))
+        {
+            throw new InvalidOperationException("DXGI の取り込みを開始できませんでした (時間切れ)");
+        }
+        if (startError is not null)
+        {
+            throw startError;
+        }
+    }
+
+    // DXGI_ERROR_WAIT_TIMEOUT / DXGI_ERROR_ACCESS_LOST
+    private const int DxgiWaitTimeout = unchecked((int)0x887A0027);
+    private const int DxgiAccessLost = unchecked((int)0x887A0026);
+
+    private void DuplicationLoop(ManualResetEventSlim ready, Action<Exception> reportStartError)
+    {
+        IDXGIOutputDuplication? duplication = null;
+        var first = true;
         try
         {
-            // キャプチャ中の黄色い枠を出さない (Windows 11)
-            _session.IsBorderRequired = false;
+            while (!_disposed)
+            {
+                if (duplication is null || _duplicationNeedsRecreate)
+                {
+                    duplication?.Dispose();
+                    duplication = null;
+                    _duplicationNeedsRecreate = false;
+                    // 今の入力デスクトップに付けてから複製する。ロック中は作らない
+                    var kind = _attachDesktop?.Invoke() ?? DesktopKind.Default;
+                    if (kind == DesktopKind.Blocked)
+                    {
+                        if (first)
+                        {
+                            reportStartError(new InvalidOperationException(
+                                "ロック中またはサインイン画面なので取り込みを開始しません"));
+                            ready.Set();
+                            first = false;
+                        }
+                        Thread.Sleep(200);
+                        continue;
+                    }
+                    try
+                    {
+                        duplication = _duplicationOutput!.DuplicateOutput(_device!);
+                        var description = duplication.Description;
+                        if ((int)description.Rotation is not (0 or 1)) // Unspecified / Identity 以外
+                        {
+                            throw new InvalidOperationException(
+                                $"回転したディスプレイの DXGI 取り込みには対応していません ({description.Rotation})");
+                        }
+                        lock (_gate)
+                        {
+                            _keyFrameRequested = true;
+                        }
+                        if (first)
+                        {
+                            ready.Set();
+                            first = false;
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        if (first)
+                        {
+                            reportStartError(e);
+                            ready.Set();
+                            first = false;
+                            return;
+                        }
+                        // デスクトップの切り替わり直後は失敗することがある。間隔を空けて作り直す
+                        Log.Write($"DXGI の取り込みを作り直せませんでした: {e.Message}。再試行します");
+                        Thread.Sleep(300);
+                        continue;
+                    }
+                }
+                var result = duplication.AcquireNextFrame(100, out var frameInfo, out var resource);
+                if (result.Code == DxgiWaitTimeout)
+                {
+                    continue;
+                }
+                if (!result.Success || resource is null)
+                {
+                    if (result.Code != DxgiAccessLost)
+                    {
+                        Log.Write($"DXGI のフレーム取得に失敗しました (0x{result.Code:X8})。作り直します");
+                    }
+                    // デスクトップの切り替わり (UAC の出入り) では ACCESS_LOST になる
+                    duplication.Dispose();
+                    duplication = null;
+                    continue;
+                }
+                try
+                {
+                    // 送る直前にデスクトップを確かめる。ロック画面の映像は送らない
+                    var kind = _attachDesktop?.Invoke() ?? DesktopKind.Default;
+                    if (kind == DesktopKind.Blocked)
+                    {
+                        continue;
+                    }
+                    using var texture = resource.QueryInterface<ID3D11Texture2D>();
+                    lock (_gate)
+                    {
+                        if (_disposed)
+                        {
+                            return;
+                        }
+                        UpdateCursor(duplication, frameInfo);
+                        OnCapturedTexture(texture);
+                    }
+                }
+                finally
+                {
+                    resource.Dispose();
+                    duplication.ReleaseFrame();
+                }
+            }
         }
-        catch
+        catch (Exception e)
         {
-            // 古い Windows では枠が出る
+            if (first)
+            {
+                reportStartError(e);
+                ready.Set();
+            }
+            else if (!_disposed)
+            {
+                Failed?.Invoke(e);
+            }
         }
-        _session.StartCapture();
-        _startedAt = Now();
-        Log.Write($"映像を開始しました: {_display.Name} {_display.PixelWidth}x{_display.PixelHeight} -> {OutputWidth}x{OutputHeight} ({_encoder.Name})");
+        finally
+        {
+            duplication?.Dispose();
+        }
+    }
+
+    /// カーソルの位置と形を覚える。形は変わったときだけ届く。
+    private void UpdateCursor(IDXGIOutputDuplication duplication, OutduplFrameInfo frameInfo)
+    {
+        if (frameInfo.LastMouseUpdateTime != 0)
+        {
+            _cursorVisible = frameInfo.PointerPosition.Visible;
+            _cursorX = frameInfo.PointerPosition.Position.X;
+            _cursorY = frameInfo.PointerPosition.Position.Y;
+        }
+        if (frameInfo.PointerShapeBufferSize == 0)
+        {
+            return;
+        }
+        var buffer = new byte[frameInfo.PointerShapeBufferSize];
+        var handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+        try
+        {
+            var result = duplication.GetFramePointerShape(
+                frameInfo.PointerShapeBufferSize, handle.AddrOfPinnedObject(),
+                out var required, out var shapeInfo);
+            if (result.Success && required <= buffer.Length)
+            {
+                _cursorShape = buffer;
+                _cursorShapeInfo = shapeInfo;
+            }
+        }
+        finally
+        {
+            handle.Free();
+        }
     }
 
     private static GraphicsCaptureItem CreateCaptureItem(IntPtr monitor)
@@ -160,31 +446,43 @@ public sealed class ScreenStreamer : IDisposable
                 {
                     return;
                 }
-                _capturedCount++;
                 var access = frame.Surface.As<IDirect3DDxgiInterfaceAccess>();
                 var iid = typeof(ID3D11Texture2D).GUID;
                 using var texture = new ID3D11Texture2D(access.GetInterface(in iid));
-                var description = texture.Description;
-                _sourceSize = ((int)description.Width, (int)description.Height);
-                EnsureLastSource();
-                _context!.CopyResource(_lastSource, texture);
-                var time = Now();
-                _lastCaptureAt = time;
-                // フレームレートを超えた分は送らない
-                if (time - _lastEncodedAt < 1.0 / _frameRate - 0.002 && !_keyFrameRequested)
-                {
-                    _rateSkippedCount++;
-                    _refresh.Captured(isSent: false, time);
-                    ScheduleRefresh();
-                    return;
-                }
-                EncodeCurrent(time, isRefresh: false);
+                OnCapturedTexture(texture);
             }
         }
         catch (Exception e)
         {
             Failed?.Invoke(e);
         }
+    }
+
+    /// 取り込んだ 1 枚を控え、レート制限を通ればエンコードする。_gate の中で呼ぶ。
+    private void OnCapturedTexture(ID3D11Texture2D texture)
+    {
+        _capturedCount++;
+        var description = texture.Description;
+        if (description.Format != Format.B8G8R8A8_UNorm)
+        {
+            // HDR などで形式が違う画面は、今の変換では扱えない
+            throw new InvalidOperationException(
+                $"取り込んだ画面の形式に対応していません ({description.Format})");
+        }
+        _sourceSize = ((int)description.Width, (int)description.Height);
+        EnsureLastSource();
+        _context!.CopyResource(_lastSource, texture);
+        var time = Now();
+        _lastCaptureAt = time;
+        // フレームレートを超えた分は送らない
+        if (time - _lastEncodedAt < 1.0 / _frameRate - 0.002 && !_keyFrameRequested)
+        {
+            _rateSkippedCount++;
+            _refresh.Captured(isSent: false, time);
+            ScheduleRefresh();
+            return;
+        }
+        EncodeCurrent(time, isRefresh: false);
     }
 
     private void EnsureLastSource()
@@ -273,12 +571,202 @@ public sealed class ScreenStreamer : IDisposable
         return result;
     }
 
+
+    /// DXGI 取り込みではカーソルが写らないので、最後の画面にカーソルを合成したものを返す。
+    /// 合成はカーソルの矩形だけを CPU で行い、色の反転 (XOR) もそのまま再現する。
+    private ID3D11Texture2D ComposeCursor()
+    {
+        if (_composedSource is null
+            || _composedSource.Description.Width != _sourceSize.Width
+            || _composedSource.Description.Height != _sourceSize.Height)
+        {
+            _composedSource?.Dispose();
+            _composedSource = _device!.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)_sourceSize.Width,
+                Height = (uint)_sourceSize.Height,
+                MipLevels = 1,
+                ArraySize = 1,
+                Format = Format.B8G8R8A8_UNorm,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+            });
+        }
+        _context!.CopyResource(_composedSource, _lastSource);
+        if (!_cursorVisible || _cursorShape is null)
+        {
+            return _composedSource;
+        }
+        var shapeWidth = (int)_cursorShapeInfo.Width;
+        var shapeHeight = (PointerShapeType)_cursorShapeInfo.Type == PointerShapeType.Monochrome
+            ? (int)_cursorShapeInfo.Height / 2
+            : (int)_cursorShapeInfo.Height;
+        if (shapeWidth <= 0 || shapeHeight <= 0 || shapeWidth > 512 || shapeHeight > 512)
+        {
+            return _composedSource;
+        }
+        var left = Math.Max(_cursorX, 0);
+        var top = Math.Max(_cursorY, 0);
+        var right = Math.Min(_cursorX + shapeWidth, _sourceSize.Width);
+        var bottom = Math.Min(_cursorY + shapeHeight, _sourceSize.Height);
+        if (right <= left || bottom <= top)
+        {
+            return _composedSource;
+        }
+        EnsureCursorStaging(shapeWidth, shapeHeight);
+        var box = new Vortice.Mathematics.Box(left, top, 0, right, bottom, 1);
+        _context.CopySubresourceRegion(_cursorStaging!, 0, 0, 0, 0, _composedSource, 0, box);
+        var mapped = _context.Map(_cursorStaging!, 0, MapMode.ReadWrite, Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            BlendCursor(mapped, left - _cursorX, top - _cursorY, right - left, bottom - top);
+        }
+        finally
+        {
+            _context.Unmap(_cursorStaging!, 0);
+        }
+        var stagingBox = new Vortice.Mathematics.Box(0, 0, 0, right - left, bottom - top, 1);
+        _context.CopySubresourceRegion(_composedSource, 0, (uint)left, (uint)top, 0,
+            _cursorStaging!, 0, stagingBox);
+        return _composedSource;
+    }
+
+    private void EnsureCursorStaging(int width, int height)
+    {
+        if (_cursorStaging is not null && _cursorStagingSize.Width >= width
+            && _cursorStagingSize.Height >= height)
+        {
+            return;
+        }
+        _cursorStaging?.Dispose();
+        _cursorStagingSize = (Math.Max(width, 64), Math.Max(height, 64));
+        _cursorStaging = _device!.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)_cursorStagingSize.Width,
+            Height = (uint)_cursorStagingSize.Height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Staging,
+            BindFlags = BindFlags.None,
+            CPUAccessFlags = CpuAccessFlags.Read | CpuAccessFlags.Write,
+        });
+    }
+
+    /// 作業用テクスチャの左上 (width x height) にカーソルを重ねる。
+    /// offsetX/offsetY は、カーソルが画面の端で切り取られた分。
+    private unsafe void BlendCursor(MappedSubresource mapped, int offsetX, int offsetY,
+        int width, int height)
+    {
+        var shape = _cursorShape!;
+        var pitch = (int)_cursorShapeInfo.Pitch;
+        for (var y = 0; y < height; y++)
+        {
+            var row = (byte*)mapped.DataPointer + y * mapped.RowPitch;
+            var shapeY = y + offsetY;
+            for (var x = 0; x < width; x++)
+            {
+                var shapeX = x + offsetX;
+                var pixel = row + x * 4;
+                switch ((PointerShapeType)_cursorShapeInfo.Type)
+                {
+                    case PointerShapeType.Color:
+                    {
+                        var source = shapeY * pitch + shapeX * 4;
+                        if (source + 3 >= shape.Length)
+                        {
+                            break;
+                        }
+                        var alpha = shape[source + 3];
+                        if (alpha == 255)
+                        {
+                            pixel[0] = shape[source];
+                            pixel[1] = shape[source + 1];
+                            pixel[2] = shape[source + 2];
+                        }
+                        else if (alpha != 0)
+                        {
+                            for (var channel = 0; channel < 3; channel++)
+                            {
+                                pixel[channel] = (byte)(
+                                    (shape[source + channel] * alpha
+                                     + pixel[channel] * (255 - alpha)) / 255);
+                            }
+                        }
+                        break;
+                    }
+                    case PointerShapeType.MaskedColor:
+                    {
+                        var source = shapeY * pitch + shapeX * 4;
+                        if (source + 3 >= shape.Length)
+                        {
+                            break;
+                        }
+                        if (shape[source + 3] == 0)
+                        {
+                            pixel[0] = shape[source];
+                            pixel[1] = shape[source + 1];
+                            pixel[2] = shape[source + 2];
+                        }
+                        else
+                        {
+                            // アルファが 0xFF の画素は背景と XOR する決まり
+                            pixel[0] ^= shape[source];
+                            pixel[1] ^= shape[source + 1];
+                            pixel[2] ^= shape[source + 2];
+                        }
+                        break;
+                    }
+                    case PointerShapeType.Monochrome:
+                    {
+                        var byteIndex = shapeX / 8;
+                        var bit = 7 - shapeX % 8;
+                        var andIndex = shapeY * pitch + byteIndex;
+                        var xorIndex = (shapeY + (int)_cursorShapeInfo.Height / 2) * pitch + byteIndex;
+                        if (xorIndex >= shape.Length)
+                        {
+                            break;
+                        }
+                        var andBit = (shape[andIndex] >> bit) & 1;
+                        var xorBit = (shape[xorIndex] >> bit) & 1;
+                        if (andBit == 0)
+                        {
+                            var value = xorBit == 0 ? (byte)0 : (byte)255;
+                            pixel[0] = value;
+                            pixel[1] = value;
+                            pixel[2] = value;
+                        }
+                        else if (xorBit != 0)
+                        {
+                            pixel[0] = (byte)~pixel[0];
+                            pixel[1] = (byte)~pixel[1];
+                            pixel[2] = (byte)~pixel[2];
+                        }
+                        break;
+                    }
+                }
+                pixel[3] = 255;
+            }
+        }
+    }
+
     private void ConvertToNv12()
     {
         _videoDevice ??= _device!.QueryInterface<ID3D11VideoDevice>();
         _videoContext ??= _context!.QueryInterface<ID3D11VideoContext>();
+        if (_processor is not null && _processorSourceSize != _sourceSize)
+        {
+            // 画面の大きさが変わったら作り直す (NV12 のプールは出力サイズのまま使える)
+            _processor.Dispose();
+            _processor = null;
+            _processorEnumerator?.Dispose();
+            _processorEnumerator = null;
+        }
         if (_processor is null)
         {
+            _processorSourceSize = _sourceSize;
             var content = new VideoProcessorContentDescription
             {
                 InputFrameFormat = VideoFrameFormat.Progressive,
@@ -292,7 +780,7 @@ public sealed class ScreenStreamer : IDisposable
             };
             _processorEnumerator = _videoDevice.CreateVideoProcessorEnumerator(content);
             _processor = _videoDevice.CreateVideoProcessor(_processorEnumerator, 0);
-            for (var i = 0; i < 4; i++)
+            for (var i = _nv12Pool.Count; i < 4; i++)
             {
                 var poolTexture = _device!.CreateTexture2D(new Texture2DDescription
                 {
@@ -328,7 +816,10 @@ public sealed class ScreenStreamer : IDisposable
                 // 既定の色空間で続ける
             }
         }
-        using var inputView = _videoDevice.CreateVideoProcessorInputView(_lastSource!, _processorEnumerator!,
+        var source = _backend == CaptureBackend.DesktopDuplication
+            ? ComposeCursor()
+            : _lastSource!;
+        using var inputView = _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
             new VideoProcessorInputViewDescription
             {
                 FourCC = 0,
@@ -487,6 +978,8 @@ public sealed class ScreenStreamer : IDisposable
             _disposed = true;
         }
         _refreshTimer.Dispose();
+        // 取り込みスレッドが止まってから、使っているものを解放する
+        _captureThread?.Join(TimeSpan.FromSeconds(2));
         try
         {
             _session?.Dispose();
@@ -508,6 +1001,9 @@ public sealed class ScreenStreamer : IDisposable
         _videoContext?.Dispose();
         _videoDevice?.Dispose();
         _lastSource?.Dispose();
+        _composedSource?.Dispose();
+        _cursorStaging?.Dispose();
+        _duplicationOutput?.Dispose();
         _direct3DDevice = null;
         _context?.Dispose();
         _device?.Dispose();

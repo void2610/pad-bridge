@@ -55,7 +55,13 @@ public sealed class MessageChannel : IDisposable
         {
             return;
         }
-        Interlocked.Increment(ref _pendingSendCount);
+        if (Interlocked.Increment(ref _pendingSendCount) > 64)
+        {
+            // 送れないまま溜まり続ける接続は閉じる (メモリを際限なく使わないため)
+            Interlocked.Decrement(ref _pendingSendCount);
+            Close();
+            return;
+        }
         if (!_outgoing.Writer.TryWrite(Wire.EncodeFramed(message)))
         {
             Interlocked.Decrement(ref _pendingSendCount);
@@ -96,9 +102,10 @@ public sealed class MessageChannel : IDisposable
                 await ReadExactly(header);
                 var kind = BinaryPrimitives.ReadUInt32BigEndian(header);
                 var length = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4));
-                if (length > Wire.MaxPayloadLength)
+                // 種類ごとに必要な分だけ受ける。SYSTEM で動くときも際限なく確保しない
+                if (length > Wire.MaxInboundPayloadLength(kind))
                 {
-                    Log.Write($"大きすぎるメッセージを受けたので接続を閉じます ({length} バイト)");
+                    Log.Write($"大きすぎるメッセージを受けたので接続を閉じます (種類 {kind}、{length} バイト)");
                     break;
                 }
                 var payload = new byte[length];
