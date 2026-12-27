@@ -6,15 +6,26 @@
   配る exe (自己完結の単一ファイル) を Program Files の下へ置き、管理者だけが書ける
   権限にして、自動開始のサービス PadBridgeHost を登録して開始する。
   今までの単体起動の Host が動いていれば止め、ポートを引き継ぐ。
-  途中で失敗したら、入れたものを戻して元の Host を起動し直す。
+  実行プロセスが時間内に Tailscale のアドレスで待ち受けなければ失敗とし、
+  入れたものを戻して、元の Host をサインイン中のセッションの普通の権限で
+  起動し直す (PID・セッション・整合性レベル・待ち受けまで確かめる)。
+  更新に失敗したときは、前の版のサービスが待ち受けるまで確かめる。
+
+  -SideBySide を付けると、元の Host を止めずに横に入れる。ポートは元の Host と
+  別のものを使い (既定 29611)、ファイアウォールの規則は足さない。
+  確認が終わったら uninstall-service.ps1 で外せる。
 
   ファイアウォールの規則は -AddFirewallRule を明示したときだけ足す
   (受信・プライベート ネットワークだけ。既存の規則の範囲は広げない)。
   サービスは Tailscale のアドレスだけで待ち受け、接続元は tailscaled へ問い合わせて
   同じ利用者の iOS 端末か、-AllowedStableId で足した端末だけを通す。
+  LegacyHost.ps1 が同じフォルダにあることが必要。
 
 .EXAMPLE
   .\install-service.ps1 -ExePath .\publish\PadBridge.WindowsHost.exe -AddFirewallRule
+
+.EXAMPLE
+  .\install-service.ps1 -ExePath .\publish\PadBridge.WindowsHost.exe -SideBySide -Port 29611
 #>
 [CmdletBinding()]
 param(
@@ -26,10 +37,12 @@ param(
     [string[]]$AllowedStableId = @(),
     [string]$TailscalePath = (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'),
     [string]$LegacyExePath = (Join-Path $env:LOCALAPPDATA 'Programs\PadBridge\PadBridge.WindowsHost.exe'),
-    [switch]$AddFirewallRule
+    [switch]$AddFirewallRule,
+    [switch]$SideBySide
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'LegacyHost.ps1')
 $ServiceName = 'PadBridgeHost'
 $FirewallRuleName = 'PadBridge Windows Host (Service)'
 $InstalledExe = Join-Path $InstallDir 'PadBridge.WindowsHost.exe'
@@ -87,6 +100,11 @@ function Get-LegacyHost {
         Where-Object { $_.ExecutablePath -eq $LegacyExePath })
 }
 
+function Get-AgentProcesses {
+    return @(Get-CimInstance Win32_Process -Filter "Name = 'PadBridge.WindowsHost.exe'" |
+        Where-Object { $_.ExecutablePath -eq $InstalledExe -and $_.CommandLine -like '*--agent*' })
+}
+
 function Wait-PortFree {
     param([int]$PortToWait, [int]$TimeoutSeconds = 10)
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -101,6 +119,59 @@ function Wait-PortFree {
     return $false
 }
 
+# 実行プロセスが Tailscale のアドレスだけで待ち受けるまで待つ。
+# 時間内に待ち受けなければ例外を投げ、呼び出し側が元に戻す
+function Wait-AgentListening {
+    param([int]$PortToWait, [int]$TimeoutSeconds = 60)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $agentSeen = $false
+    while ((Get-Date) -lt $deadline) {
+        $agents = Get-AgentProcesses
+        if ($agents.Count -gt 0) {
+            $agentSeen = $true
+            $connections = @(Get-NetTCPConnection -LocalPort $PortToWait -State Listen `
+                -ErrorAction SilentlyContinue |
+                Where-Object { $agents.ProcessId -contains $_.OwningProcess })
+            $outside = @($connections | Where-Object {
+                -not (Test-TailscaleAddress -Address $_.LocalAddress) })
+            if ($outside.Count -gt 0) {
+                throw ("実行プロセスが Tailscale 以外のアドレスでも待ち受けています" +
+                    " (ポート $PortToWait)。安全のため失敗として元に戻します")
+            }
+            if ($connections.Count -gt 0) {
+                $agent = $agents | Where-Object {
+                    $connections.OwningProcess -contains $_.ProcessId } | Select-Object -First 1
+                return [pscustomobject]@{
+                    ProcessId = $agent.ProcessId
+                    SessionId = $agent.SessionId
+                    Addresses = @($connections | ForEach-Object { $_.LocalAddress })
+                }
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+    if (-not $agentSeen) {
+        throw '実行プロセスが起動しませんでした。logs\service.log と logs\agent.log を見てください'
+    }
+    throw ("実行プロセスが $TimeoutSeconds 秒以内に Tailscale のアドレスの" +
+        "ポート $PortToWait で待ち受けませんでした。logs\agent.log を見てください")
+}
+
+function Stop-PadBridgeService {
+    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+        try {
+            (Get-Service -Name $ServiceName).WaitForStatus('Stopped', '00:00:30')
+        } catch {
+            Write-Warning 'サービスが止まるのを待てませんでした'
+        }
+    }
+    # 実行プロセスが残っていたら止める (サービスの停止で一緒に止まるはず)
+    foreach ($agent in Get-AgentProcesses) {
+        Stop-Process -Id $agent.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # ---- 事前の確認 (何も止める前に全部確かめる) ----
 if (-not (Test-Administrator)) {
     throw '管理者の PowerShell で実行してください'
@@ -111,13 +182,13 @@ if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $TailscalePath -PathType Leaf)) {
     throw "tailscale.exe が見つかりません: $TailscalePath (サービスは Tailscale の相手だけを通します)"
 }
+if ($SideBySide -and $AddFirewallRule) {
+    throw '-SideBySide ではファイアウォールの規則を足しません。-AddFirewallRule を外してください'
+}
 $programFiles = [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\') + '\'
 if (-not [IO.Path]::GetFullPath($InstallDir).StartsWith($programFiles,
         [StringComparison]::OrdinalIgnoreCase)) {
     throw "InstallDir は Program Files の下にしてください: $InstallDir"
-}
-if ($Port -lt 1024 -or $Port -gt 65535) {
-    throw "Port が範囲外です: $Port"
 }
 foreach ($id in $AllowedStableId) {
     if ($id -match '\s' -or $id.Length -eq 0 -or $id.Length -gt 128) {
@@ -131,14 +202,29 @@ if ($installDirExisted -and -not $markerExisted -and
     throw "InstallDir に別のものがあるので止めます: $InstallDir"
 }
 $serviceExisted = $null -ne (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)
+$existingMarker = $null
+if ($markerExisted) {
+    $existingMarker = Get-Content -LiteralPath $MarkerPath -Raw | ConvertFrom-Json
+}
 
 # 既存の設定は、明示されなかった項目を引き継ぐ
 $existingConfig = $null
 if (Test-Path -LiteralPath $ConfigPath) {
     $existingConfig = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
 }
-if (-not $PSBoundParameters.ContainsKey('Port') -and $existingConfig -and $existingConfig.port) {
-    $Port = [int]$existingConfig.port
+$previousPort = $null
+if ($existingConfig -and $existingConfig.port) {
+    $previousPort = [int]$existingConfig.port
+}
+if (-not $PSBoundParameters.ContainsKey('Port')) {
+    if ($SideBySide -and -not $serviceExisted) {
+        $Port = 29611
+    } elseif ($previousPort) {
+        $Port = $previousPort
+    }
+}
+if ($Port -lt 1024 -or $Port -gt 65535) {
+    throw "Port が範囲外です: $Port"
 }
 if (-not $HostName) {
     if ($existingConfig -and $existingConfig.hostName) {
@@ -151,15 +237,63 @@ if ($AllowedStableId.Count -eq 0 -and $existingConfig -and $existingConfig.allow
     $AllowedStableId = @($existingConfig.allowedStableIds)
 }
 
+# Tailscale のアドレスが無ければ実行プロセスは待ち受けられない。
+# 元の Host を止める前に止まる
+if ((Get-TailscaleAddresses).Count -eq 0) {
+    throw 'Tailscale のアドレスがありません。Tailscale が動いているか確かめてから実行してください'
+}
+
 $legacyProcesses = Get-LegacyHost
 $legacyWasRunning = $legacyProcesses.Count -gt 0
 $legacyPort = $Port
+$legacyArguments = $null
 if ($legacyWasRunning) {
     $legacyListen = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
         Where-Object { $legacyProcesses.ProcessId -contains $_.OwningProcess } |
         Select-Object -First 1
     if ($legacyListen) {
         $legacyPort = $legacyListen.LocalPort
+    }
+    # 今の起動の引数を引き継ぐ (戻すときに同じ形で起動する)
+    $commandLine = $legacyProcesses[0].CommandLine
+    if ($commandLine) {
+        $quoted = '"' + $LegacyExePath + '"'
+        if ($commandLine.StartsWith($quoted, [StringComparison]::OrdinalIgnoreCase)) {
+            $legacyArguments = $commandLine.Substring($quoted.Length).Trim()
+        } elseif ($commandLine.StartsWith($LegacyExePath, [StringComparison]::OrdinalIgnoreCase)) {
+            $legacyArguments = $commandLine.Substring($LegacyExePath.Length).Trim()
+        }
+    }
+    if (-not $legacyArguments) {
+        $legacyArguments = "--port $legacyPort"
+    }
+} elseif ($existingMarker -and $existingMarker.legacyArguments) {
+    $legacyArguments = $existingMarker.legacyArguments
+    if ($existingMarker.legacyPort) {
+        $legacyPort = [int]$existingMarker.legacyPort
+    }
+}
+
+if ($SideBySide) {
+    if ($legacyWasRunning -and $Port -eq $legacyPort) {
+        throw "-SideBySide では元の Host (ポート $legacyPort) と別の -Port を指定してください"
+    }
+    $inUse = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    if ($inUse -and -not $serviceExisted) {
+        throw "ポート $Port はすでに使われています。別の -Port を指定してください"
+    }
+} else {
+    # ポートを使っているのが元の Host と今の実行プロセス以外なら、止める前に止まる
+    $knownPids = @($legacyProcesses.ProcessId) + @((Get-AgentProcesses).ProcessId)
+    $others = @(Get-NetTCPConnection -LocalPort $Port -State Listen `
+        -ErrorAction SilentlyContinue |
+        Where-Object { $knownPids -notcontains $_.OwningProcess })
+    if ($others.Count -gt 0) {
+        throw "ポート $Port は別のプロセス (PID $($others[0].OwningProcess)) が使っています"
+    }
+    if ($legacyWasRunning) {
+        # 戻し方が使えるかを、元の Host を止める前に確かめる
+        $null = Test-LegacyHostRestart -ExePath $LegacyExePath
     }
 }
 
@@ -182,8 +316,10 @@ try {
     }
 
     if ($serviceExisted) {
-        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-        (Get-Service -Name $ServiceName).WaitForStatus('Stopped', '00:00:30')
+        Stop-PadBridgeService
+        if (-not (Wait-PortFree -PortToWait $Port)) {
+            throw "ポート $Port が空きませんでした"
+        }
     }
     if ((Test-Path -LiteralPath $InstalledExe) -or (Test-Path -LiteralPath $ConfigPath)) {
         if (-not (Test-Path -LiteralPath $BackupDir)) {
@@ -210,8 +346,8 @@ try {
     })
     Set-AdminOnlyAcl -Path $ConfigPath
 
-    # ---- 今までの Host を止めてポートを引き継ぐ ----
-    if ($legacyWasRunning) {
+    # ---- 今までの Host を止めてポートを引き継ぐ (横に入れるときは止めない) ----
+    if ($legacyWasRunning -and -not $SideBySide) {
         foreach ($process in $legacyProcesses) {
             Stop-Process -Id $process.ProcessId -Force
         }
@@ -260,57 +396,51 @@ try {
             "TMP=$(Join-Path $InstallDir 'temp')"
         ) | Out-Null
 
+    # ---- 開始して、Tailscale のアドレスで待ち受けるまで確かめる ----
+    Start-Service -Name $ServiceName
+    (Get-Service -Name $ServiceName).WaitForStatus('Running', '00:00:30')
+    $agent = Wait-AgentListening -PortToWait $Port -TimeoutSeconds 60
+
+    # 待ち受けを確かめてから印を書く (失敗したときは前の印のまま)
+    $markerFirewallAdded = $firewallAdded -or
+        ($existingMarker -and $existingMarker.firewallAdded)
     Write-JsonFile -Path $MarkerPath -Value ([ordered]@{
-        installDir      = $InstallDir
-        port            = $Port
-        firewallAdded   = $firewallAdded
-        firewallRule    = $FirewallRuleName
-        legacyExePath   = $LegacyExePath
+        installDir       = $InstallDir
+        port             = $Port
+        sideBySide       = [bool]$SideBySide
+        firewallAdded    = [bool]$markerFirewallAdded
+        firewallRule     = $FirewallRuleName
+        legacyExePath    = $LegacyExePath
         legacyWasRunning = $legacyWasRunning
-        installedAt     = (Get-Date).ToString('o')
+        legacyPort       = $legacyPort
+        legacyArguments  = $legacyArguments
+        installedAt      = (Get-Date).ToString('o')
     })
     Set-AdminOnlyAcl -Path $MarkerPath -AllowUsersReadExecute $true
 
-    # ---- 開始して確かめる ----
-    Start-Service -Name $ServiceName
-    (Get-Service -Name $ServiceName).WaitForStatus('Running', '00:00:30')
-    $deadline = (Get-Date).AddSeconds(60)
-    $agentRunning = $false
-    $listening = $false
-    while ((Get-Date) -lt $deadline) {
-        $agent = Get-CimInstance Win32_Process -Filter "Name = 'PadBridge.WindowsHost.exe'" |
-            Where-Object { $_.ExecutablePath -eq $InstalledExe -and $_.CommandLine -like '*--agent*' }
-        if ($agent) {
-            $agentRunning = $true
-            $connection = Get-NetTCPConnection -LocalPort $Port -State Listen `
-                -ErrorAction SilentlyContinue |
-                Where-Object { $agent.ProcessId -contains $_.OwningProcess }
-            if ($connection) {
-                $listening = $true
-                break
-            }
-        }
-        Start-Sleep -Seconds 1
-    }
-    if (-not $agentRunning) {
-        throw '実行プロセスが起動しませんでした。logs\service.log と logs\agent.log を見てください'
-    }
-    if (-not $listening) {
-        Write-Warning ("実行プロセスは動いていますが、まだポート $Port で待ち受けていません。" +
-            'Tailscale のアドレスが無い間は待ち続けます。logs\agent.log を見てください')
-    }
     Write-Host "入れました: サービス $ServiceName (自動開始)、ポート $Port、置き場所 $InstallDir"
+    Write-Host ("実行プロセス PID $($agent.ProcessId)、セッション $($agent.SessionId)、" +
+        "Tailscale のアドレスで待ち受けています")
+    if ($SideBySide) {
+        Write-Host ("元の Host は止めていません (ポート $legacyPort)。" +
+            'ファイアウォールの規則も足していません。')
+        Write-Host 'この PC 自身からの接続 (127.0.0.1 と自分の Tailscale アドレス) は断られます。'
+    }
     Write-Host "iPad からは Tailscale の名前かアドレスでつないでください (例: <このPCのTailscale名>:$Port)"
     Write-Host 'つながるのは、同じ利用者の iOS 端末と、-AllowedStableId で足した端末だけです。'
 } catch {
-    Write-Warning "失敗したので元に戻します: $($_.Exception.Message)"
-    # サービスを止める・消す
+    $failure = $_
+    Write-Warning "失敗したので元に戻します: $($failure.Exception.Message)"
+    $restored = $false
     try {
-        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
-            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-            if ($serviceCreated) {
-                $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
-                & $sc delete $ServiceName | Out-Null
+        Stop-PadBridgeService
+        if ($serviceCreated) {
+            $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
+            & $sc delete $ServiceName | Out-Null
+            $deadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $deadline -and
+                (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
+                Start-Sleep -Milliseconds 500
             }
         }
     } catch {
@@ -319,18 +449,28 @@ try {
     if ($firewallAdded) {
         Remove-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue
     }
-    if ($backedUp) {
-        # 前の exe と設定に戻して、サービスを起動し直す
-        $backupExe = Join-Path $BackupDir 'PadBridge.WindowsHost.exe'
-        $backupConfig = Join-Path $BackupDir 'service-config.json'
-        if (Test-Path -LiteralPath $backupExe) {
-            Copy-Item -LiteralPath $backupExe -Destination $InstalledExe -Force
-        }
-        if (Test-Path -LiteralPath $backupConfig) {
-            Copy-Item -LiteralPath $backupConfig -Destination $ConfigPath -Force
-        }
-        if ($serviceExisted) {
-            Start-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($backedUp -and $serviceExisted) {
+        # 前の exe と設定に戻して、前の版が待ち受けるまで確かめる
+        try {
+            $backupExe = Join-Path $BackupDir 'PadBridge.WindowsHost.exe'
+            $backupConfig = Join-Path $BackupDir 'service-config.json'
+            if (Test-Path -LiteralPath $backupExe) {
+                Copy-Item -LiteralPath $backupExe -Destination $InstalledExe -Force
+                Set-AdminOnlyAcl -Path $InstalledExe -AllowUsersReadExecute $true
+            }
+            if (Test-Path -LiteralPath $backupConfig) {
+                Copy-Item -LiteralPath $backupConfig -Destination $ConfigPath -Force
+                Set-AdminOnlyAcl -Path $ConfigPath
+            }
+            Start-Service -Name $ServiceName
+            (Get-Service -Name $ServiceName).WaitForStatus('Running', '00:00:30')
+            $restorePort = if ($previousPort) { $previousPort } else { $Port }
+            $null = Wait-AgentListening -PortToWait $restorePort -TimeoutSeconds 60
+            $restored = $true
+            Write-Warning "前の版のサービスに戻し、ポート $restorePort の待ち受けを確かめました"
+        } catch {
+            Write-Warning "前の版のサービスに戻せませんでした: $($_.Exception.Message)"
+            try { Stop-PadBridgeService } catch { }
         }
     } elseif (-not $serviceExisted -and -not $markerExisted) {
         # 新規で失敗したときは、入れたものを消す
@@ -338,9 +478,17 @@ try {
             Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-    if ($legacyStopped -and (Test-Path -LiteralPath $LegacyExePath)) {
-        Start-Process -FilePath $LegacyExePath -ArgumentList "--port $legacyPort"
-        Write-Warning "元の Host をポート $legacyPort で起動し直しました"
+    if (-not $restored -and $legacyStopped) {
+        # 元の Host を、サインイン中のセッションの普通の権限で戻す
+        try {
+            $legacy = Start-LegacyHostInUserSession -ExePath $LegacyExePath `
+                -Arguments $legacyArguments -Port $legacyPort
+            Write-Warning ("元の Host を戻しました (PID $($legacy.ProcessId)、" +
+                "セッション $($legacy.SessionId)、整合性レベル $($legacy.Integrity)、" +
+                "ポート $($legacy.Port))")
+        } catch {
+            Write-Warning "元の Host を戻せませんでした: $($_.Exception.Message)"
+        }
     }
-    throw
+    throw $failure
 }

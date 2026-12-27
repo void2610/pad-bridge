@@ -6,7 +6,11 @@
   install-service.ps1 が足したものを全部消す: サービス、足したファイアウォールの規則、
   Program Files の下の置き場所 (exe・設定・ログ・展開先・バックアップ)。
   UAC、サインイン、ほかのファイアウォールの設定には触らない。
-  -RestartLegacyHost を付けると、今までの単体起動の Host があれば起動し直す。
+  -RestartLegacyHost を付けると、今までの単体起動の Host をサインイン中の
+  セッションの普通の権限で起動し直し、PID・セッション・整合性レベル・
+  待ち受けまで確かめる。すでに動いていれば起動し直さない。
+  戻し方が使えないときは、サービスを止める前に止まる。
+  LegacyHost.ps1 が同じフォルダにあることが必要。
 #>
 [CmdletBinding()]
 param(
@@ -15,6 +19,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'LegacyHost.ps1')
 $ServiceName = 'PadBridgeHost'
 $MarkerPath = Join-Path $InstallDir '.padbridge-install.json'
 $InstalledExe = Join-Path $InstallDir 'PadBridge.WindowsHost.exe'
@@ -28,6 +33,34 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $marker = $null
 if (Test-Path -LiteralPath $MarkerPath) {
     $marker = Get-Content -LiteralPath $MarkerPath -Raw | ConvertFrom-Json
+}
+
+# 元の Host を戻す準備。戻し方が使えるかを、サービスを止める前に確かめる
+$legacyExePath = $null
+$legacyPort = 29610
+$legacyArguments = $null
+$legacyAlreadyRunning = $false
+if ($RestartLegacyHost) {
+    if (-not $marker -or -not $marker.legacyExePath) {
+        throw '印 (.padbridge-install.json) に元の Host の場所が無いので戻せません'
+    }
+    $legacyExePath = $marker.legacyExePath
+    if ($marker.legacyPort) {
+        $legacyPort = [int]$marker.legacyPort
+    } elseif ($marker.port) {
+        $legacyPort = [int]$marker.port
+    }
+    if ($marker.legacyArguments) {
+        $legacyArguments = $marker.legacyArguments
+    } else {
+        $legacyArguments = "--port $legacyPort"
+    }
+    $running = @(Get-CimInstance Win32_Process -Filter "Name = 'PadBridge.WindowsHost.exe'" |
+        Where-Object { $_.ExecutablePath -eq $legacyExePath })
+    $legacyAlreadyRunning = $running.Count -gt 0
+    if (-not $legacyAlreadyRunning) {
+        $null = Test-LegacyHostRestart -ExePath $legacyExePath
+    }
 }
 
 # サービスを止めて消す (実行プロセスも一緒に止まる)
@@ -44,6 +77,9 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     while ((Get-Date) -lt $deadline -and
         (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
         Start-Sleep -Milliseconds 500
+    }
+    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        Write-Warning 'サービスがまだ残っています。しばらくしてから確かめてください'
     }
 }
 
@@ -92,14 +128,16 @@ if (Test-Path -LiteralPath $InstallDir) {
     }
 }
 
-if ($RestartLegacyHost -and $marker -and $marker.legacyExePath -and
-    (Test-Path -LiteralPath $marker.legacyExePath)) {
-    $port = 29610
-    if ($marker.port) {
-        $port = [int]$marker.port
+if ($RestartLegacyHost) {
+    if ($legacyAlreadyRunning) {
+        Write-Host "元の Host はすでに動いているので起動し直しません (ポート $legacyPort)"
+    } else {
+        $legacy = Start-LegacyHostInUserSession -ExePath $legacyExePath `
+            -Arguments $legacyArguments -Port $legacyPort
+        Write-Host ("今までの Host を戻しました (PID $($legacy.ProcessId)、" +
+            "セッション $($legacy.SessionId)、整合性レベル $($legacy.Integrity)、" +
+            "ポート $($legacy.Port))")
     }
-    Start-Process -FilePath $marker.legacyExePath -ArgumentList "--port $port"
-    Write-Host "今までの Host をポート $port で起動し直しました"
 }
 
 Write-Host '外しました。UAC・サインイン・ほかのファイアウォールの設定には触っていません。'
