@@ -900,7 +900,7 @@ public sealed class ScreenStreamer : IDisposable
         {
             // VideoProcessor でカーソルを合成できない環境では、CPU 合成へ落として続ける
             _cursorStreamFailed = true;
-            Log.Write($"カーソルの合成を CPU へ切り替えます: {e.Message}");
+            Log.Write($"カーソルの合成を CPU へ切り替えます: {e}");
             ConvertToNv12Core(forceCpuCursor: true, out _);
         }
     }
