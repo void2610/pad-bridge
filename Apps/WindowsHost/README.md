@@ -97,11 +97,16 @@ UAC やサインイン、ファイアウォールの設定は変えず、「は�
 - 入力デスクトップ (Default と UAC の Winlogon) の切り替わりに追従する。
   切り替わっても iPad との接続と映像は切らず、取り込みを作り直して次を
   キーフレームにする。取り込みが一時的に失敗しても (ACCESS_LOST など) 作り直す。
-  管理者で動く窓が前面のときも操作できる。IME の切り替え・状態の読み取り・
+  管理者で動く窓が前面のときも操作できる。通常のデスクトップ (Default) に
+  出る「Windows セキュリティ」の資格情報ダイアログ (CredentialUIBroker) も同じで、
+  SYSTEM の実行プロセスが画面を取り込み、入力を送れる。IME の切り替え・状態の読み取り・
   表示ディスプレイの切り替えは今までどおり (IME は通常のデスクトップのときだけ)。
 - ロック画面とサインイン画面は対象外。デスクトップの名前だけでは UAC と
   区別できない (どちらも Winlogon) ので、セッションのロック状態と前面の
-  プロセス (`consent.exe` かどうか) で見分け、分からないときはロック扱いにする。
+  プロセス (`consent.exe` かどうか) と、そのデスクトップに見える窓で見分ける。
+  前面の窓が切り替わりの瞬間に取れなくても、consent.exe の窓があれば UAC として
+  続けるので、「ロック中」の表示が点滅しない。LogonUI の窓が見えるときと、
+  分からないときはロック扱いにする。
   ロック中は今と同じくロック中と知らせ、画面も入力も渡さない。
 - トレイの表示は付けない。状態はサービスの状態と
   `C:\Program Files\PadBridge\logs\` のログで見る。Bonjour にも登録しない
@@ -145,15 +150,30 @@ dotnet publish Apps\WindowsHost\src\PadBridge.WindowsHost -c Release -r win-x64 
 ```
 
 install は、今の Host (`%LOCALAPPDATA%\Programs\PadBridge`) を止めて
-ポート 29610 を引き継ぎ、失敗したら元の Host に戻す。ファイアウォールの規則は
+ポート 29610 を引き継ぐ。実行プロセスが 60 秒以内に Tailscale のアドレスで
+待ち受けなければ失敗として元に戻し、元の Host をサインイン中のセッションの
+普通の権限で、今の起動の引数のまま起動し直して、待ち受けまで確かめる。
+戻し方が使えるかは、元の Host を止める前に確かめる。更新に失敗したときは
+前の版のサービスに戻し、その待ち受けまで確かめる。
+スクリプトは `scripts` フォルダごと使う (`LegacyHost.ps1` が必要)。
+ファイアウォールの規則は
 `-AddFirewallRule` を明示したときだけ足す (受信・プライベート ネットワークだけ。
 既存の規則が古い exe のパスに付いている場合に、新しい exe へ同じ範囲で足すため)。
 ほかの端末を通したいときは `-AllowedStableId <StableID>` を足す
 (StableID は `tailscale status --json` や `tailscale whois --json <アドレス>` で分かる)。
 
+元の Host を止めずに横に入れて確かめることもできる。別のポートを使い、
+ファイアウォールの規則は足さない。この PC 自身からの接続は断られる。
+
+```powershell
+.\Apps\WindowsHost\scripts\install-service.ps1 -ExePath .\publish\PadBridge.WindowsHost.exe -SideBySide -Port 29611
+```
+
 戻すときは管理者の PowerShell で uninstall スクリプトを実行する。
 足したもの (サービス、足したファイアウォールの規則、Program Files の下の置き場所)
-を全部消す。`-RestartLegacyHost` を付けると今までの Host を起動し直す。
+を全部消す。`-RestartLegacyHost` を付けると今までの Host をサインイン中の
+セッションの普通の権限で起動し直し、待ち受けまで確かめる
+(すでに動いていれば起動し直さない)。
 
 ```powershell
 .\Apps\WindowsHost\scripts\uninstall-service.ps1 -RestartLegacyHost
