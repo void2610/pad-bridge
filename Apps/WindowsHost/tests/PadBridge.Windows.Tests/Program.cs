@@ -424,6 +424,7 @@ sealed class Tests
         // フレームレート (60fps) の間隔で送る
         var pacer = new CursorFramePacer(60);
         Check(pacer.Moved(time: 0, lastEncodedAt: -1), "最初のカーソル更新はすぐ送る");
+        Check(!pacer.Fire(0), "すぐ送る分をタイマーでも送らない");
         pacer.Encoded(submitted: true, time: 0);
         Equal<double?>(null, pacer.Deadline, "送れたら予定なし");
         Check(!pacer.Moved(time: 0.008, lastEncodedAt: 0), "間隔より早い更新は待つ");

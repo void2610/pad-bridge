@@ -148,7 +148,8 @@ public sealed class CursorFramePacer
         var dueAt = lastEncodedAt + _interval - 0.002;
         if (time >= dueAt)
         {
-            _nextEncodeAt = time;
+            // 呼び出し側が今送る。期限を今のままにするとタイマーも送って二重になる
+            _nextEncodeAt = time + _interval;
             return true;
         }
         _nextEncodeAt = dueAt;
