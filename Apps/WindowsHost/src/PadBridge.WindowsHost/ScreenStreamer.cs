@@ -999,7 +999,7 @@ public sealed class ScreenStreamer : IDisposable
         if (_sourceInputView is null || !ReferenceEquals(_sourceInputViewTexture, source))
         {
             _sourceInputView?.Dispose();
-            _sourceInputView = _videoDevice.CreateVideoProcessorInputView(
+            _videoDevice.CreateVideoProcessorInputView(
                 source, _processorEnumerator!,
                 new VideoProcessorInputViewDescription
                 {
@@ -1010,10 +1010,10 @@ public sealed class ScreenStreamer : IDisposable
                         MipSlice = 0,
                         ArraySlice = 0,
                     },
-                });
+                }, out _sourceInputView).CheckError();
             _sourceInputViewTexture = source;
         }
-        var inputView = _sourceInputView.QueryInterface<ID3D11VideoProcessorInputView>();
+        var inputView = new ID3D11VideoProcessorInputView(_sourceInputView!.NativePointer);
         _lastViewSeconds = Now() - viewStartedAt;
         _maxInputViewSeconds = Math.Max(_maxInputViewSeconds, _lastViewSeconds);
         var sourceLeft = (int)(_region.X * _sourceSize.Width);
@@ -1066,7 +1066,7 @@ public sealed class ScreenStreamer : IDisposable
                     || !ReferenceEquals(_cursorInputViewTexture, _cursorTexture))
                 {
                     _cursorInputView?.Dispose();
-                    _cursorInputView = _videoDevice.CreateVideoProcessorInputView(
+                    _videoDevice.CreateVideoProcessorInputView(
                         _cursorTexture!, _processorEnumerator!,
                         new VideoProcessorInputViewDescription
                         {
@@ -1077,10 +1077,10 @@ public sealed class ScreenStreamer : IDisposable
                                 MipSlice = 0,
                                 ArraySlice = 0,
                             },
-                        });
+                        }, out _cursorInputView).CheckError();
                     _cursorInputViewTexture = _cursorTexture;
                 }
-                cursorView = _cursorInputView.QueryInterface<ID3D11VideoProcessorInputView>();
+                cursorView = new ID3D11VideoProcessorInputView(_cursorInputView!.NativePointer);
                 _lastCursorSeconds = Now() - cursorStartedAt;
                 setStreamStartedAt = Now();
                 var stream1Source = (placed.Source.X, placed.Source.Y,
