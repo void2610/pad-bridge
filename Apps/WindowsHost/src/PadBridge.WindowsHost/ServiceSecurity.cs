@@ -1,5 +1,6 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
+using PadBridge.Windows.Core;
 
 namespace PadBridge.WindowsHost;
 
@@ -14,13 +15,6 @@ public static class ServiceSecurity
         "S-1-5-32-544",
         "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
     ];
-
-    private const FileSystemRights WriteRights =
-        FileSystemRights.WriteData | FileSystemRights.AppendData
-        | FileSystemRights.WriteExtendedAttributes | FileSystemRights.WriteAttributes
-        | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles
-        | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership
-        | FileSystemRights.Modify | FileSystemRights.FullControl;
 
     public static bool IsSystem =>
         WindowsIdentity.GetCurrent().User?.Value == "S-1-5-18";
@@ -90,8 +84,13 @@ public static class ServiceSecurity
             foreach (FileSystemAccessRule rule in security.GetAccessRules(
                          includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier)))
             {
+                // 読み取りと実行だけの許可 (Users の ReadAndExecute など) は書ける扱いにしない。
+                // 判定は Core の AccessMaskPolicy (書き込みのビットだけを見る)
                 if (rule.AccessControlType != AccessControlType.Allow
-                    || (rule.FileSystemRights & WriteRights) == 0)
+                    || !AccessMaskPolicy.HasWriteAccess(
+                        (uint)rule.FileSystemRights,
+                        isDirectory: directory.Exists,
+                        inheritOnly: (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0))
                 {
                     continue;
                 }
