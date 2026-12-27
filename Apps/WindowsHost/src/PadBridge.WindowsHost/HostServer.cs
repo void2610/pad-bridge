@@ -34,6 +34,7 @@ public sealed class HostServer : IDisposable
     private readonly ConnectionGate _connectionGate = new(maxPending: 8, maxVerifying: 4);
     private readonly BlockingCollection<(Action Action, bool IsInput)> _inputQueue = new();
     private readonly InputTelemetry _inputTelemetry = new();
+    private readonly VideoSessionCarryover _videoCarryover = new();
     private readonly InputInjector _injector;
     private readonly DisplaySelection _selection = new();
     private readonly System.Threading.Timer _idleTimer;
@@ -595,6 +596,7 @@ public sealed class HostServer : IDisposable
             CloseSession();
         }
         RemovePending(channel);
+        _videoCarryover.BeginControlSession();
         _control = channel;
         _clientName = deviceName;
         _videoFrameRate = PreferredFrameRate.Normal;
@@ -648,7 +650,8 @@ public sealed class HostServer : IDisposable
         }
         else
         {
-            ScheduleStreamer(inherit: null);
+            // 同じ操作用の接続の間は、前の映像接続から ACK 対応の事実・ビットレート・RTT を引き継ぐ
+            ScheduleStreamer(_videoCarryover.ForSession(_videoCarryover.CurrentSessionId));
         }
         StateChanged?.Invoke();
     }
@@ -680,7 +683,7 @@ public sealed class HostServer : IDisposable
         _selection.ShownId is { } id ? _displays.FirstOrDefault(display => display.Id == id) : null;
 
     // キャプチャとエンコーダの作成は時間がかかるので、ロックの外で行う (その間も入力を受ける)
-    private void ScheduleStreamer((bool IsAcknowledged, int BitRate, double? RoundTrip)? inherit)
+    private void ScheduleStreamer(VideoStreamState? inherit)
     {
         if (_desktopKind == DesktopKind.Blocked)
         {
@@ -688,6 +691,7 @@ public sealed class HostServer : IDisposable
             return;
         }
         var generation = ++_streamerGeneration;
+        var sessionId = _videoCarryover.CurrentSessionId;
         var old = _streamer;
         _streamer = null;
         var video = _video;
@@ -752,9 +756,15 @@ public sealed class HostServer : IDisposable
                 streamer.Start();
                 lock (_gate)
                 {
-                    if (generation == _streamerGeneration && _video == video && !_stopped)
+                    if (generation == _streamerGeneration && _video == video
+                        && sessionId == _videoCarryover.CurrentSessionId && !_stopped)
                     {
                         _streamer = streamer;
+                        if (_isVideoQualityReduced != streamer.IsQualityReduced)
+                        {
+                            _isVideoQualityReduced = streamer.IsQualityReduced;
+                            _control?.Send(new ControlMessage.VideoQuality(_isVideoQualityReduced));
+                        }
                         SetSleepPrevention(true);
                         _statsTimer.Change(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
                         return;
@@ -777,16 +787,23 @@ public sealed class HostServer : IDisposable
         });
     }
 
+    private void SaveVideoCarryover(ScreenStreamer? streamer)
+    {
+        if (streamer is not null && _control is not null)
+        {
+            _videoCarryover.Save(_videoCarryover.CurrentSessionId,
+                new VideoStreamState(streamer.IsAcknowledged, streamer.CurrentBitRate, streamer.SmoothedRoundTrip));
+        }
+    }
+
     private void RestartStreamer()
     {
         if (_video is null)
         {
             return;
         }
-        var inherit = _streamer is { } streamer
-            ? (streamer.IsAcknowledged, streamer.CurrentBitRate, streamer.SmoothedRoundTrip)
-            : ((bool, int, double?)?)null;
-        ScheduleStreamer(inherit);
+        SaveVideoCarryover(_streamer);
+        ScheduleStreamer(_videoCarryover.ForSession(_videoCarryover.CurrentSessionId));
     }
 
     private void StopVideo(bool abort = false)
@@ -796,6 +813,7 @@ public sealed class HostServer : IDisposable
         _statsTimer.Change(Timeout.Infinite, Timeout.Infinite);
         var streamer = _streamer;
         _streamer = null;
+        SaveVideoCarryover(streamer);
         if (streamer is not null)
         {
             _ = Task.Run(streamer.Dispose);
@@ -821,6 +839,8 @@ public sealed class HostServer : IDisposable
             Log.Write($"切断時の入力集計: {_inputTelemetry.FormatSummary()}");
         }
         StopVideo();
+        // 操作セッションが終わるので、次の端末や新しい操作接続へ映像状態を引き継がない
+        _videoCarryover.EndControlSession();
         var control = _control;
         _control = null;
         _clientName = null;
@@ -1192,7 +1212,7 @@ public sealed class HostServer : IDisposable
                     if (_video is not null && _videoSuspendedForLock)
                     {
                         _videoSuspendedForLock = false;
-                        ScheduleStreamer(inherit: null);
+                        ScheduleStreamer(_videoCarryover.ForSession(_videoCarryover.CurrentSessionId));
                     }
                     break;
                 case DesktopTransitionTracker.Action.RecaptureWithKeyFrame:
@@ -1210,6 +1230,7 @@ public sealed class HostServer : IDisposable
         _statsTimer.Change(Timeout.Infinite, Timeout.Infinite);
         var streamer = _streamer;
         _streamer = null;
+        SaveVideoCarryover(streamer);
         if (streamer is not null)
         {
             _ = Task.Run(streamer.Dispose);
@@ -1243,7 +1264,7 @@ public sealed class HostServer : IDisposable
             else if (_video is not null && _videoSuspendedForLock)
             {
                 _videoSuspendedForLock = false;
-                ScheduleStreamer(inherit: null);
+                ScheduleStreamer(_videoCarryover.ForSession(_videoCarryover.CurrentSessionId));
             }
         }
     }

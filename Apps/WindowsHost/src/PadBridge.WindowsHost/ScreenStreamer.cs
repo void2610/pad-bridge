@@ -1432,6 +1432,10 @@ public sealed class ScreenStreamer : IDisposable
             var frame = new VideoFrame(encoded.IsKeyFrame, encoded.PresentationTimeMicros, encoded.Region, data);
             _videoChannel.Send(new WireMessage.VideoFrameMessage(frame));
             _flow.Sent(encoded.PresentationTimeMicros, encoded.IsKeyFrame, data.Length + 41, time);
+            if (_videoChannel.ReadTcpSendProgress() is { } tcpProgress)
+            {
+                _flow.ObserveTcpProgress(tcpProgress, time);
+            }
             _refresh.Encoded(encoded.PresentationTimeMicros, data.Length);
             ScheduleRefresh();
             if (++_outputCount % 600 == 0)
@@ -1446,9 +1450,14 @@ public sealed class ScreenStreamer : IDisposable
 
     public void ReceivedAcknowledgement(long presentationTimeMicros)
     {
+        var tcpProgress = _videoChannel.ReadTcpSendProgress();
         lock (_gate)
         {
             var now = Now();
+            if (tcpProgress is { } progress)
+            {
+                _flow.ObserveTcpProgress(progress, now);
+            }
             var delivery = _flow.Received(presentationTimeMicros, now);
             _bitRate.Delivered(delivery);
             if (delivery.RoundTrip is { } roundTrip)
@@ -1474,31 +1483,37 @@ public sealed class ScreenStreamer : IDisposable
         }
     }
 
-    /// 途絶して ACK が長時間一切届かず、映像接続のリセットが必要か。
+    /// 途絶して ACK も TCP 送信進捗も長時間一切進まず、映像接続のリセットが必要か。
     public bool IsStalledForReset()
     {
+        var tcpProgress = _videoChannel.ReadTcpSendProgress();
         lock (_gate)
         {
-            return !_disposed && _flow.ShouldResetConnection(Now());
+            return !_disposed && _flow.ShouldResetConnection(Now(), tcpProgress);
         }
     }
 
-    /// 定期ログ用の映像状態。ACK の往復時間・ACK を待っている時間・送信待ちの数を含める。
+    /// 定期ログ用の映像状態。ACK の往復時間・ACK を待っている時間・送信待ちの数・TCP 進捗を含める。
     public string DiagnosticSummary()
     {
+        var tcpProgress = _videoChannel.ReadTcpSendProgress();
         lock (_gate)
         {
             var now = Now();
             var ackWaitMs = _flow.AckWaitDuration(now) * 1000.0;
+            var stallMs = _flow.StallDuration(now) * 1000.0;
             var rttText = _smoothedRoundTrip is { } rtt ? $"{rtt * 1000.0:F0}ms" : "-";
             var baseRttText = _flow.BaseRoundTrip is { } baseRtt ? $"{baseRtt * 1000.0:F0}ms" : "-";
             var lastRttText = _flow.LastRoundTrip is { } lastRtt ? $"{lastRtt * 1000.0:F0}ms" : "-";
+            var tcpText = tcpProgress is { } tcp
+                ? $" TCP(確認済{tcp.BytesAcked}B/転送中{tcp.BytesInFlight}B/再送{tcp.BytesRetrans}B)"
+                : "";
             return $"出力 {_outputCount} 取り込み {_capturedCount} ACK待ち破棄 {_flowDroppedCount} "
                 + $"カーソル延期 {_cursorDeferredCount} エンコーダ待ち破棄 {_encoderBusyDroppedCount} "
-                + $"ACK待ち {_flow.InFlightCount}枚({ackWaitMs:F0}ms) "
+                + $"ACK待ち {_flow.InFlightCount}枚({ackWaitMs:F0}ms/無進捗{stallMs:F0}ms) "
                 + $"RTT {rttText}(直近{lastRttText}/基準{baseRttText}) "
                 + $"送信待ち {_videoChannel.PendingSendCount} エンコーダ待ち {_encoder?.PendingCount ?? 0} "
-                + $"{_bitRate.Current / 1_000_000.0:F2}Mbps";
+                + $"{_bitRate.Current / 1_000_000.0:F2}Mbps{tcpText}";
         }
     }
 

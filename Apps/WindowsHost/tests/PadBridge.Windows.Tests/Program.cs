@@ -411,12 +411,77 @@ sealed class Tests
         }
         Check(dropped <= 3, $"RTT 80ms でほぼ破棄しない (破棄 {dropped})");
 
-        // キーフレームの ACK 待ちの判定
+        // キーフレームの ACK 待ちの判定 (初回 ACK 待ちとは別)
+        var unackedKf = new VideoFlowControl();
+        unackedKf.Sent(1000, true, 5000, 0);
+        Check(!unackedKf.IsWaitingForKeyFrame, "ACK 未確認のうちは IsWaitingForKeyFrame は false");
+        Check(unackedKf.IsWaitingForInitialAck(0.5), "初回 ACK 待ちは IsWaitingForInitialAck で判定する");
+
         flow = new VideoFlowControl(isAcknowledged: true);
         flow.Sent(1000, true, 5000, 0);
         Check(flow.IsWaitingForKeyFrame, "キーフレームの ACK 待ち");
         flow.Received(1000, 0.1);
         Check(!flow.IsWaitingForKeyFrame, "ACK が来たら待ち終わり");
+
+        // 遅い回線で大きなキーフレームを転送中でも、TCP の BytesAcked が進んでいる間は切らない
+        var slowKf = new VideoFlowControl(isAcknowledged: true);
+        slowKf.Sent(1000, true, 250_000, 0.0);
+        slowKf.ObserveTcpProgress(new VideoFlowControl.TcpSendProgress(0, 250_000, 0), 0.0);
+        Check(!slowKf.ShouldResetConnection(2.0, new VideoFlowControl.TcpSendProgress(75_000, 175_000, 0)),
+            "大きなキーフレーム転送中 (2 秒) は切らない");
+        Check(!slowKf.ShouldResetConnection(4.0, new VideoFlowControl.TcpSendProgress(150_000, 100_000, 0)),
+            "4 秒経過しても TCP 進捗があれば切らない");
+        Check(!slowKf.ShouldResetConnection(6.0, new VideoFlowControl.TcpSendProgress(225_000, 25_000, 0)),
+            "6 秒経過しても TCP 進捗があれば切らない");
+        Check(slowKf.AckWaitDuration(6.0) >= 6.0 && slowKf.StallDuration(6.0) < 0.001,
+            "ACK 待ち時間は伸びても TCP 進捗により無進捗時間は短い");
+        slowKf.Received(1000, 6.7);
+        Check(!slowKf.ShouldResetConnection(6.7), "到達完了でリセット対象にならない");
+
+        // 途絶して BytesAcked が一切進まないときは、大きなキーフレームでも 4 秒で切る (再送や微小プローブは進捗とみなさない)
+        var stalledKf = new VideoFlowControl(isAcknowledged: true);
+        stalledKf.Sent(1000, true, 250_000, 0.0);
+        stalledKf.ObserveTcpProgress(new VideoFlowControl.TcpSendProgress(10_000, 240_000, 0), 0.0);
+        Check(!stalledKf.ShouldResetConnection(2.0, new VideoFlowControl.TcpSendProgress(11_024, 238_976, 14_600)),
+            "2 秒の途絶 (SWS 1KB・再送あり) ではまだ切らない");
+        Check(stalledKf.ShouldResetConnection(4.0, new VideoFlowControl.TcpSendProgress(11_026, 238_974, 43_800)),
+            "4 秒間 4KB 以上の進捗がなければ再送やゼロウィンドウプローブがあっても切る");
+
+        // SIO_TCP_INFO が取れない (null) ときは確かな根拠がないため、送信中バイト数から長い側に倒す
+        var fallbackKf = new VideoFlowControl(isAcknowledged: true);
+        fallbackKf.Sent(1000, true, 250_000, 0.0);
+        Check(!fallbackKf.ShouldResetConnection(4.0, null),
+            "TCP 進捗が取れない大きなキーフレームは 4 秒では切らない (長い側に倒す)");
+        Check(!fallbackKf.ShouldResetConnection(10.0, null),
+            "250KB 転送中 (300kbps 下限見積もり 6.7 秒×2+1=14.3 秒) は 10 秒でも切らない");
+        Check(fallbackKf.ShouldResetConnection(15.0, null),
+            "フォールバック待機時間を超えたら切る");
+
+        // 初回の TCP 基準値サンプルだけでは比較根拠がないため、大きなキーフレームは長い側に倒す
+        var singleSampleKf = new VideoFlowControl(isAcknowledged: true);
+        singleSampleKf.Sent(1000, true, 250_000, 0.0);
+        Check(!singleSampleKf.ShouldResetConnection(4.5, new VideoFlowControl.TcpSendProgress(100_000, 150_000, 0)),
+            "初回サンプルだけでは比較根拠がなく長い側に倒す");
+
+        // 同じ操作用の接続の間だけ ACK 対応・ビットレート・RTT を引き継ぎ、別の操作接続には引き継がない
+        var carryover = new VideoSessionCarryover();
+        carryover.BeginControlSession();
+        var session1 = carryover.CurrentSessionId;
+        Check(carryover.ForSession(session1) is null, "最初は引き継ぎなし");
+        var saved = new VideoStreamState(IsAcknowledged: true, BitRate: 450_000, RoundTrip: 0.35);
+        carryover.Save(session1, saved);
+        Equal<VideoStreamState?>(saved, carryover.ForSession(session1),
+            "同じ操作接続内の新しい映像接続へ引き継ぐ");
+        carryover.EndControlSession();
+        Check(carryover.ForSession(carryover.CurrentSessionId) is null,
+            "操作接続が終わったら引き継ぎを消す");
+        carryover.BeginControlSession();
+        var session2 = carryover.CurrentSessionId;
+        Check(carryover.ForSession(session2) is null,
+            "新しい操作接続・別端末には引き継がない");
+        carryover.Save(session1, saved);
+        Check(carryover.ForSession(session2) is null,
+            "古い操作接続の保存は新しい操作接続へ混ざらない");
     }
 
     private void BitRate()
