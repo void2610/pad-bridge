@@ -125,6 +125,8 @@ public static class Program
         {
             null or "graphics" => CaptureBackend.GraphicsCapture,
             "duplication" => CaptureBackend.DesktopDuplication,
+            "synthetic" when loopbackOnly => CaptureBackend.Synthetic,
+            "synthetic" => throw new ArgumentException("--capture synthetic は --loopback と一緒に指定してください"),
             var other => throw new ArgumentException($"--capture の値が違います: {other}"),
         };
         var onlyProcessText = OptionValue(args, "--input-only-process");

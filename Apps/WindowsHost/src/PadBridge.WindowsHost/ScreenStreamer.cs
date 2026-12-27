@@ -19,6 +19,9 @@ public enum CaptureBackend
     /// DXGI Desktop Duplication。SYSTEM の実行プロセス用で、UAC のセキュア
     /// デスクトップも取り込める。カーソルは自分で合成する。
     DesktopDuplication,
+    /// 単体ループバック試験用の合成フレーム。モニターが省電力待機中でも 60fps で
+    /// エンコーダ・フロー制御・TCP 送受信を実測できる。
+    Synthetic,
 }
 
 /// ディスプレイをキャプチャしてエンコードし、映像用の接続へ送る。Mac 版の ScreenStreamer に対応する。
@@ -92,8 +95,10 @@ public sealed class ScreenStreamer : IDisposable
     private long _capturedCount;
     private long _rateSkippedCount;
     private long _flowDroppedCount;
+    private long _cursorDeferredCount;
     private long _encoderBusyDroppedCount;
     private long _outputCount;
+    private bool _hasUnsentCapture;
     private long _duplicationTimeoutCount;
     private double _maxEncodeSeconds;
     private double _maxConvertSeconds;
@@ -143,7 +148,10 @@ public sealed class ScreenStreamer : IDisposable
         MaximumBitRate = CaptureSize.BitRate(OutputWidth, OutputHeight);
         _flow = new VideoFlowControl(isAcknowledged);
         _cursorPacer = new CursorFramePacer(frameRate);
-        _bitRate = new BitRateController(MaximumBitRate, initial: initialBitRate);
+        // Mac 版 (BitRateController の既定 1.5 Mbps) と異なり、モバイル回線や Tailscale 中継など
+        // 1 Mbps 未満の回線でも遅延が積み上がらないよう下限を 300 kbps にする。
+        // 帯域が十分な回線では実測容量の 85% より下がらないため高速回線の画質には影響しない。
+        _bitRate = new BitRateController(MaximumBitRate, minimum: 300_000, initial: initialBitRate);
         _refreshTimer = new System.Threading.Timer(_ => RefreshTick(), null, Timeout.Infinite, Timeout.Infinite);
     }
 
@@ -222,6 +230,11 @@ public sealed class ScreenStreamer : IDisposable
         {
             _sourceSize = (_display.PixelWidth, _display.PixelHeight);
             StartDuplicationThread();
+        }
+        else if (_backend == CaptureBackend.Synthetic)
+        {
+            _sourceSize = (_display.PixelWidth, _display.PixelHeight);
+            StartSyntheticThread();
         }
         else
         {
@@ -312,6 +325,102 @@ public sealed class ScreenStreamer : IDisposable
             return (byBoundsAdapter, byBounds);
         }
         throw new InvalidOperationException($"DXGI の出力が見つかりません: {display.DeviceName}");
+    }
+
+    private void StartSyntheticThread()
+    {
+        _captureThread = new Thread(SyntheticLoop)
+        {
+            IsBackground = true,
+            Name = "PadBridge.SyntheticCapture",
+        };
+        _captureThread.Start();
+    }
+
+    /// ループバック試験用の 60fps スクロール模様。実画面に触れず、エンコーダと送信経路を本物と同じに動かす。
+    private void SyntheticLoop()
+    {
+        var width = Math.Max(_sourceSize.Width, 64);
+        var height = Math.Max(_sourceSize.Height, 64);
+        const int extraRows = 256;
+        var rowBytes = width * 4;
+        var pattern = new byte[(height + extraRows) * rowBytes];
+        // 実デスクトップに近い帯・カード・格子模様を作り、キーフレームが数十KB、差分が数〜十数KBになるようにする
+        for (var y = 0; y < height + extraRows; y++)
+        {
+            var rowOffset = y * rowBytes;
+            var band = (y / 64) % 6;
+            var isHLine = (y % 64) < 2;
+            for (var x = 0; x < width; x++)
+            {
+                var isVLine = (x % 96) < 2;
+                var card = ((x / 96) + (y / 64)) % 3 == 0;
+                var idx = rowOffset + x * 4;
+                if (isHLine || isVLine)
+                {
+                    pattern[idx] = 220;
+                    pattern[idx + 1] = 220;
+                    pattern[idx + 2] = 220;
+                }
+                else
+                {
+                    var boost = card ? 28 : 0;
+                    pattern[idx] = (byte)((band is 2 or 4 ? 130 : 36) + boost);
+                    pattern[idx + 1] = (byte)((band is 1 or 3 ? 130 : 36) + boost);
+                    pattern[idx + 2] = (byte)((band is 0 or 5 ? 130 : 36) + boost);
+                }
+                pattern[idx + 3] = 255;
+            }
+        }
+        using var texture = _device!.CreateTexture2D(new Texture2DDescription
+        {
+            Width = (uint)width,
+            Height = (uint)height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.ShaderResource | BindFlags.RenderTarget,
+        });
+        var interval = 1.0 / Math.Max(_frameRate, 1);
+        var nextAt = Now();
+        var frameIndex = 0;
+        var handle = GCHandle.Alloc(pattern, GCHandleType.Pinned);
+        try
+        {
+            var basePtr = handle.AddrOfPinnedObject();
+            while (!_disposed)
+            {
+                var now = Now();
+                var waitMs = (int)((nextAt - now) * 1000);
+                if (waitMs > 1)
+                {
+                    Thread.Sleep(Math.Min(waitMs, 50));
+                    continue;
+                }
+                nextAt = Math.Max(nextAt + interval, now);
+                var shiftRow = (frameIndex++ * 7) % extraRows;
+                var slicePtr = basePtr + shiftRow * rowBytes;
+                lock (_gate)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+                    _context!.UpdateSubresource(texture, 0, null, slicePtr, (uint)rowBytes, 0);
+                    OnCapturedTexture(texture);
+                }
+            }
+        }
+        catch (Exception e) when (!_disposed)
+        {
+            Failed?.Invoke(e);
+        }
+        finally
+        {
+            handle.Free();
+        }
     }
 
     private void StartDuplicationThread()
@@ -505,14 +614,23 @@ public sealed class ScreenStreamer : IDisposable
                     {
                         if (!_disposed)
                         {
-                            var submitted = EncodeCurrent(time, isRefresh: false);
-                            if (isCursorOnly)
+                            if (isCursorOnly && !CanSendFrame(time))
                             {
-                                _cursorPacer.Encoded(submitted, time);
+                                // カーソルだけの更新は ACK 待ち中に破棄扱いへ入れず、短い間隔へ退避する
+                                _cursorPacer.Deferred(time);
+                                _cursorDeferredCount++;
                             }
-                            else if (submitted)
+                            else
                             {
-                                _cursorPacer.Clear();
+                                var submitted = EncodeCurrent(time, isRefresh: false, isCursorOnly: isCursorOnly);
+                                if (isCursorOnly)
+                                {
+                                    _cursorPacer.Encoded(submitted, time);
+                                }
+                                else if (submitted)
+                                {
+                                    _cursorPacer.Clear();
+                                }
                             }
                             ScheduleRefresh();
                         }
@@ -734,19 +852,23 @@ public sealed class ScreenStreamer : IDisposable
         }
     }
 
+    private bool CanSendFrame(double time) =>
+        _videoChannel.PendingSendCount < 4 && _flow.CanSend(time);
+
     /// 最後にキャプチャした画像を、拡大範囲で切り出して出力サイズに変換し、エンコードする。
     /// エンコーダへ渡せたら true。
-    private bool EncodeCurrent(double time, bool isRefresh, long? refreshMicros = null)
+    private bool EncodeCurrent(double time, bool isRefresh, long? refreshMicros = null, bool isCursorOnly = false)
     {
         if (_lastSource is null || _encoder is null)
         {
             return false;
         }
-        var canSend = _videoChannel.PendingSendCount < 4 && _flow.CanSend(time);
-        if (!isRefresh)
+        var canSend = CanSendFrame(time);
+        if (!isRefresh && !isCursorOnly)
         {
-            // キーフレームの ACK を待つ間と、静止画の再送はビットレートの判定に入れない
-            if (!_flow.IsWaitingForKeyFrame && _bitRate.Record(!canSend, time) is { } newBitRate)
+            // キーフレームの ACK を待つ間・初回 ACK 待ち・静止画の再送・カーソルだけの更新はビットレートの判定に入れない
+            if (!_flow.IsWaitingForKeyFrame && !_flow.IsWaitingForInitialAck(time)
+                && _bitRate.Record(!canSend, time) is { } newBitRate)
             {
                 _encoder.SetBitRate(newBitRate);
                 _onQualityChange(_bitRate.IsReduced);
@@ -756,9 +878,10 @@ public sealed class ScreenStreamer : IDisposable
         }
         if (!canSend)
         {
-            if (!isRefresh)
+            if (!isRefresh && !isCursorOnly)
             {
                 _flowDroppedCount++;
+                _hasUnsentCapture = true;
             }
             return false;
         }
@@ -797,11 +920,16 @@ public sealed class ScreenStreamer : IDisposable
         if (encoded)
         {
             _lastEncodedAt = time;
+            _hasUnsentCapture = false;
         }
         else
         {
             _keyFrameRequested = forceKeyFrame || _keyFrameRequested;
             _encoderBusyDroppedCount++;
+            if (!isRefresh && !isCursorOnly)
+            {
+                _hasUnsentCapture = true;
+            }
         }
         return encoded;
     }
@@ -1320,12 +1448,57 @@ public sealed class ScreenStreamer : IDisposable
     {
         lock (_gate)
         {
-            var delivery = _flow.Received(presentationTimeMicros, Now());
+            var now = Now();
+            var delivery = _flow.Received(presentationTimeMicros, now);
             _bitRate.Delivered(delivery);
             if (delivery.RoundTrip is { } roundTrip)
             {
                 _smoothedRoundTrip = VideoStats.SmoothedRoundTrip(_smoothedRoundTrip, roundTrip);
             }
+            // ACK が届いたら、待っていたカーソル更新や破棄した直後の最新画面を即座に送る
+            var shouldWake = false;
+            if (_cursorPacer.IsDirty)
+            {
+                _cursorPacer.WakeNow(now);
+                shouldWake = true;
+            }
+            if (_hasUnsentCapture)
+            {
+                _refresh.SendNow(now);
+                shouldWake = true;
+            }
+            if (shouldWake)
+            {
+                ScheduleRefresh();
+            }
+        }
+    }
+
+    /// 途絶して ACK が長時間一切届かず、映像接続のリセットが必要か。
+    public bool IsStalledForReset()
+    {
+        lock (_gate)
+        {
+            return !_disposed && _flow.ShouldResetConnection(Now());
+        }
+    }
+
+    /// 定期ログ用の映像状態。ACK の往復時間・ACK を待っている時間・送信待ちの数を含める。
+    public string DiagnosticSummary()
+    {
+        lock (_gate)
+        {
+            var now = Now();
+            var ackWaitMs = _flow.AckWaitDuration(now) * 1000.0;
+            var rttText = _smoothedRoundTrip is { } rtt ? $"{rtt * 1000.0:F0}ms" : "-";
+            var baseRttText = _flow.BaseRoundTrip is { } baseRtt ? $"{baseRtt * 1000.0:F0}ms" : "-";
+            var lastRttText = _flow.LastRoundTrip is { } lastRtt ? $"{lastRtt * 1000.0:F0}ms" : "-";
+            return $"出力 {_outputCount} 取り込み {_capturedCount} ACK待ち破棄 {_flowDroppedCount} "
+                + $"カーソル延期 {_cursorDeferredCount} エンコーダ待ち破棄 {_encoderBusyDroppedCount} "
+                + $"ACK待ち {_flow.InFlightCount}枚({ackWaitMs:F0}ms) "
+                + $"RTT {rttText}(直近{lastRttText}/基準{baseRttText}) "
+                + $"送信待ち {_videoChannel.PendingSendCount} エンコーダ待ち {_encoder?.PendingCount ?? 0} "
+                + $"{_bitRate.Current / 1_000_000.0:F2}Mbps";
         }
     }
 
@@ -1390,13 +1563,18 @@ public sealed class ScreenStreamer : IDisposable
             var time = Now();
             if (_cursorPacer.Fire(time))
             {
-                // カーソルだけの更新。静止画の再送より先に、フレームレートで送る
-                var submitted = EncodeCurrent(time, isRefresh: false);
-                _cursorPacer.Encoded(submitted, time);
-                ScheduleRefresh();
-                return;
+                // カーソルだけの更新。送れない間は破棄やビットレート低下に数えず、短い間隔へ退避する
+                if (CanSendFrame(time))
+                {
+                    var submitted = EncodeCurrent(time, isRefresh: false, isCursorOnly: true);
+                    _cursorPacer.Encoded(submitted, time);
+                    ScheduleRefresh();
+                    return;
+                }
+                _cursorPacer.Deferred(time);
+                _cursorDeferredCount++;
             }
-            var canSend = _videoChannel.PendingSendCount < 4 && _flow.CanSend(time);
+            var canSend = CanSendFrame(time);
             var micros = Math.Max(NowMicros(), _lastPresentationTimeMicros + 1000);
             if (_refresh.Fire(time, canSend, micros))
             {
@@ -1434,7 +1612,8 @@ public sealed class ScreenStreamer : IDisposable
         _captureThread?.Join(TimeSpan.FromSeconds(2));
         Log.Write($"映像の内訳: 取り込み {_capturedCount} (時間切れ {_duplicationTimeoutCount}) "
             + $"出力 {_outputCount} レート制限 {_rateSkippedCount} "
-            + $"受信確認待ちの破棄 {_flowDroppedCount} エンコーダ待ちの破棄 {_encoderBusyDroppedCount} "
+            + $"受信確認待ちの破棄 {_flowDroppedCount} カーソル延期 {_cursorDeferredCount} "
+            + $"エンコーダ待ちの破棄 {_encoderBusyDroppedCount} "
             + $"変換とエンコードの最長 {_maxEncodeSeconds:F3} 秒 "
             + $"(変換 {_maxConvertSeconds:F3} 入力ビュー {_maxInputViewSeconds:F3} "
             + $"Blt {_maxBltSeconds:F3} 投入 {_maxSubmitSeconds:F3})");

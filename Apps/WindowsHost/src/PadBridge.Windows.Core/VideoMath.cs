@@ -80,6 +80,15 @@ public sealed class StillFrameRefresh
         Deadline = Math.Min(Deadline ?? double.PositiveInfinity, time + Interval);
     }
 
+    /// 輻輳で破棄した直後の最新画面を、ACK が届いた瞬間に待たずに送るための即時スケジュール。
+    public void SendNow(double time)
+    {
+        if (Deadline is { } deadline)
+        {
+            Deadline = Math.Min(deadline, time);
+        }
+    }
+
     /// Deadline になったら呼ぶ。今再送するなら true を返し、presentationTimeMicros を再送したフレームとして記憶する。
     public bool Fire(double time, bool canSend, long presentationTimeMicros)
     {
@@ -127,6 +136,9 @@ public sealed class StillFrameRefresh
 /// キャプチャと同じ間隔でエンコードし、速すぎる分は次の間隔まで待つ。
 public sealed class CursorFramePacer
 {
+    /// ACK 待ちで送れなかったときの再確認間隔。1/60 秒ごとに試し直して破棄数を膨らませない。
+    public const double RetryInterval = 0.1;
+
     private readonly double _interval;
     private bool _isDirty;
     private double _nextEncodeAt;
@@ -135,6 +147,9 @@ public sealed class CursorFramePacer
     {
         _interval = 1.0 / Math.Max(frameRate, 1);
     }
+
+    /// 未送信のカーソル更新が残っているか。
+    public bool IsDirty => _isDirty;
 
     /// 次にエンコードすべき時刻。送るものがなければ null。
     public double? Deadline => _isDirty ? _nextEncodeAt : null;
@@ -171,6 +186,23 @@ public sealed class CursorFramePacer
         {
             _isDirty = true;
             _nextEncodeAt = time + _interval;
+        }
+    }
+
+    /// ACK 待ち・送信待ちで送れなかったため、短い待機間隔へ退避する。
+    /// ビットレート低下の破棄には数えず、ACK が届いたら WakeNow で即座に送る。
+    public void Deferred(double time)
+    {
+        _isDirty = true;
+        _nextEncodeAt = time + RetryInterval;
+    }
+
+    /// ACK が届いた。未送信のカーソル更新があれば次の確認を今すぐ行う。
+    public void WakeNow(double time)
+    {
+        if (_isDirty)
+        {
+            _nextEncodeAt = Math.Min(_nextEncodeAt, time);
         }
     }
 

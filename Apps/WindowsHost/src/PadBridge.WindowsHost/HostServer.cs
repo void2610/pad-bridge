@@ -33,6 +33,7 @@ public sealed class HostServer : IDisposable
     // 名乗る前の接続と、接続元の確かめの同時数に上限を付ける
     private readonly ConnectionGate _connectionGate = new(maxPending: 8, maxVerifying: 4);
     private readonly BlockingCollection<(Action Action, bool IsInput)> _inputQueue = new();
+    private readonly InputTelemetry _inputTelemetry = new();
     private readonly InputInjector _injector;
     private readonly DisplaySelection _selection = new();
     private readonly System.Threading.Timer _idleTimer;
@@ -142,7 +143,7 @@ public sealed class HostServer : IDisposable
         _desktopKind = options.Desktop?.Current ?? DesktopKind.Default;
         _isScreenLocked = _desktopKind == DesktopKind.Blocked;
         _injector = new InputInjector(action => PostInput(action), options.Safety,
-            options.Desktop is null ? null : () => _desktopKind);
+            options.Desktop is null ? null : () => _desktopKind, _inputTelemetry);
         _idleTimer = new System.Threading.Timer(_ => ReleaseIdleSession(), null, Timeout.Infinite, Timeout.Infinite);
         _statsTimer = new System.Threading.Timer(_ => SendStats(), null, Timeout.Infinite, Timeout.Infinite);
         _displayTimer = new System.Threading.Timer(_ => RefreshDisplays(), null,
@@ -173,6 +174,7 @@ public sealed class HostServer : IDisposable
                     }
                     if (isInput && kind == DesktopKind.Blocked)
                     {
+                        _inputTelemetry.RecordDropped(InputDropReason.ScreenLocked);
                         continue;
                     }
                 }
@@ -194,6 +196,10 @@ public sealed class HostServer : IDisposable
         catch (InvalidOperationException)
         {
             // 終了処理中
+            if (isInput)
+            {
+                _inputTelemetry.RecordDropped(InputDropReason.ShuttingDown);
+            }
         }
     }
 
@@ -522,10 +528,18 @@ public sealed class HostServer : IDisposable
             case ControlMessage.MouseMove or ControlMessage.MouseButtonMessage or ControlMessage.Scroll
                 or ControlMessage.Key or ControlMessage.InsertText or ControlMessage.DesktopSwipe
                 or ControlMessage.ShowDock or ControlMessage.ReleaseHeldInput:
+                if (InputTelemetry.KindOf(message) is { } inputKind)
+                {
+                    _inputTelemetry.RecordReceived(inputKind);
+                }
                 // ロック画面・サインイン画面へは入力を渡さない (入力スレッドでも直前に確かめる)
                 if (_desktopKind != DesktopKind.Blocked)
                 {
                     PostInput(() => _injector.Handle(message));
+                }
+                else
+                {
+                    _inputTelemetry.RecordDropped(InputDropReason.ScreenLocked);
                 }
                 break;
             case ControlMessage.RequestKeyFrame:
@@ -587,6 +601,8 @@ public sealed class HostServer : IDisposable
         _isVideoQualityReduced = false;
         _videoRegion = VideoRegion.Full;
         _clientBuildCommit = null;
+        _inputTelemetry.Reset();
+        _statsTickCount = 0;
         Log.Write($"{deviceName} が接続しました");
         channel.Send(new ControlMessage.Welcome(_options.HostName, Status()));
         channel.Send(new ControlMessage.VoiceInputState(false));
@@ -773,7 +789,7 @@ public sealed class HostServer : IDisposable
         ScheduleStreamer(inherit);
     }
 
-    private void StopVideo()
+    private void StopVideo(bool abort = false)
     {
         _videoSuspendedForLock = false;
         _streamerGeneration++;
@@ -787,12 +803,23 @@ public sealed class HostServer : IDisposable
         SetSleepPrevention(false);
         var video = _video;
         _video = null;
-        video?.Close();
+        if (abort)
+        {
+            video?.Abort();
+        }
+        else
+        {
+            video?.Close();
+        }
         RestartIdleTimer(null);
     }
 
     private void CloseSession()
     {
+        if (_control is not null)
+        {
+            Log.Write($"切断時の入力集計: {_inputTelemetry.FormatSummary()}");
+        }
         StopVideo();
         var control = _control;
         _control = null;
@@ -863,17 +890,30 @@ public sealed class HostServer : IDisposable
     }
 
     private bool _loggedStats;
+    private int _statsTickCount;
 
     private void SendStats()
     {
         lock (_gate)
         {
+            if (_streamer is { } streamer && streamer.IsStalledForReset())
+            {
+                Log.Write($"映像の受信確認が長時間届かないため映像用の接続をリセットします: "
+                    + $"{streamer.DiagnosticSummary()} / {_inputTelemetry.FormatSummary()}");
+                StopVideo(abort: true);
+                StateChanged?.Invoke();
+                return;
+            }
             if (_control is not null && _streamer?.Stats(_videoFrameRate) is { } stats)
             {
                 if (!_loggedStats)
                 {
                     _loggedStats = true;
                     Log.Write($"映像の状態を送ります: {stats.Codec} {stats.Width}x{stats.Height} {stats.BitRate}bps RTT {stats.RoundTripMillis}ms");
+                }
+                if (++_statsTickCount == 1 || _statsTickCount % 5 == 0)
+                {
+                    Log.Write($"定期状態: {_streamer.DiagnosticSummary()} / {_inputTelemetry.FormatSummary()}");
                 }
                 _control.Send(new ControlMessage.VideoStatsMessage(stats));
             }

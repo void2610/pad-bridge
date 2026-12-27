@@ -137,6 +137,21 @@ public sealed class MessageChannel : IDisposable
         }
     }
 
+    /// OS の送信バッファに残った古いデータを即座に捨てて接続をリセットする (RST)。
+    /// 映像チャネルの途絶回復時だけ使う。
+    public void Abort()
+    {
+        try
+        {
+            _client.Client.LingerState = new LingerOption(true, 0);
+        }
+        catch
+        {
+            // すでに閉じている
+        }
+        Close();
+    }
+
     public void Close()
     {
         if (Interlocked.Exchange(ref _closed, 1) != 0)

@@ -46,6 +46,7 @@ sealed class Tests
         ServiceConfigs();
         SupervisorPolicies();
         InboundLimits();
+        InputTelemetries();
         Console.WriteLine($"passed={_passed} failed={Failed}");
     }
 
@@ -278,14 +279,32 @@ sealed class Tests
     private void FlowControl()
     {
         var flow = new VideoFlowControl();
-        // ACK を返すと分かるまでは破棄しない (古い iPad アプリ対策)
-        for (var i = 0; i < 10; i++)
+        // 最初の ACK が返るまでは 1 枚だけ送って待機し、InitialAckGrace 経過後は古い iPad 向けに開放する
+        Check(flow.CanSend(0), "最初の 1 枚は送る");
+        flow.Sent(0, true, 1000, 0);
+        Check(flow.IsWaitingForInitialAck(0.016), "初回 ACK 待ちを判定できる");
+        Check(!flow.CanSend(0.016), "最初の ACK 前は 2 枚目を流し込まない");
+        Check(!flow.CanSend(1.9), "猶予内は待機する");
+        Check(!flow.IsWaitingForInitialAck(VideoFlowControl.InitialAckGrace), "猶予後は初回 ACK 待ち解除");
+        for (var i = 1; i < 10; i++)
         {
-            Check(flow.CanSend(i * 0.016), "ACK 前は破棄しない");
-            flow.Sent(i * 1000, false, 1000, i * 0.016);
+            var t = VideoFlowControl.InitialAckGrace + i * 0.016;
+            Check(flow.CanSend(t), "ACK 未対応の古い iPad には猶予後に破棄せず送る");
+            flow.Sent(i * 1000, false, 1000, t);
         }
-        flow.Received(0, 0.2);
+        flow.Received(0, VideoFlowControl.InitialAckGrace + 0.2);
         Check(flow.IsAcknowledged, "ACK で判明する");
+
+        // 低帯域で 1 枚だけ長い RTT の ACK が返っただけでは MaxInFlight を超えてバーストしない
+        var singleSlowAck = new VideoFlowControl(isAcknowledged: true);
+        singleSlowAck.Sent(1, false, 45_000, 0.0);
+        singleSlowAck.Received(1, 1.4); // 1 枚だけ 1.4s の ACK
+        for (var i = 2; i <= 4; i++)
+        {
+            Check(singleSlowAck.CanSend(1.4 + (i - 2) * 0.016), $"単発遅 ACK 後 {i - 1} 枚目は許可");
+            singleSlowAck.Sent(i, false, 10_000, 1.4 + (i - 2) * 0.016);
+        }
+        Check(!singleSlowAck.CanSend(1.45), "直近 ACK が 1 枚だけでは MaxInFlight を超えてバーストしない");
 
         // ACK 待ちが 3 フレームに達したら止める (RTT の見積もりがない間)
         flow = new VideoFlowControl(isAcknowledged: true);
@@ -295,9 +314,62 @@ sealed class Tests
             flow.Sent(i, false, 100, 0);
         }
         Check(!flow.CanSend(0.01), "ACK 待ち 3 フレームで止める");
-        // 2 秒 ACK が来なければ待つのをやめる
-        Check(flow.CanSend(2.0), "詰まったら待つのをやめる");
-        Equal(0, flow.InFlightCount, "詰まった分を捨てる");
+        // 2 秒 ACK が来なくても _inFlight を空にして追加送信しない (TCP バッファ滞留の防止)
+        Check(!flow.CanSend(2.0), "2 秒たっても追加送信しない");
+        Equal(3, flow.InFlightCount, "送信済み記録を捨てない");
+        Check(!flow.ShouldResetConnection(3.9), "4 秒未満では接続リセットしない");
+        Check(flow.ShouldResetConnection(4.0), "4 秒間 ACK が一切無ければ接続リセット対象");
+        // 遅れて届いた古いフレームの ACK も捨てずに突き合わせられる
+        var lateDelivery = flow.Received(0, 3.5);
+        Equal(100, lateDelivery.Bytes, "遅れた ACK でも到達量を測れる");
+        Equal(2, flow.InFlightCount, "遅れた ACK で先頭が消化される");
+        Check(flow.AckWaitDuration(3.6) < 0.2, "ACK が届けば待機時間がリセットされる");
+        Check(!flow.ShouldResetConnection(3.6), "ACK が届けばリセット対象から外れる");
+
+        // ACK を返さない古い iPad アプリでは、長時間たっても接続リセットしない
+        flow = new VideoFlowControl(isAcknowledged: false);
+        flow.Sent(1, false, 1000, 0);
+        Check(!flow.ShouldResetConnection(10.0), "ACK 未対応の相手はリセットしない");
+        Equal(0.0, flow.AckWaitDuration(10.0), "ACK 未対応の待機時間は 0");
+
+        // 遅い回線でも ACK が少しずつ届いていれば接続リセットにならず、深刻な滞留では 1 枚ずつに絞る
+        flow = new VideoFlowControl(isAcknowledged: true);
+        flow.Sent(10, false, 1000, 0.0);
+        flow.Received(10, 0.02); // BaseRoundTrip = 20ms
+        flow.Sent(20, false, 20_000, 1.0);
+        Check(flow.CanSend(1.02), "滞留前なら 2 枚目も送れる");
+        Check(!flow.CanSend(1.0 + 0.02 + VideoFlowControl.SevereQueueingDelay),
+            "深刻な滞留 (基準 RTT + 0.25 秒以上) では 1 枚待ちでも追加送信しない");
+        flow.Received(20, 1.6);
+        Check(flow.CanSend(1.6), "1 枚目の ACK が届いて空になればすぐ次を送れる");
+        Check(!flow.ShouldResetConnection(1.6), "遅い回線でも ACK が届いていればリセットしない");
+        // 1.5 秒ごとに ACK が返る 300kbps 相当の回線で 10 秒続けてもリセットされず RTT が測れる
+        var slowFlow = new VideoFlowControl(isAcknowledged: true);
+        slowFlow.Sent(1, false, 1000, 0);
+        slowFlow.Received(1, 0.01);
+        var slowNow = 0.1;
+        var slowPts = 2L;
+        var resetTriggered = false;
+        var matchedAcks = 0;
+        for (var step = 0; step < 6; step++)
+        {
+            Check(slowFlow.CanSend(slowNow), $"遅い回線 step {step} 送信許可");
+            slowFlow.Sent(slowPts, false, 40_000, slowNow);
+            Check(!slowFlow.CanSend(slowNow + 0.5), $"遅い回線 step {step} 滞留中は追加しない");
+            slowNow += 1.2;
+            if (slowFlow.ShouldResetConnection(slowNow))
+            {
+                resetTriggered = true;
+            }
+            var d = slowFlow.Received(slowPts, slowNow);
+            if (d.Bytes > 0 && d.RoundTrip is > 0)
+            {
+                matchedAcks++;
+            }
+            slowPts++;
+        }
+        Check(!resetTriggered, "遅いが生存している回線では接続リセットしない");
+        Equal(6, matchedAcks, "すべての ACK が孤児にならず突き合わされる");
 
         // ACK は累積で、その時刻以下を到達扱いにする。回線が埋まっていた時間も返す
         flow = new VideoFlowControl(isAcknowledged: true);
@@ -416,6 +488,10 @@ sealed class Tests
         refresh.Captured(isSent: false, time: 2.0);
         Check(!refresh.Fire(2.25, canSend: false, 4000), "輻輳中は再送しない");
         Check(refresh.Fire(2.35, canSend: true, 4000), "輻輳が解けたら再送する");
+        // ACK 到達時は 0.25 秒待たずに即座に最新画面を再送できる
+        refresh.Captured(isSent: false, time: 5.0);
+        refresh.SendNow(5.02);
+        Check(refresh.Fire(5.02, canSend: true, 5000), "SendNow で ACK 直後に即座に再送する");
     }
 
     private void CursorFramePacing()
@@ -471,6 +547,16 @@ sealed class Tests
         }
         Check(sent is >= 55 and <= 70,
             $"速いカーソル更新もフレームレートまで (sent={sent})");
+
+        // ACK 待ちで送れないときは 0.1 秒間隔へ退避し、ACK 到達時に WakeNow で即座に送る
+        pacer = new CursorFramePacer(60);
+        pacer.Deferred(time: 1.0);
+        Check(pacer.IsDirty, "退避中は未送信状態");
+        Check(!pacer.Fire(1.02), "1/60 秒後には再試行しない");
+        Check(pacer.Fire(1.1), "RetryInterval 後に再確認する");
+        pacer.Deferred(time: 2.0);
+        pacer.WakeNow(time: 2.01);
+        Check(pacer.Fire(2.01), "ACK 到達後は WakeNow で即座に送る");
     }
 
     private void CaptureSizes()
@@ -1191,5 +1277,35 @@ sealed class Tests
         var longText = "{\"insertText\":{\"_0\":\"" + new string('a', 9000) + "\"}}";
         Check(ControlMessageJson.Decode(Encoding.UTF8.GetBytes(longText)) is null,
             "長すぎる文字入力を読み飛ばす");
+    }
+
+    private void InputTelemetries()
+    {
+        var telemetry = new InputTelemetry();
+        Equal("入力受信 0 入力破棄 0", telemetry.FormatSummary(), "初期状態");
+        Equal<InputKind?>(InputKind.MouseMove,
+            InputTelemetry.KindOf(new ControlMessage.MouseMove(new NormalizedPoint(0.5, 0.5))), "マウス移動の分類");
+        Equal<InputKind?>(InputKind.InsertText,
+            InputTelemetry.KindOf(new ControlMessage.InsertText("secret-text")), "文字入力の分類");
+        Equal<InputKind?>(null, InputTelemetry.KindOf(new ControlMessage.RequestKeyFrame()), "入力以外は null");
+
+        telemetry.RecordReceived(InputKind.MouseMove);
+        telemetry.RecordReceived(InputKind.MouseMove);
+        telemetry.RecordReceived(InputKind.MouseButton);
+        telemetry.RecordReceived(InputKind.Key);
+        telemetry.RecordReceived(InputKind.InsertText);
+        telemetry.RecordDropped(InputDropReason.ScreenLocked);
+        telemetry.RecordDropped(InputDropReason.SendFailed);
+
+        Equal(5L, telemetry.TotalReceived(), "受信合計");
+        Equal(2L, telemetry.TotalDropped(), "破棄合計");
+        var summary = telemetry.FormatSummary();
+        Check(summary.Contains("入力受信 5(移動2 ボタン1 キー1 文字1)"), $"受信集計の書式 ({summary})");
+        Check(summary.Contains("入力破棄 2(ロック中1 送信失敗1)"), $"破棄集計の書式 ({summary})");
+        Check(!summary.Contains("secret"), "入力の中身を含めない");
+
+        telemetry.Reset();
+        Equal(0L, telemetry.TotalReceived(), "リセット後の受信");
+        Equal(0L, telemetry.TotalDropped(), "リセット後の破棄");
     }
 }
