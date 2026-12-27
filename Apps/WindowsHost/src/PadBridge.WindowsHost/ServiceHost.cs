@@ -342,7 +342,7 @@ public static class ServiceHost
                 return 0;
             case ServiceControlInterrogate:
                 ReportStatus(StopRequested.IsSet ? ServiceStopPending : ServiceRunning,
-                    waitHint: StopRequested.IsSet ? 10000 : 0);
+                    waitHint: StopRequested.IsSet ? 10000u : 0u);
                 return 0;
             case ServiceControlSessionChange:
                 // セッションの切り替わりは監督ループがすぐ気づくよう、待ちを解くだけにする
