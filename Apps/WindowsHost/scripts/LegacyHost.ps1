@@ -273,10 +273,13 @@ public static class PadBridgeLegacyLauncher
             }
             try
             {
+                // Desktop は指定しない。セッション 0 から winsta0\default を名指しすると
+                // 付け先のデスクトップへのアクセスが無く、DLL 初期化失敗 (0xC0000142) で
+                // すぐに終わる (w1 で実測)。指定しなければトークンのセッションの
+                // 既定のデスクトップで起動する
                 var startup = new StartupInfo
                 {
                     Size = Marshal.SizeOf<StartupInfo>(),
-                    Desktop = @"winsta0\default",
                     Flags = 0x00000001,
                     ShowWindow = 1,
                 };
