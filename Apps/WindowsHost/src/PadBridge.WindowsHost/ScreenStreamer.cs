@@ -122,7 +122,9 @@ public sealed class ScreenStreamer : IDisposable
             // 取り込む出力を持つアダプターでデバイスを作る (別の GPU の出力は複製できない)
             (adapter, _duplicationOutput) = FindDuplicationOutput(_display);
         }
-        D3D11.D3D11CreateDevice(adapter, DriverType.Hardware,
+        // アダプターを指定するときは DriverType.Unknown でなければならない
+        D3D11.D3D11CreateDevice(adapter,
+            adapter is null ? DriverType.Hardware : DriverType.Unknown,
             DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
             [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0],
             out _device, out _context).CheckError();
