@@ -13,6 +13,20 @@ public sealed class TailscaleVerifier(string tailscalePath, IReadOnlyList<string
 
     public async Task<ServicePeerPolicy.Decision> VerifyAsync(IPAddress remoteAddress)
     {
+        try
+        {
+            return await VerifyCoreAsync(remoteAddress);
+        }
+        catch (Exception e)
+        {
+            // 応答の形が違うなど、確かめられなかった相手は断る
+            Log.Write($"接続元を確かめられなかったので断ります: {e.Message}");
+            return ServicePeerPolicy.Decision.DeniedUnverified;
+        }
+    }
+
+    private async Task<ServicePeerPolicy.Decision> VerifyCoreAsync(IPAddress remoteAddress)
+    {
         var ownAddresses = LocalAddresses.ReadAll();
         // ループバックと自分のアドレスは、問い合わせるまでもなく断る
         var early = ServicePeerPolicy.Decide(remoteAddress, ownAddresses, null, null, allowedStableIds);

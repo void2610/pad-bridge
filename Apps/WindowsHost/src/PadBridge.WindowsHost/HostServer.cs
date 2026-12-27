@@ -356,68 +356,95 @@ public sealed class HostServer : IDisposable
 
     private async Task AcceptAsync(TcpClient client)
     {
-        var address = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
-        if (address is null)
+        var pendingEntered = false;
+        MessageChannel? channel = null;
+        try
         {
-            client.Close();
-            return;
-        }
-        if (_options.Verifier is { } verifier)
-        {
-            if (!_connectionGate.TryEnterVerifying())
+            var address = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+            if (address is null)
             {
-                Log.Write($"確かめ中の接続が多いので断りました: {address}");
                 client.Close();
                 return;
             }
-            ServicePeerPolicy.Decision decision;
-            try
+            if (_options.Verifier is { } verifier)
             {
-                decision = await verifier.VerifyAsync(address);
+                if (!_connectionGate.TryEnterVerifying())
+                {
+                    Log.Write($"確かめ中の接続が多いので断りました: {address}");
+                    client.Close();
+                    return;
+                }
+                ServicePeerPolicy.Decision decision;
+                try
+                {
+                    decision = await verifier.VerifyAsync(address);
+                }
+                finally
+                {
+                    _connectionGate.ExitVerifying();
+                }
+                if (!ServicePeerPolicy.IsAllowed(decision) || _stopped)
+                {
+                    Log.Write($"接続を断りました: {address} ({decision})");
+                    client.Close();
+                    return;
+                }
+                Log.Write($"接続を許可しました: {address} ({decision})");
             }
-            finally
+            else if (!PeerAddressPolicy.IsAllowed(address, LocalAddresses.Read()))
             {
-                _connectionGate.ExitVerifying();
-            }
-            if (!ServicePeerPolicy.IsAllowed(decision) || _stopped)
-            {
-                Log.Write($"接続を断りました: {address} ({decision})");
+                Log.Write($"LAN と Tailscale の外からの接続を断りました: {address}");
                 client.Close();
                 return;
             }
-            Log.Write($"接続を許可しました: {address} ({decision})");
-        }
-        else if (!PeerAddressPolicy.IsAllowed(address, LocalAddresses.Read()))
-        {
-            Log.Write($"LAN と Tailscale の外からの接続を断りました: {address}");
-            client.Close();
-            return;
-        }
-        if (!_connectionGate.TryEnterPending())
-        {
-            Log.Write($"名乗る前の接続が多いので断りました: {address}");
-            client.Close();
-            return;
-        }
-        var channel = new MessageChannel(client);
-        channel.Received += OnReceived;
-        channel.Closed += OnClosed;
-        lock (_gate)
-        {
-            _pending.Add(channel);
-        }
-        channel.StartReading();
-        // 名乗らない接続は閉じる
-        _ = Task.Delay(PendingTimeout).ContinueWith(_ =>
-        {
+            if (!_connectionGate.TryEnterPending())
+            {
+                Log.Write($"名乗る前の接続が多いので断りました: {address}");
+                client.Close();
+                return;
+            }
+            pendingEntered = true;
+            channel = new MessageChannel(client);
+            channel.Received += OnReceived;
+            channel.Closed += OnClosed;
             lock (_gate)
             {
-                if (RemovePending(channel))
-                {
-                    channel.Close();
-                }
+                _pending.Add(channel);
             }
-        });
+            // 一覧に入ったあとは、閉じるときに RemovePending が上限の数を戻す
+            pendingEntered = false;
+            channel.StartReading();
+            // 名乗らない接続は閉じる
+            var pendingChannel = channel;
+            _ = Task.Delay(PendingTimeout).ContinueWith(_ =>
+            {
+                lock (_gate)
+                {
+                    if (RemovePending(pendingChannel))
+                    {
+                        pendingChannel.Close();
+                    }
+                }
+            });
+        }
+        catch (Exception e)
+        {
+            // 確かめられなかった相手は、どの例外でも断って閉じる。接続を残さない
+            Log.Write($"接続の受け付けに失敗したので断りました: {e.Message}");
+            if (pendingEntered)
+            {
+                _connectionGate.ExitPending();
+            }
+            if (channel is not null)
+            {
+                lock (_gate)
+                {
+                    RemovePending(channel);
+                }
+                channel.Close();
+            }
+            client.Close();
+        }
     }
 
     /// 名乗る前の接続の一覧から外す。外せたら上限の数も戻す。_gate の中で呼ぶ。

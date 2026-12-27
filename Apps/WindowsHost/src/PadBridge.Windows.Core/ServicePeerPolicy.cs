@@ -20,7 +20,11 @@ public static class TailscaleJson
         {
             using var document = JsonDocument.Parse(json.ToArray());
             var root = document.RootElement;
-            if (!root.TryGetProperty("Node", out var node)
+            // TryGetProperty はオブジェクトでない要素に呼ぶと InvalidOperationException を投げるので、
+            // 形を先に確かめる。Node が null・文字列・配列の応答は信用しない
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("Node", out var node)
+                || node.ValueKind != JsonValueKind.Object
                 || !node.TryGetProperty("StableID", out var stableId)
                 || stableId.ValueKind != JsonValueKind.String
                 || string.IsNullOrEmpty(stableId.GetString())
@@ -31,22 +35,24 @@ public static class TailscaleJson
             }
             string? os = null;
             if (node.TryGetProperty("Hostinfo", out var hostinfo)
+                && hostinfo.ValueKind == JsonValueKind.Object
                 && hostinfo.TryGetProperty("OS", out var osElement)
                 && osElement.ValueKind == JsonValueKind.String)
             {
                 os = osElement.GetString();
             }
-            // UserProfile が Node と食い違う出力は信用しない
+            // UserProfile が Node と食い違う・形が違う出力は信用しない
             if (root.TryGetProperty("UserProfile", out var profile)
-                && profile.TryGetProperty("ID", out var profileId)
-                && profileId.TryGetInt64(out var profileUserId)
-                && profileUserId != userId)
+                && (profile.ValueKind != JsonValueKind.Object
+                    || (profile.TryGetProperty("ID", out var profileId)
+                        && profileId.TryGetInt64(out var profileUserId)
+                        && profileUserId != userId)))
             {
                 return null;
             }
             return new TailscalePeer(stableId.GetString()!, userId, os);
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
         {
             return null;
         }
@@ -59,6 +65,10 @@ public static class TailscaleJson
         {
             using var document = JsonDocument.Parse(json.ToArray());
             var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
             // 止まっている・未ログインのときは自分を特定できないので断る側に倒す
             if (root.TryGetProperty("BackendState", out var state)
                 && state.ValueKind == JsonValueKind.String
@@ -67,6 +77,7 @@ public static class TailscaleJson
                 return null;
             }
             if (!root.TryGetProperty("Self", out var self)
+                || self.ValueKind != JsonValueKind.Object
                 || !self.TryGetProperty("ID", out var id)
                 || id.ValueKind != JsonValueKind.String
                 || string.IsNullOrEmpty(id.GetString())
@@ -88,7 +99,7 @@ public static class TailscaleJson
             }
             return new TailscaleSelf(id.GetString()!, userId, addresses);
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
         {
             return null;
         }
