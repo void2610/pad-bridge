@@ -92,6 +92,8 @@ public sealed class ScreenStreamer : IDisposable
     private double _lastViewSeconds;
     private double _lastBltSeconds;
     private double _lastCursorSeconds;
+    private double _lastSetStreamSeconds;
+    private double _lastDisposeSeconds;
     private double _startedAt;
 
     public int OutputWidth { get; }
@@ -628,7 +630,8 @@ public sealed class ScreenStreamer : IDisposable
         if (convertSeconds > 0.1)
         {
             Log.Write($"変換に {convertSeconds:F3} 秒かかりました "
-                + $"(入力ビュー {_lastViewSeconds:F3} カーソル {_lastCursorSeconds:F3} Blt {_lastBltSeconds:F3} "
+                + $"(入力ビュー {_lastViewSeconds:F3} カーソル {_lastCursorSeconds:F3} "
+                + $"設定 {_lastSetStreamSeconds:F3} Blt {_lastBltSeconds:F3} 解放 {_lastDisposeSeconds:F3} "
                 + $"取り込み {_capturedCount} 出力 {_outputCount})");
         }
         var submitStartedAt = Now();
@@ -891,6 +894,8 @@ public sealed class ScreenStreamer : IDisposable
     {
         attemptedCursorStream = false;
         _lastCursorSeconds = 0;
+        _lastSetStreamSeconds = 0;
+        _lastDisposeSeconds = 0;
         _videoDevice ??= _device!.QueryInterface<ID3D11VideoDevice>();
         _videoContext ??= _context!.QueryInterface<ID3D11VideoContext>();
         if (_processor is not null && _processorSourceSize != _sourceSize)
@@ -965,7 +970,7 @@ public sealed class ScreenStreamer : IDisposable
                 && _cursorConverted is { HasInvert: true });
         var source = useCpuCursor ? ComposeCursor() : _lastSource!;
         var viewStartedAt = Now();
-        using var inputView = _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
+        var inputView = _videoDevice.CreateVideoProcessorInputView(source, _processorEnumerator!,
             new VideoProcessorInputViewDescription
             {
                 FourCC = 0,
@@ -979,9 +984,11 @@ public sealed class ScreenStreamer : IDisposable
         var sourceRect = new Vortice.RawRect(sourceLeft, sourceTop,
             sourceLeft + Math.Max((int)(_region.Width * _sourceSize.Width), 2),
             sourceTop + Math.Max((int)(_region.Height * _sourceSize.Height), 2));
+        var setStreamStartedAt = Now();
         _videoContext.VideoProcessorSetStreamSourceRect(_processor, 0, true, sourceRect);
         _videoContext.VideoProcessorSetStreamDestRect(_processor, 0, true,
             new Vortice.RawRect(0, 0, OutputWidth, OutputHeight));
+        _lastSetStreamSeconds += Now() - setStreamStartedAt;
         var streams = new List<VideoProcessorStream>
         {
             new()
@@ -1021,6 +1028,7 @@ public sealed class ScreenStreamer : IDisposable
                         },
                     });
                 _lastCursorSeconds = Now() - cursorStartedAt;
+                setStreamStartedAt = Now();
                 _videoContext.VideoProcessorSetStreamSourceRect(_processor, 1, true,
                     new Vortice.RawRect(placed.Source.X, placed.Source.Y,
                         placed.Source.X + placed.Source.Width,
@@ -1030,6 +1038,7 @@ public sealed class ScreenStreamer : IDisposable
                         placed.Dest.X + placed.Dest.Width,
                         placed.Dest.Y + placed.Dest.Height));
                 _videoContext.VideoProcessorSetStreamAlpha(_processor, 1, true, 1.0f);
+                _lastSetStreamSeconds += Now() - setStreamStartedAt;
                 streams.Add(new VideoProcessorStream
                 {
                     Enable = true,
@@ -1050,7 +1059,10 @@ public sealed class ScreenStreamer : IDisposable
         }
         finally
         {
+            var disposeStartedAt = Now();
             cursorView?.Dispose();
+            inputView.Dispose();
+            _lastDisposeSeconds = Now() - disposeStartedAt;
         }
     }
 
