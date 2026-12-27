@@ -808,10 +808,26 @@ try {
     # ---- サービスの登録 ----
     $binaryPath = '"' + $InstalledExe + '" --service --config "' + $ConfigPath + '"'
     if ($serviceExisted) {
-        $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
-        & $sc config $ServiceName binPath= $binaryPath start= auto | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "サービスの更新に失敗しました (sc.exe config: $LASTEXITCODE)"
+        $existingService = Get-CimInstance Win32_Service `
+            -Filter "Name = '$ServiceName'" -ErrorAction SilentlyContinue
+        if (-not $existingService -or
+            $existingService.PathName.Trim() -ne $binaryPath -or
+            $existingService.StartMode -ne 'Auto') {
+            # PowerShell から sc.exe へ引用符入りのパスを渡すと壊れる
+            # (エラー 1639) ので、コマンドラインをそのまま組み立てて起動する。
+            # 登録が同じ更新では、そもそも sc.exe config を呼ばない
+            $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
+            $startInfo = New-Object Diagnostics.ProcessStartInfo
+            $startInfo.FileName = $sc
+            $startInfo.Arguments = 'config ' + $ServiceName + ' binPath= "' +
+                $binaryPath.Replace('"', '\"') + '" start= auto'
+            $startInfo.UseShellExecute = $false
+            $startInfo.CreateNoWindow = $true
+            $process = [Diagnostics.Process]::Start($startInfo)
+            $process.WaitForExit()
+            if ($process.ExitCode -ne 0) {
+                throw "サービスの更新に失敗しました (sc.exe config: $($process.ExitCode))"
+            }
         }
     } else {
         New-Service -Name $ServiceName -BinaryPathName $binaryPath `
