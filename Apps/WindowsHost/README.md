@@ -153,7 +153,9 @@ install は、今の Host (`%LOCALAPPDATA%\Programs\PadBridge`) を止めて
 ポート 29610 を引き継ぐ。実行プロセスが 60 秒以内に Tailscale のアドレスで
 待ち受けなければ失敗として元に戻し、元の Host をサインイン中のセッションの
 普通の権限で、今の起動の引数のまま起動し直して、待ち受けまで確かめる。
-戻し方が使えるかは、元の Host を止める前に確かめる。更新に失敗したときは
+戻し方は一時的なスケジュール タスクでサインイン中の利用者として起動し、
+タスクはすぐ消す。戻し方が使えるかは、元の Host を止める前に確かめる。
+更新に失敗したときは
 前の版のサービスに戻し、その待ち受けまで確かめる。
 スクリプトは `scripts` フォルダごと使う (`LegacyHost.ps1` が必要)。
 ファイアウォールの規則は
@@ -171,9 +173,9 @@ install は、今の Host (`%LOCALAPPDATA%\Programs\PadBridge`) を止めて
 
 戻すときは管理者の PowerShell で uninstall スクリプトを実行する。
 足したもの (サービス、足したファイアウォールの規則、Program Files の下の置き場所)
-を全部消す。`-RestartLegacyHost` を付けると今までの Host をサインイン中の
-セッションの普通の権限で起動し直し、待ち受けまで確かめる
-(すでに動いていれば起動し直さない)。
+を全部消す。`-RestartLegacyHost` を付けると今までの Host を一時的な
+スケジュール タスクでサインイン中のセッションの普通の権限で起動し直し、
+待ち受けまで確かめる (すでに動いていれば起動し直さない。タスクはすぐ消す)。
 
 ```powershell
 .\Apps\WindowsHost\scripts\uninstall-service.ps1 -RestartLegacyHost
