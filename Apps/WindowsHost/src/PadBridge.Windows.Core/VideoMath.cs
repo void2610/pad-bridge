@@ -80,6 +80,15 @@ public sealed class StillFrameRefresh
         Deadline = Math.Min(Deadline ?? double.PositiveInfinity, time + Interval);
     }
 
+    /// 輻輳で破棄した直後の最新画面を、ACK が届いた瞬間に待たずに送るための即時スケジュール。
+    public void SendNow(double time)
+    {
+        if (Deadline is { } deadline)
+        {
+            Deadline = Math.Min(deadline, time);
+        }
+    }
+
     /// Deadline になったら呼ぶ。今再送するなら true を返し、presentationTimeMicros を再送したフレームとして記憶する。
     public bool Fire(double time, bool canSend, long presentationTimeMicros)
     {
@@ -118,4 +127,85 @@ public sealed class StillFrameRefresh
             _isSettled = true;
         }
     }
+}
+
+/// 画面が止まっていてカーソルだけが動くとき、カーソルを合成したフレームを
+/// フレームレートどおりに送るための間隔の判断。
+/// 静止画の再送 (StillFrameRefresh) は 0.1 秒間隔なので、カーソルの更新を
+/// そちらへ回すと 10fps になってしまう。カーソルだけの更新は通常の
+/// キャプチャと同じ間隔でエンコードし、速すぎる分は次の間隔まで待つ。
+public sealed class CursorFramePacer
+{
+    /// ACK 待ちで送れなかったときの再確認間隔。1/60 秒ごとに試し直して破棄数を膨らませない。
+    public const double RetryInterval = 0.1;
+
+    private readonly double _interval;
+    private bool _isDirty;
+    private double _nextEncodeAt;
+
+    public CursorFramePacer(int frameRate)
+    {
+        _interval = 1.0 / Math.Max(frameRate, 1);
+    }
+
+    /// 未送信のカーソル更新が残っているか。
+    public bool IsDirty => _isDirty;
+
+    /// 次にエンコードすべき時刻。送るものがなければ null。
+    public double? Deadline => _isDirty ? _nextEncodeAt : null;
+
+    /// カーソルが動いた。今すぐエンコードしてよければ true。
+    /// lastEncodedAt は最後にエンコードへ渡した時刻 (通常のフレームも含む)。
+    public bool Moved(double time, double lastEncodedAt)
+    {
+        _isDirty = true;
+        // 通常のフレームのレート制限と同じ余裕を持たせる (タイマーの粒度で落とさないため)
+        var dueAt = lastEncodedAt + _interval - 0.002;
+        if (time >= dueAt)
+        {
+            // 呼び出し側が今送る。期限を今のままにするとタイマーも送って二重になる
+            _nextEncodeAt = time + _interval;
+            return true;
+        }
+        _nextEncodeAt = dueAt;
+        return false;
+    }
+
+    /// Deadline になったら呼ぶ。今エンコードするなら true。
+    public bool Fire(double time) => _isDirty && time >= _nextEncodeAt;
+
+    /// エンコードを試した結果。渡せなかった分は次の間隔で送り直す
+    /// (最後のカーソル位置を落とさないため)。
+    public void Encoded(bool submitted, double time)
+    {
+        if (submitted)
+        {
+            _isDirty = false;
+        }
+        else
+        {
+            _isDirty = true;
+            _nextEncodeAt = time + _interval;
+        }
+    }
+
+    /// ACK 待ち・送信待ちで送れなかったため、短い待機間隔へ退避する。
+    /// ビットレート低下の破棄には数えず、ACK が届いたら WakeNow で即座に送る。
+    public void Deferred(double time)
+    {
+        _isDirty = true;
+        _nextEncodeAt = time + RetryInterval;
+    }
+
+    /// ACK が届いた。未送信のカーソル更新があれば次の確認を今すぐ行う。
+    public void WakeNow(double time)
+    {
+        if (_isDirty)
+        {
+            _nextEncodeAt = Math.Min(_nextEncodeAt, time);
+        }
+    }
+
+    /// 通常のフレームでカーソル位置も送れた。
+    public void Clear() => _isDirty = false;
 }

@@ -26,6 +26,7 @@ sealed class Tests
         FlowControl();
         BitRate();
         StillRefresh();
+        CursorFramePacing();
         CaptureSizes();
         Regions();
         DisplayLists();
@@ -39,6 +40,14 @@ sealed class Tests
         InputSafetyGates();
         EncoderPendingWatchdogs();
         ReachableAddressSelection();
+        ServicePeerDecisions();
+        AccessMaskDecisions();
+        DesktopClassifications();
+        ServiceConfigs();
+        SupervisorPolicies();
+        InboundLimits();
+        InputTelemetries();
+        BuildCommitPolicies();
         Console.WriteLine($"passed={_passed} failed={Failed}");
     }
 
@@ -271,14 +280,32 @@ sealed class Tests
     private void FlowControl()
     {
         var flow = new VideoFlowControl();
-        // ACK を返すと分かるまでは破棄しない (古い iPad アプリ対策)
-        for (var i = 0; i < 10; i++)
+        // 最初の ACK が返るまでは 1 枚だけ送って待機し、InitialAckGrace 経過後は古い iPad 向けに開放する
+        Check(flow.CanSend(0), "最初の 1 枚は送る");
+        flow.Sent(0, true, 1000, 0);
+        Check(flow.IsWaitingForInitialAck(0.016), "初回 ACK 待ちを判定できる");
+        Check(!flow.CanSend(0.016), "最初の ACK 前は 2 枚目を流し込まない");
+        Check(!flow.CanSend(1.9), "猶予内は待機する");
+        Check(!flow.IsWaitingForInitialAck(VideoFlowControl.InitialAckGrace), "猶予後は初回 ACK 待ち解除");
+        for (var i = 1; i < 10; i++)
         {
-            Check(flow.CanSend(i * 0.016), "ACK 前は破棄しない");
-            flow.Sent(i * 1000, false, 1000, i * 0.016);
+            var t = VideoFlowControl.InitialAckGrace + i * 0.016;
+            Check(flow.CanSend(t), "ACK 未対応の古い iPad には猶予後に破棄せず送る");
+            flow.Sent(i * 1000, false, 1000, t);
         }
-        flow.Received(0, 0.2);
+        flow.Received(0, VideoFlowControl.InitialAckGrace + 0.2);
         Check(flow.IsAcknowledged, "ACK で判明する");
+
+        // 低帯域で 1 枚だけ長い RTT の ACK が返っただけでは MaxInFlight を超えてバーストしない
+        var singleSlowAck = new VideoFlowControl(isAcknowledged: true);
+        singleSlowAck.Sent(1, false, 45_000, 0.0);
+        singleSlowAck.Received(1, 1.4); // 1 枚だけ 1.4s の ACK
+        for (var i = 2; i <= 4; i++)
+        {
+            Check(singleSlowAck.CanSend(1.4 + (i - 2) * 0.016), $"単発遅 ACK 後 {i - 1} 枚目は許可");
+            singleSlowAck.Sent(i, false, 10_000, 1.4 + (i - 2) * 0.016);
+        }
+        Check(!singleSlowAck.CanSend(1.45), "直近 ACK が 1 枚だけでは MaxInFlight を超えてバーストしない");
 
         // ACK 待ちが 3 フレームに達したら止める (RTT の見積もりがない間)
         flow = new VideoFlowControl(isAcknowledged: true);
@@ -288,9 +315,62 @@ sealed class Tests
             flow.Sent(i, false, 100, 0);
         }
         Check(!flow.CanSend(0.01), "ACK 待ち 3 フレームで止める");
-        // 2 秒 ACK が来なければ待つのをやめる
-        Check(flow.CanSend(2.0), "詰まったら待つのをやめる");
-        Equal(0, flow.InFlightCount, "詰まった分を捨てる");
+        // 2 秒 ACK が来なくても _inFlight を空にして追加送信しない (TCP バッファ滞留の防止)
+        Check(!flow.CanSend(2.0), "2 秒たっても追加送信しない");
+        Equal(3, flow.InFlightCount, "送信済み記録を捨てない");
+        Check(!flow.ShouldResetConnection(3.9), "4 秒未満では接続リセットしない");
+        Check(flow.ShouldResetConnection(4.0), "4 秒間 ACK が一切無ければ接続リセット対象");
+        // 遅れて届いた古いフレームの ACK も捨てずに突き合わせられる
+        var lateDelivery = flow.Received(0, 3.5);
+        Equal(100, lateDelivery.Bytes, "遅れた ACK でも到達量を測れる");
+        Equal(2, flow.InFlightCount, "遅れた ACK で先頭が消化される");
+        Check(flow.AckWaitDuration(3.6) < 0.2, "ACK が届けば待機時間がリセットされる");
+        Check(!flow.ShouldResetConnection(3.6), "ACK が届けばリセット対象から外れる");
+
+        // ACK を返さない古い iPad アプリでは、長時間たっても接続リセットしない
+        flow = new VideoFlowControl(isAcknowledged: false);
+        flow.Sent(1, false, 1000, 0);
+        Check(!flow.ShouldResetConnection(10.0), "ACK 未対応の相手はリセットしない");
+        Equal(0.0, flow.AckWaitDuration(10.0), "ACK 未対応の待機時間は 0");
+
+        // 遅い回線でも ACK が少しずつ届いていれば接続リセットにならず、深刻な滞留では 1 枚ずつに絞る
+        flow = new VideoFlowControl(isAcknowledged: true);
+        flow.Sent(10, false, 1000, 0.0);
+        flow.Received(10, 0.02); // BaseRoundTrip = 20ms
+        flow.Sent(20, false, 20_000, 1.0);
+        Check(flow.CanSend(1.02), "滞留前なら 2 枚目も送れる");
+        Check(!flow.CanSend(1.0 + 0.02 + VideoFlowControl.SevereQueueingDelay),
+            "深刻な滞留 (基準 RTT + 0.25 秒以上) では 1 枚待ちでも追加送信しない");
+        flow.Received(20, 1.6);
+        Check(flow.CanSend(1.6), "1 枚目の ACK が届いて空になればすぐ次を送れる");
+        Check(!flow.ShouldResetConnection(1.6), "遅い回線でも ACK が届いていればリセットしない");
+        // 1.5 秒ごとに ACK が返る 300kbps 相当の回線で 10 秒続けてもリセットされず RTT が測れる
+        var slowFlow = new VideoFlowControl(isAcknowledged: true);
+        slowFlow.Sent(1, false, 1000, 0);
+        slowFlow.Received(1, 0.01);
+        var slowNow = 0.1;
+        var slowPts = 2L;
+        var resetTriggered = false;
+        var matchedAcks = 0;
+        for (var step = 0; step < 6; step++)
+        {
+            Check(slowFlow.CanSend(slowNow), $"遅い回線 step {step} 送信許可");
+            slowFlow.Sent(slowPts, false, 40_000, slowNow);
+            Check(!slowFlow.CanSend(slowNow + 0.5), $"遅い回線 step {step} 滞留中は追加しない");
+            slowNow += 1.2;
+            if (slowFlow.ShouldResetConnection(slowNow))
+            {
+                resetTriggered = true;
+            }
+            var d = slowFlow.Received(slowPts, slowNow);
+            if (d.Bytes > 0 && d.RoundTrip is > 0)
+            {
+                matchedAcks++;
+            }
+            slowPts++;
+        }
+        Check(!resetTriggered, "遅いが生存している回線では接続リセットしない");
+        Equal(6, matchedAcks, "すべての ACK が孤児にならず突き合わされる");
 
         // ACK は累積で、その時刻以下を到達扱いにする。回線が埋まっていた時間も返す
         flow = new VideoFlowControl(isAcknowledged: true);
@@ -332,12 +412,77 @@ sealed class Tests
         }
         Check(dropped <= 3, $"RTT 80ms でほぼ破棄しない (破棄 {dropped})");
 
-        // キーフレームの ACK 待ちの判定
+        // キーフレームの ACK 待ちの判定 (初回 ACK 待ちとは別)
+        var unackedKf = new VideoFlowControl();
+        unackedKf.Sent(1000, true, 5000, 0);
+        Check(!unackedKf.IsWaitingForKeyFrame, "ACK 未確認のうちは IsWaitingForKeyFrame は false");
+        Check(unackedKf.IsWaitingForInitialAck(0.5), "初回 ACK 待ちは IsWaitingForInitialAck で判定する");
+
         flow = new VideoFlowControl(isAcknowledged: true);
         flow.Sent(1000, true, 5000, 0);
         Check(flow.IsWaitingForKeyFrame, "キーフレームの ACK 待ち");
         flow.Received(1000, 0.1);
         Check(!flow.IsWaitingForKeyFrame, "ACK が来たら待ち終わり");
+
+        // 遅い回線で大きなキーフレームを転送中でも、TCP の BytesAcked が進んでいる間は切らない
+        var slowKf = new VideoFlowControl(isAcknowledged: true);
+        slowKf.Sent(1000, true, 250_000, 0.0);
+        slowKf.ObserveTcpProgress(new VideoFlowControl.TcpSendProgress(0, 250_000, 0), 0.0);
+        Check(!slowKf.ShouldResetConnection(2.0, new VideoFlowControl.TcpSendProgress(75_000, 175_000, 0)),
+            "大きなキーフレーム転送中 (2 秒) は切らない");
+        Check(!slowKf.ShouldResetConnection(4.0, new VideoFlowControl.TcpSendProgress(150_000, 100_000, 0)),
+            "4 秒経過しても TCP 進捗があれば切らない");
+        Check(!slowKf.ShouldResetConnection(6.0, new VideoFlowControl.TcpSendProgress(225_000, 25_000, 0)),
+            "6 秒経過しても TCP 進捗があれば切らない");
+        Check(slowKf.AckWaitDuration(6.0) >= 6.0 && slowKf.StallDuration(6.0) < 0.001,
+            "ACK 待ち時間は伸びても TCP 進捗により無進捗時間は短い");
+        slowKf.Received(1000, 6.7);
+        Check(!slowKf.ShouldResetConnection(6.7), "到達完了でリセット対象にならない");
+
+        // 途絶して BytesAcked が一切進まないときは、大きなキーフレームでも 4 秒で切る (再送や微小プローブは進捗とみなさない)
+        var stalledKf = new VideoFlowControl(isAcknowledged: true);
+        stalledKf.Sent(1000, true, 250_000, 0.0);
+        stalledKf.ObserveTcpProgress(new VideoFlowControl.TcpSendProgress(10_000, 240_000, 0), 0.0);
+        Check(!stalledKf.ShouldResetConnection(2.0, new VideoFlowControl.TcpSendProgress(11_024, 238_976, 14_600)),
+            "2 秒の途絶 (SWS 1KB・再送あり) ではまだ切らない");
+        Check(stalledKf.ShouldResetConnection(4.0, new VideoFlowControl.TcpSendProgress(11_026, 238_974, 43_800)),
+            "4 秒間 4KB 以上の進捗がなければ再送やゼロウィンドウプローブがあっても切る");
+
+        // SIO_TCP_INFO が取れない (null) ときは確かな根拠がないため、送信中バイト数から長い側に倒す
+        var fallbackKf = new VideoFlowControl(isAcknowledged: true);
+        fallbackKf.Sent(1000, true, 250_000, 0.0);
+        Check(!fallbackKf.ShouldResetConnection(4.0, null),
+            "TCP 進捗が取れない大きなキーフレームは 4 秒では切らない (長い側に倒す)");
+        Check(!fallbackKf.ShouldResetConnection(10.0, null),
+            "250KB 転送中 (300kbps 下限見積もり 6.7 秒×2+1=14.3 秒) は 10 秒でも切らない");
+        Check(fallbackKf.ShouldResetConnection(15.0, null),
+            "フォールバック待機時間を超えたら切る");
+
+        // 初回の TCP 基準値サンプルだけでは比較根拠がないため、大きなキーフレームは長い側に倒す
+        var singleSampleKf = new VideoFlowControl(isAcknowledged: true);
+        singleSampleKf.Sent(1000, true, 250_000, 0.0);
+        Check(!singleSampleKf.ShouldResetConnection(4.5, new VideoFlowControl.TcpSendProgress(100_000, 150_000, 0)),
+            "初回サンプルだけでは比較根拠がなく長い側に倒す");
+
+        // 同じ操作用の接続の間だけ ACK 対応・ビットレート・RTT を引き継ぎ、別の操作接続には引き継がない
+        var carryover = new VideoSessionCarryover();
+        carryover.BeginControlSession();
+        var session1 = carryover.CurrentSessionId;
+        Check(carryover.ForSession(session1) is null, "最初は引き継ぎなし");
+        var saved = new VideoStreamState(IsAcknowledged: true, BitRate: 450_000, RoundTrip: 0.35);
+        carryover.Save(session1, saved);
+        Equal<VideoStreamState?>(saved, carryover.ForSession(session1),
+            "同じ操作接続内の新しい映像接続へ引き継ぐ");
+        carryover.EndControlSession();
+        Check(carryover.ForSession(carryover.CurrentSessionId) is null,
+            "操作接続が終わったら引き継ぎを消す");
+        carryover.BeginControlSession();
+        var session2 = carryover.CurrentSessionId;
+        Check(carryover.ForSession(session2) is null,
+            "新しい操作接続・別端末には引き継がない");
+        carryover.Save(session1, saved);
+        Check(carryover.ForSession(session2) is null,
+            "古い操作接続の保存は新しい操作接続へ混ざらない");
     }
 
     private void BitRate()
@@ -409,6 +554,75 @@ sealed class Tests
         refresh.Captured(isSent: false, time: 2.0);
         Check(!refresh.Fire(2.25, canSend: false, 4000), "輻輳中は再送しない");
         Check(refresh.Fire(2.35, canSend: true, 4000), "輻輳が解けたら再送する");
+        // ACK 到達時は 0.25 秒待たずに即座に最新画面を再送できる
+        refresh.Captured(isSent: false, time: 5.0);
+        refresh.SendNow(5.02);
+        Check(refresh.Fire(5.02, canSend: true, 5000), "SendNow で ACK 直後に即座に再送する");
+    }
+
+    private void CursorFramePacing()
+    {
+        // カーソルだけの更新は、静止画の再送 (0.1 秒間隔) ではなく
+        // フレームレート (60fps) の間隔で送る
+        var pacer = new CursorFramePacer(60);
+        Check(pacer.Moved(time: 0, lastEncodedAt: -1), "最初のカーソル更新はすぐ送る");
+        Check(!pacer.Fire(0), "すぐ送る分をタイマーでも送らない");
+        pacer.Encoded(submitted: true, time: 0);
+        Equal<double?>(null, pacer.Deadline, "送れたら予定なし");
+        Check(!pacer.Moved(time: 0.008, lastEncodedAt: 0), "間隔より早い更新は待つ");
+        Check(!pacer.Fire(0.014), "期限前は送らない");
+        Check(pacer.Fire(0.015), "フレーム間隔で送る");
+        pacer.Encoded(submitted: true, time: 0.015);
+
+        // 渡せなかった分は次の間隔で送り直す (最後の位置を落とさない)
+        Check(pacer.Moved(time: 0.04, lastEncodedAt: 0.015), "間隔が空けばすぐ送る");
+        pacer.Encoded(submitted: false, time: 0.04);
+        Check(!pacer.Fire(0.05), "渡せなかった直後は待つ");
+        Check(pacer.Fire(0.057), "次の間隔で送り直す");
+        pacer.Encoded(submitted: true, time: 0.057);
+
+        // 60fps で動き続ければ 1 秒にほぼ 60 回送る
+        pacer = new CursorFramePacer(60);
+        var sent = 0;
+        var lastEncodedAt = -1.0;
+        for (var frame = 0; frame < 60; frame++)
+        {
+            var time = frame / 60.0;
+            if (pacer.Moved(time, lastEncodedAt) || pacer.Fire(time))
+            {
+                sent++;
+                lastEncodedAt = time;
+                pacer.Encoded(submitted: true, time);
+            }
+        }
+        Check(sent >= 58, $"60fps のカーソル更新はほぼ全部送る (sent={sent})");
+
+        // フレームレートより速く動いても、送る回数はフレームレートまで
+        pacer = new CursorFramePacer(60);
+        sent = 0;
+        lastEncodedAt = -1.0;
+        for (var step = 0; step <= 1000; step++)
+        {
+            var time = step / 1000.0;
+            if (pacer.Moved(time, lastEncodedAt) || pacer.Fire(time))
+            {
+                sent++;
+                lastEncodedAt = time;
+                pacer.Encoded(submitted: true, time);
+            }
+        }
+        Check(sent is >= 55 and <= 70,
+            $"速いカーソル更新もフレームレートまで (sent={sent})");
+
+        // ACK 待ちで送れないときは 0.1 秒間隔へ退避し、ACK 到達時に WakeNow で即座に送る
+        pacer = new CursorFramePacer(60);
+        pacer.Deferred(time: 1.0);
+        Check(pacer.IsDirty, "退避中は未送信状態");
+        Check(!pacer.Fire(1.02), "1/60 秒後には再試行しない");
+        Check(pacer.Fire(1.1), "RetryInterval 後に再確認する");
+        pacer.Deferred(time: 2.0);
+        pacer.WakeNow(time: 2.01);
+        Check(pacer.Fire(2.01), "ACK 到達後は WakeNow で即座に送る");
     }
 
     private void CaptureSizes()
@@ -797,5 +1011,414 @@ sealed class Tests
         Equal("末尾|<Enter>", Describe("末尾\n"), "末尾の改行");
         Equal("", Describe(""), "空文字");
         Equal("👋|<Enter>|a", Describe("👋\na"), "サロゲートペアを壊さない");
+    }
+
+    private void ServicePeerDecisions()
+    {
+        var self = new TailscaleSelf("nSelf", 42, ["100.64.0.1"]);
+        var own = new List<IPAddress>
+        {
+            IPAddress.Parse("100.64.0.1"), IPAddress.Parse("192.168.1.10"),
+            IPAddress.Parse("fd7a:115c:a1e0::1"),
+        };
+        var ios = new TailscalePeer("nIos", 42, "iOS");
+        var remote = IPAddress.Parse("100.64.0.2");
+        Equal(ServicePeerPolicy.Decision.AllowedSameUserIos,
+            ServicePeerPolicy.Decide(remote, own, ios, self, []), "同じ利用者の iOS は通す");
+        Equal(ServicePeerPolicy.Decision.DeniedNotAllowed,
+            ServicePeerPolicy.Decide(remote, own, ios with { UserId = 7 }, self, []),
+            "別の利用者の iOS は断る");
+        Equal(ServicePeerPolicy.Decision.DeniedNotAllowed,
+            ServicePeerPolicy.Decide(remote, own, ios with { Os = "macOS" }, self, []),
+            "同じ利用者でも iOS 以外は断る");
+        Equal(ServicePeerPolicy.Decision.DeniedNotAllowed,
+            ServicePeerPolicy.Decide(remote, own, ios with { Os = null }, self, []),
+            "OS が分からなければ断る");
+        Equal(ServicePeerPolicy.Decision.AllowedListed,
+            ServicePeerPolicy.Decide(remote, own, new TailscalePeer("nMac", 7, "macOS"), self, ["nMac"]),
+            "管理者が識別子で足した端末は通す");
+        Equal(ServicePeerPolicy.Decision.DeniedNotAllowed,
+            ServicePeerPolicy.Decide(remote, own, new TailscalePeer("nOther", 7, "macOS"), self, ["nMac"]),
+            "名前ではなく識別子で決める");
+        Equal(ServicePeerPolicy.Decision.DeniedLoopback,
+            ServicePeerPolicy.Decide(IPAddress.Parse("127.0.0.1"), own, ios, self, ["nIos"]),
+            "ループバックは一覧にあっても断る");
+        Equal(ServicePeerPolicy.Decision.DeniedLoopback,
+            ServicePeerPolicy.Decide(IPAddress.Parse("::1"), own, ios, self, []), "IPv6 ループバックも断る");
+        Equal(ServicePeerPolicy.Decision.DeniedOwnAddress,
+            ServicePeerPolicy.Decide(IPAddress.Parse("192.168.1.10"), own, ios, self, ["nIos"]),
+            "自分の LAN アドレスは断る");
+        Equal(ServicePeerPolicy.Decision.DeniedOwnAddress,
+            ServicePeerPolicy.Decide(IPAddress.Parse("::ffff:100.64.0.1"), own, ios, self, []),
+            "IPv4 対応の形の自分のアドレスも断る");
+        Equal(ServicePeerPolicy.Decision.DeniedOwnAddress,
+            ServicePeerPolicy.Decide(remote, own, ios with { StableId = "nSelf" }, self, ["nSelf"]),
+            "自分自身の識別子は断る");
+        Equal(ServicePeerPolicy.Decision.DeniedUnverified,
+            ServicePeerPolicy.Decide(remote, own, null, self, []), "whois が取れなければ断る");
+        Equal(ServicePeerPolicy.Decision.DeniedUnverified,
+            ServicePeerPolicy.Decide(remote, own, ios, null, []), "自分を特定できなければ断る");
+
+        var whois = TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes(
+            """{"Node":{"StableID":"nIos","User":42,"Hostinfo":{"Hostname":"localhost","OS":"iOS"}},"UserProfile":{"ID":42}}"""));
+        Check(whois is { StableId: "nIos", UserId: 42, Os: "iOS" }, "whois を読める");
+        Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes(
+            """{"Node":{"StableID":"nIos","User":42},"UserProfile":{"ID":7}}""")) is null,
+            "whois の利用者が食い違えば信用しない");
+        Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes("not json")) is null, "壊れた whois は null");
+        Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes("""{"Node":{"User":42}}""")) is null,
+            "識別子のない whois は null");
+        foreach (var broken in new[]
+                 {
+                     """{"Node":null}""", """{"Node":"x"}""", """{"Node":[]}""", """{"Node":42}""",
+                     "null", "\"x\"", "[]", "42",
+                     """{"Node":{"StableID":"nIos","User":42},"UserProfile":"x"}""",
+                     """{"Node":{"StableID":"nIos","User":"42"}}""",
+                 })
+        {
+            Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes(broken)) is null,
+                $"形の違う whois は null ({broken})");
+        }
+        Check(TailscaleJson.ParseWhois(Encoding.UTF8.GetBytes(
+                """{"Node":{"StableID":"nIos","User":42,"Hostinfo":"x"}}""")) is { Os: null },
+            "Hostinfo の形が違えば OS は分からない扱い");
+        var status = TailscaleJson.ParseStatusSelf(Encoding.UTF8.GetBytes(
+            """{"BackendState":"Running","Self":{"ID":"nSelf","UserID":42,"TailscaleIPs":["100.64.0.1"]}}"""));
+        Check(status is { StableId: "nSelf", UserId: 42 }, "status の自分を読める");
+        Check(TailscaleJson.ParseStatusSelf(Encoding.UTF8.GetBytes(
+            """{"BackendState":"Stopped","Self":{"ID":"nSelf","UserID":42}}""")) is null,
+            "Tailscale が止まっていれば自分を特定しない");
+        foreach (var broken in new[]
+                 {
+                     """{"Self":null}""", """{"Self":"x"}""", """{"Self":[]}""",
+                     "null", "\"x\"", "[]",
+                     """{"BackendState":42,"Self":{"ID":"nSelf","UserID":"42"}}""",
+                 })
+        {
+            Check(TailscaleJson.ParseStatusSelf(Encoding.UTF8.GetBytes(broken)) is null,
+                $"形の違う status は null ({broken})");
+        }
+    }
+
+    private void AccessMaskDecisions()
+    {
+        // FileSystemRights の値そのまま。Modify / FullControl は読み取りも含むので、
+        // それらと重なるかで見ると ReadAndExecute まで書ける扱いになってしまう
+        const uint readAndExecute = 131241;
+        const uint read = 131209;
+        const uint write = 278;
+        const uint modify = 197055;
+        const uint fullControl = 2032127;
+        Check(!AccessMaskPolicy.HasWriteAccess(readAndExecute, isDirectory: true, inheritOnly: false),
+            "読み取りと実行だけの許可は書けない (フォルダ)");
+        Check(!AccessMaskPolicy.HasWriteAccess(readAndExecute, isDirectory: false, inheritOnly: false),
+            "読み取りと実行だけの許可は書けない (ファイル)");
+        Check(!AccessMaskPolicy.HasWriteAccess(read, isDirectory: false, inheritOnly: false),
+            "読み取りだけの許可は書けない");
+        Check(!AccessMaskPolicy.HasWriteAccess(0x80000000, isDirectory: false, inheritOnly: false),
+            "GENERIC_READ は書けない");
+        Check(!AccessMaskPolicy.HasWriteAccess(0x20000000, isDirectory: false, inheritOnly: false),
+            "GENERIC_EXECUTE は書けない");
+        Check(AccessMaskPolicy.HasWriteAccess(write, isDirectory: false, inheritOnly: false),
+            "書き込みの許可は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(modify, isDirectory: false, inheritOnly: false),
+            "Modify は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(fullControl, isDirectory: true, inheritOnly: false),
+            "FullControl は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(0x40000000, isDirectory: false, inheritOnly: false),
+            "GENERIC_WRITE は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(0x10000000, isDirectory: false, inheritOnly: false),
+            "GENERIC_ALL は書ける");
+        Check(AccessMaskPolicy.HasWriteAccess(AccessMaskPolicy.Delete, isDirectory: false, inheritOnly: false),
+            "削除だけの許可も書ける扱い");
+        Check(AccessMaskPolicy.HasWriteAccess(
+                AccessMaskPolicy.ChangePermissions, isDirectory: false, inheritOnly: false),
+            "許可を変えられる相手は書ける扱い");
+        Check(AccessMaskPolicy.HasWriteAccess(
+                AccessMaskPolicy.TakeOwnership, isDirectory: false, inheritOnly: false),
+            "所有者になれる相手は書ける扱い");
+        Check(AccessMaskPolicy.HasWriteAccess(
+                AccessMaskPolicy.DeleteSubdirectoriesAndFiles, isDirectory: true, inheritOnly: false),
+            "中の物を消せる許可は書ける扱い");
+        Check(!AccessMaskPolicy.HasWriteAccess(write, isDirectory: false, inheritOnly: true),
+            "継承専用の書き込みはファイル自体には効かない");
+        Check(AccessMaskPolicy.HasWriteAccess(write, isDirectory: true, inheritOnly: true),
+            "継承専用の書き込みはフォルダの中の物に効くので書ける扱い");
+        Check(!AccessMaskPolicy.HasWriteAccess(readAndExecute, isDirectory: true, inheritOnly: true),
+            "継承専用の読み取りと実行は書けない");
+    }
+
+    private void DesktopClassifications()
+    {
+        Equal(DesktopKind.Default,
+            DesktopClassifier.Classify("Default", false, "explorer.exe", true), "通常のデスクトップ");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Default", true, "explorer.exe", true), "ロック中は Default でも渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Default", null, "explorer.exe", true), "ロック状態不明は渡さない");
+        Equal(DesktopKind.SecureConsent,
+            DesktopClassifier.Classify("Winlogon", false, "consent.exe", true), "UAC の確認画面");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", true, "consent.exe", true), "ロック中は UAC でも渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", null, "consent.exe", true), "分からなければロック扱い");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, "LogonUI.exe", true),
+            "サインイン画面・Ctrl+Alt+Del の画面には渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, null, true), "前面が分からなければ渡さない");
+        Equal(DesktopKind.SecureConsent,
+            DesktopClassifier.Classify("Winlogon", false, null, true, consentWindowPresent: true),
+            "前面が一瞬取れなくても consent の窓があれば UAC として続ける");
+        Equal(DesktopKind.SecureConsent,
+            DesktopClassifier.Classify("Winlogon", false, "dwm.exe", true, consentWindowPresent: true),
+            "前面が別の窓でも consent の窓があれば UAC として続ける");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, null, true,
+                consentWindowPresent: true, logonUiWindowPresent: true),
+            "LogonUI の窓が見えれば consent があっても渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, "consent.exe", true,
+                consentWindowPresent: true, logonUiWindowPresent: true),
+            "LogonUI の窓が見えれば前面が consent でも渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, "LogonUI.exe", true,
+                consentWindowPresent: true),
+            "前面が LogonUI なら渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", true, null, true, consentWindowPresent: true),
+            "ロック中は consent の窓があっても渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Winlogon", false, "consent.exe", false),
+            "SYSTEM でなければセキュア デスクトップは扱わない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify("Screen-saver", false, null, true), "知らないデスクトップには渡さない");
+        Equal(DesktopKind.Blocked,
+            DesktopClassifier.Classify(null, false, null, true), "名前が取れなければ渡さない");
+
+        var tracker = new DesktopTransitionTracker(DesktopKind.Default);
+        Equal(DesktopTransitionTracker.Action.RecaptureWithKeyFrame,
+            tracker.Observe(DesktopKind.SecureConsent), "UAC へ切り替わったら取り直してキーフレーム");
+        Equal(DesktopTransitionTracker.Action.None,
+            tracker.Observe(DesktopKind.SecureConsent), "変わらなければ何もしない");
+        Equal(DesktopTransitionTracker.Action.RecaptureWithKeyFrame,
+            tracker.Observe(DesktopKind.Default), "UAC から戻っても取り直す");
+        Equal(DesktopTransitionTracker.Action.SuspendForLock,
+            tracker.Observe(DesktopKind.Blocked), "ロックに入ったら止める");
+        Equal(DesktopTransitionTracker.Action.ResumeFromLock,
+            tracker.Observe(DesktopKind.Default), "ロックから戻ったら再開する");
+
+        // DXGI 複製の作り直し判定。UAC の出入りで映るまでの遅れをなくす要
+        var policy = new DuplicationCapturePolicy();
+        policy.DuplicationCreated(DesktopKind.SecureConsent, 100);
+        Check(!policy.ShouldRecreateOnTimeout(100.24), "作ってすぐは作り直さない");
+        Check(policy.ShouldRecreateOnTimeout(100.25), "1 枚も写せなければ 0.25 秒で作り直す");
+        policy.DuplicationCreated(DesktopKind.SecureConsent, 100.25);
+        Check(policy.FrameArrived(DesktopKind.SecureConsent, 0),
+            "作り直した直後の 1 枚は LastPresentTime が 0 でも写す");
+        Check(policy.CapturedOnDesktop, "写せたら今のデスクトップを写せたことにする");
+        Check(!policy.ShouldRecreateOnTimeout(110),
+            "動かない確認画面でフレームが来なくても作り直し続けない");
+        Check(!policy.FrameArrived(DesktopKind.SecureConsent, 0),
+            "2 枚目からは LastPresentTime が 0 ならカーソルだけの更新");
+        Check(policy.FrameArrived(DesktopKind.SecureConsent, 12345),
+            "画面が変わったフレームは写す");
+
+        // UAC から Default へ戻るときも同じ。戻った画面を 1 枚写すまでは作り直す
+        policy.DuplicationCreated(DesktopKind.Default, 200);
+        Check(!policy.CapturedOnDesktop, "デスクトップが変わったら写せたことにしない");
+        Check(policy.ShouldRecreateOnTimeout(200.25), "戻った画面が来なければ 0.25 秒で作り直す");
+        policy.DuplicationCreated(DesktopKind.Default, 200.25);
+        Check(policy.FrameArrived(DesktopKind.Default, 0),
+            "戻った直後の 1 枚も LastPresentTime が 0 でも写す");
+        Check(!policy.ShouldRecreateOnTimeout(210), "戻った画面を写したら作り直しを止める");
+
+        // 作ったときと違うデスクトップで届いた 1 枚では、写せたことにしない
+        var switched = new DuplicationCapturePolicy();
+        switched.DuplicationCreated(DesktopKind.Default, 300);
+        Check(switched.FrameArrived(DesktopKind.SecureConsent, 0),
+            "切り替わり直後の 1 枚自体は写す");
+        Check(!switched.CapturedOnDesktop,
+            "作ったときと違うデスクトップの 1 枚では作り直しを止めない");
+        Check(switched.ShouldRecreateOnTimeout(300.25),
+            "今のデスクトップを写すまで作り直し続ける");
+        switched.DuplicationCreated(DesktopKind.SecureConsent, 300.25);
+        Check(switched.FrameArrived(DesktopKind.SecureConsent, 0)
+              && switched.CapturedOnDesktop,
+            "今のデスクトップで作り直して写せたら止める");
+
+        // ロック中は複製を作らないので、時間切れでも作り直しを要求しない
+        var blocked = new DuplicationCapturePolicy();
+        blocked.DuplicationCreated(DesktopKind.Blocked, 400);
+        Check(!blocked.ShouldRecreateOnTimeout(410), "ロック中は作り直さない");
+    }
+
+    private void ServiceConfigs()
+    {
+        var config = ServiceConfig.Parse(
+            """{"port":29610,"hostName":"PC","allowedStableIds":["nMac","nMac"],"tailscalePath":"C:\\Program Files\\Tailscale\\tailscale.exe"}""",
+            "fallback", out var error);
+        Check(config is { Port: 29610, HostName: "PC" } && config.AllowedStableIds.Count == 1 && error is null,
+            "設定を読める (重なった識別子は 1 つに)");
+        var defaults = ServiceConfig.Parse("{}", "fallback", out _);
+        Check(defaults is { Port: ServiceConfig.DefaultPort, HostName: "fallback" }
+              && defaults.AllowedStableIds.Count == 0, "空の設定は既定値");
+        Check(ServiceConfig.Parse("""{"port":80}""", "x", out error) is null && error is not null,
+            "小さいポートは断る");
+        Check(ServiceConfig.Parse("""{"allowedStableIds":["has space"]}""", "x", out _) is null,
+            "空白入りの識別子は断る");
+        Check(ServiceConfig.Parse("""{"allowedStableIds":[42]}""", "x", out _) is null,
+            "文字列でない識別子は断る");
+        Check(ServiceConfig.Parse("""{"tailscalePath":"tailscale.exe"}""", "x", out _) is null,
+            "相対パスの tailscale は断る");
+        Check(ServiceConfig.Parse("""{"tailscalePath":"C:\\Windows\\System32\\cmd.exe"}""", "x", out _) is null,
+            "tailscale.exe 以外は断る");
+        Check(ServiceConfig.Parse("not json", "x", out _) is null, "壊れた設定は断る");
+    }
+
+    private void SupervisorPolicies()
+    {
+        Equal(AgentSupervisorPolicy.Action.Launch, AgentSupervisorPolicy.Decide(1, null), "セッションがあれば起動");
+        Equal(AgentSupervisorPolicy.Action.Keep, AgentSupervisorPolicy.Decide(1, 1), "同じセッションならそのまま");
+        Equal(AgentSupervisorPolicy.Action.RelaunchInNewSession,
+            AgentSupervisorPolicy.Decide(2, 1), "セッションが変わったら起動し直す");
+        Equal(AgentSupervisorPolicy.Action.StopAndWait,
+            AgentSupervisorPolicy.Decide(null, 1), "サインインがなければ止めて待つ");
+        Equal(AgentSupervisorPolicy.Action.Keep, AgentSupervisorPolicy.Decide(null, null), "どちらもなければ待つ");
+        Check(AgentSupervisorPolicy.RestartDelay(1) < AgentSupervisorPolicy.RestartDelay(3)
+              && AgentSupervisorPolicy.RestartDelay(99) == TimeSpan.FromSeconds(30),
+            "起動し直しの間隔は空けて上限がある");
+
+        var gate = new ConnectionGate(maxPending: 2, maxVerifying: 1);
+        Check(gate.TryEnterPending() && gate.TryEnterPending() && !gate.TryEnterPending(),
+            "名乗る前の接続に上限がある");
+        gate.ExitPending();
+        Check(gate.TryEnterPending(), "空けば受け付ける");
+        Check(gate.TryEnterVerifying() && !gate.TryEnterVerifying(), "確かめの同時数に上限がある");
+        gate.ExitVerifying();
+        Check(gate.TryEnterVerifying(), "確かめが終われば次を受ける");
+
+        var placed = CursorPlacement.InOutput(100, 50, 32, 32, 1920, 1080, VideoRegion.Full, 960, 540);
+        Check(placed == (50, 25, 16, 16), $"カーソルを出力座標へ移す ({placed})");
+        Check(CursorPlacement.InOutput(-40, 0, 32, 32, 1920, 1080, VideoRegion.Full, 1920, 1080) is null,
+            "画面の外のカーソルは出さない");
+        var clipped = CursorPlacement.InOutput(-10, 0, 32, 32, 1920, 1080, VideoRegion.Full, 1920, 1080);
+        Check(clipped == (0, 0, 22, 32), $"端のカーソルは切り取る ({clipped})");
+        var withSource = CursorPlacement.InOutputWithSource(
+            -10, 0, 32, 32, 1920, 1080, VideoRegion.Full, 1920, 1080);
+        Check(withSource == ((0, 0, 22, 32), (10, 0, 22, 32)),
+            $"切り取った分だけ形の読み取り位置をずらす ({withSource})");
+
+        var color = CursorShapeConverter.ToBgra(CursorShapeKind.Color, 2, 1, 8,
+            [10, 20, 30, 128, 40, 50, 60, 255]);
+        Check(color is { Width: 2, Height: 1, HasInvert: false }
+            && color.Bgra.SequenceEqual(new byte[] { 10, 20, 30, 128, 40, 50, 60, 255 }),
+            "色のカーソルはそのまま BGRA にする");
+        var masked = CursorShapeConverter.ToBgra(CursorShapeKind.MaskedColor, 2, 1, 8,
+            [10, 20, 30, 0, 0, 0, 0, 255]);
+        Check(masked is { HasInvert: true } && masked.Bgra[3] == 255 && masked.Bgra[7] == 0,
+            "マスク付きの反転画素を見分ける");
+        // AND=1010..., XOR=1100...: 反転 / 白 / 透明 / 黒
+        var mono = CursorShapeConverter.ToBgra(CursorShapeKind.Monochrome, 4, 2, 1,
+            [0b1010_0000, 0b1100_0000]);
+        Check(mono is { Width: 4, Height: 1, HasInvert: true }
+            && mono.Bgra[3] == 0
+            && mono.Bgra[4] == 255 && mono.Bgra[7] == 255
+            && mono.Bgra[11] == 0
+            && mono.Bgra[12] == 0 && mono.Bgra[15] == 255,
+            "モノクロのマスクを BGRA にする");
+        Check(CursorShapeConverter.ToBgra(CursorShapeKind.Color, 2, 2, 8, [1, 2, 3]) is null,
+            "短いカーソルの形は受け付けない");
+    }
+
+    private void InboundLimits()
+    {
+        Equal(64u * 1024, Wire.MaxInboundPayloadLength(Wire.KindControl), "操作の上限");
+        Equal(1024u * 1024, Wire.MaxInboundPayloadLength(Wire.KindAudio), "音声の上限");
+        Equal(64u * 1024, Wire.MaxInboundPayloadLength(99), "知らない種類の上限");
+        var longName = "{\"hello\":{\"role\":\"control\",\"deviceName\":\""
+            + new string('a', 1000) + "\",\"maxVideoWidth\":0,\"maxVideoHeight\":0}}";
+        Check(ControlMessageJson.Decode(Encoding.UTF8.GetBytes(longName)) is null,
+            "長すぎる端末名を読み飛ばす");
+        var longText = "{\"insertText\":{\"_0\":\"" + new string('a', 9000) + "\"}}";
+        Check(ControlMessageJson.Decode(Encoding.UTF8.GetBytes(longText)) is null,
+            "長すぎる文字入力を読み飛ばす");
+    }
+
+    private void InputTelemetries()
+    {
+        var telemetry = new InputTelemetry();
+        Equal("入力受信 0 入力破棄 0", telemetry.FormatSummary(), "初期状態");
+        Equal<InputKind?>(InputKind.MouseMove,
+            InputTelemetry.KindOf(new ControlMessage.MouseMove(new NormalizedPoint(0.5, 0.5))), "マウス移動の分類");
+        Equal<InputKind?>(InputKind.InsertText,
+            InputTelemetry.KindOf(new ControlMessage.InsertText("secret-text")), "文字入力の分類");
+        Equal<InputKind?>(null, InputTelemetry.KindOf(new ControlMessage.RequestKeyFrame()), "入力以外は null");
+
+        telemetry.RecordReceived(InputKind.MouseMove);
+        telemetry.RecordReceived(InputKind.MouseMove);
+        telemetry.RecordReceived(InputKind.MouseButton);
+        telemetry.RecordReceived(InputKind.Key);
+        telemetry.RecordReceived(InputKind.InsertText);
+        telemetry.RecordDropped(InputDropReason.ScreenLocked);
+        telemetry.RecordDropped(InputDropReason.SendFailed);
+
+        Equal(5L, telemetry.TotalReceived(), "受信合計");
+        Equal(2L, telemetry.TotalDropped(), "破棄合計");
+        var summary = telemetry.FormatSummary();
+        Check(summary.Contains("入力受信 5(移動2 ボタン1 キー1 文字1)"), $"受信集計の書式 ({summary})");
+        Check(summary.Contains("入力破棄 2(ロック中1 送信失敗1)"), $"破棄集計の書式 ({summary})");
+        Check(!summary.Contains("secret"), "入力の中身を含めない");
+
+        telemetry.Reset();
+        Equal(0L, telemetry.TotalReceived(), "リセット後の受信");
+        Equal(0L, telemetry.TotalDropped(), "リセット後の破棄");
+
+        // 省電力待機で消えた画面を起こす判定
+        Check(DisplayWakePolicy.ShouldWake(DesktopKind.Default, null),
+            "通常デスクトップの実取り込みでは画面を起こす");
+        Check(DisplayWakePolicy.ShouldWake(DesktopKind.SecureConsent, InputSafetyOptions.None),
+            "UAC 確認画面では画面を起こす");
+        Check(!DisplayWakePolicy.ShouldWake(DesktopKind.Blocked, null),
+            "ロック画面・サインイン画面では画面を起こさない");
+        Check(!DisplayWakePolicy.ShouldWake(DesktopKind.Default, new InputSafetyOptions(true, null)),
+            "LogOnly の安全装置では画面を起こさない");
+        Check(!DisplayWakePolicy.ShouldWake(DesktopKind.Default, new InputSafetyOptions(false, 1234)),
+            "OnlyProcessId の安全装置では画面を起こさない");
+        Check(!DisplayWakePolicy.ShouldWake(DesktopKind.Default, null, isRealCapture: false),
+            "合成取り込みでは画面を起こさない");
+    }
+
+    private void BuildCommitPolicies()
+    {
+        Equal<string?>("4ebe335", BuildCommitPolicy.Known("4ebe335"), "通常のコミットは有効");
+        Equal<string?>(null, BuildCommitPolicy.Known(null), "null は未知");
+        Equal<string?>(null, BuildCommitPolicy.Known(""), "空文字は未知");
+        Equal<string?>(null, BuildCommitPolicy.Known("   "), "空白だけは未知");
+        Equal<string?>(null, BuildCommitPolicy.Known("unknown"), "unknown は未知");
+        Equal<string?>(null, BuildCommitPolicy.Known("$(PadBridgeCommit)"), "未展開変数は未知");
+
+        Check(BuildCommitPolicy.ShouldSendReply("4ebe335", "4ebe335"),
+            "同じコミットが届いたときだけ送り返す");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "2a44d40"),
+            "違うコミットには送り返さない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "4ebe335-dirty"),
+            "dirty の違いでも送り返さない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "4EBE335"),
+            "大文字小文字が違えば送り返さない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", null),
+            "BuildCommit を送らない古いアプリには送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", ""),
+            "空文字の相手には送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "unknown"),
+            "unknown の相手には送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply("4ebe335", "$(PADBRIDGE_COMMIT)"),
+            "未展開変数の相手には送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply(null, "4ebe335"),
+            "自分のコミットが null なら送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply("unknown", "unknown"),
+            "双方が unknown でも送らない");
+        Check(!BuildCommitPolicy.ShouldSendReply(null, null),
+            "双方が null なら送らない");
     }
 }

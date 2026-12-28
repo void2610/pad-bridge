@@ -1,5 +1,5 @@
 derived_data := "build/DerivedData"
-# Mac の Host と iPad アプリのビルドが一致しないときに通知するため、ビルド元のコミットを埋め込む
+# Host と iPad アプリのビルドを「接続状況」やメニュー・ログで確認できるよう、ビルド元のコミットを埋め込む
 commit := `git describe --always --dirty 2>/dev/null || echo unknown`
 
 # project.yml から PadBridge.xcodeproj を生成する

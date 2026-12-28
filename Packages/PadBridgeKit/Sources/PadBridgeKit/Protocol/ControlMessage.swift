@@ -149,7 +149,7 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case releaseHeldInput
     /// Mac から iPad へ。Mac の文字入力が英数とかなのどちらか。接続時と変化時に通知する。
     case macInputMode(MacInputMode)
-    /// 互いに、ビルドしたコミットを通知する (`BuildCommit`)。Host は iPad が接続したとき、iPad は welcome を受信したときに送る。
+    /// 互いに、ビルドしたコミットを伝える (`BuildCommit`)。Mac の Host は接続時に送り、Windows の Host は同じコミットを受けたときだけ送り返す。iPad は welcome を受信したときに送る。
     case buildCommit(String)
     /// Mac から iPad へ。Mac の画面がロックされているか。接続時にロックされていれば送り、変化時にも送る。
     case macScreenLocked(Bool)

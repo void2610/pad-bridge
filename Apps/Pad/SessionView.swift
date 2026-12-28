@@ -27,14 +27,6 @@ struct SessionView: View {
         .statusBarHidden()
     }
 
-    private var buildNotice: String? {
-        session.mismatchedHostCommit.map {
-            session.isWindows
-                ? "Windows の PadBridge Host と iPad アプリのビルドが一致しません (Windows: \($0)、iPad: \(BuildCommit.current() ?? "?"))。片方だけ古いと、正しく動作しないことがあります。"
-                : "Mac の PadBridge Host と iPad アプリのビルドが一致しません (Mac: \($0)、iPad: \(BuildCommit.current() ?? "?"))。片方だけ古いと、正しく動作しないことがあります。"
-        }
-    }
-
     // ロック中は macOS が画面キャプチャとロック画面への合成を制限するので、黒いまま止まっている理由を表示する
     private var lockNotice: String? {
         session.isMacScreenLocked
@@ -47,7 +39,7 @@ struct SessionView: View {
     @ViewBuilder
     private var statusOverlay: some View {
         VStack {
-            ForEach([permissionNotice, relayNotice, session.isWindows ? nil : session.microphoneNotice, lockNotice, buildNotice].compactMap(\.self), id: \.self) { notice in
+            ForEach([permissionNotice, relayNotice, session.isWindows ? nil : session.microphoneNotice, lockNotice].compactMap(\.self), id: \.self) { notice in
                 Label(notice, systemImage: "exclamationmark.triangle.fill")
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -64,6 +56,7 @@ struct SessionView: View {
         }
         .padding()
         .animation(.easeInOut(duration: 0.2), value: session.notices)
+        .allowsHitTesting(false)
         switch session.phase {
         case .connecting:
             connectingView("\(session.host.name) に接続中…")

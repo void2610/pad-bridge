@@ -24,6 +24,16 @@ public static class Wire
     public const int HeaderSize = 8;
     // 不正な長さを受け取ったときに巨大なバッファを確保しないための上限
     public const uint MaxPayloadLength = 32 * 1024 * 1024;
+
+    /// Host が受け取る側の上限。SYSTEM で動くときも含め、種類ごとに必要な分だけにする。
+    /// 操作の JSON は小さく、音声も 1 フレーム分しか来ない。映像は Host から送るだけなので、
+    /// 受け取っても読み飛ばせる小さいものだけ受ける。知らない種類も同じ扱いにする。
+    public static uint MaxInboundPayloadLength(uint kind) => kind switch
+    {
+        KindControl => 64 * 1024,
+        KindAudio or KindMacAudio or KindMacAudioOpus or KindAudioOpus => 1024 * 1024,
+        _ => 64 * 1024,
+    };
     public const int Port = 39610;
     public const string ServiceType = "_padbridge._tcp";
 
