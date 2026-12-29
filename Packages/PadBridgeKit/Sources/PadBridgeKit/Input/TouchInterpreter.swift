@@ -4,8 +4,17 @@ import Foundation
 /// 指のタッチ列を、Mac のマウス操作に変換する。
 /// UIKit のジェスチャー認識を並べると、長押しとドラッグや 1 本指と 2 本指が競合して誤認識するため、1 つの状態機械で判定する。
 public struct TouchInterpreter {
+    /// 指だけに適用する。マウスと Apple Pencil は常に直接操作する。
+    public enum Mode: String, CaseIterable, Sendable {
+        case scroll
+        case drag
+        case trackpad
+    }
+
     public enum Action: Equatable, Sendable {
         case move(CGPoint)
+        /// 指を置いた位置ではなく、前回の位置との差を使う。
+        case relativeMove(dx: CGFloat, dy: CGFloat, interval: TimeInterval)
         case press(MouseButton, isDown: Bool, at: CGPoint)
         /// ビューの座標系での指の移動量。
         case scroll(dx: CGFloat, dy: CGFloat)
@@ -32,7 +41,8 @@ public struct TouchInterpreter {
         case idle
         case pending(touch: Int, start: CGPoint, startTime: TimeInterval, fromBottomEdge: Bool)
         case longPressed(touch: Int, start: CGPoint)
-        case dragging(touch: Int)
+        case pointing(touch: Int, last: CGPoint, lastTime: TimeInterval)
+        case dragging(touch: Int, last: CGPoint, lastTime: TimeInterval)
         case twoFingerPending(start: CGPoint, startTime: TimeInterval, startSpan: CGFloat)
         case pinching(lastCenter: CGPoint, lastSpan: CGFloat)
         case scrolling(last: CGPoint, lastTime: TimeInterval)
@@ -51,6 +61,9 @@ public struct TouchInterpreter {
     public var bottomEdge: CGFloat = .infinity
     public var bottomEdgeZone: CGFloat = 24
     public var bottomEdgeSwipeDistance: CGFloat = 30
+    /// 黒い余白からのタップで、映像の端を誤ってクリックしないようにする。
+    /// トラックパッドと画面下端のジェスチャーは余白でも使える。
+    public var directContent = CGRect.infinite
     /// 2 本指の間隔がこれだけ変わったら、スクロールではなくピンチ (拡大・縮小) とみなす。
     public var pinchThreshold: CGFloat = 24
     // 複数の指は同時には着地しないので、1 本目が動いてもしばらくは 1 本指のスクロールと決めずに他の指を待つ
@@ -63,7 +76,29 @@ public struct TouchInterpreter {
     private var touches: [Int: CGPoint] = [:]
     private var velocity = CGVector.zero
 
-    public init() {}
+    public let mode: Mode
+
+    public init(mode: Mode = .scroll) {
+        self.mode = mode
+    }
+
+    private var movementThreshold: CGFloat { mode == .trackpad ? min(slop, 3) : slop }
+
+    /// 操作方法の切り替えや画面の回転で、ドラッグを押したままにしない。
+    public mutating func cancelAll() -> [Action] {
+        let actions: [Action]
+        switch state {
+        case let .dragging(_, point, _):
+            actions = [.press(.left, isDown: false, at: point)]
+        case .scrolling:
+            actions = [.scrollEnded(velocityX: 0, velocityY: 0)]
+        default:
+            actions = []
+        }
+        state = .idle
+        touches.removeAll()
+        return actions
+    }
 
     /// 長押しの判定用タイマーを動かすべき状態か。
     public var isWaitingForLongPress: Bool {
@@ -84,7 +119,7 @@ public struct TouchInterpreter {
         switch state {
         case .idle:
             state = .pending(touch: id, start: point, startTime: time, fromBottomEdge: point.y >= bottomEdge - bottomEdgeZone)
-        case .pending, .longPressed:
+        case .pending, .longPressed, .pointing:
             guard touches.count == 2 else { return [] }
             state = .twoFingerPending(start: centroid, startTime: time, startSpan: span)
         case let .scrolling(_, lastTime):
@@ -101,33 +136,51 @@ public struct TouchInterpreter {
         touches[id] = point
         switch state {
         case let .pending(touch, start, startTime, fromBottomEdge):
-            guard touch == id, distance(start, point) > slop else { return [] }
+            guard touch == id, distance(start, point) > movementThreshold else { return [] }
             // 下端から上へ向かう間は、スクロールと決めずにスワイプの完了を待つ
             if fromBottomEdge, start.y - point.y > abs(point.x - start.x) {
                 guard start.y - point.y >= bottomEdgeSwipeDistance else { return [] }
                 state = .ignoring
                 return [.bottomEdgeSwipe]
             }
-            guard time - startTime >= multiFingerGrace else { return [] }
+            let grace = mode == .trackpad ? min(multiFingerGrace, 0.03) : multiFingerGrace
+            guard time - startTime >= grace, canTarget(start) else { return [] }
+            if mode == .trackpad {
+                state = .pointing(touch: touch, last: point, lastTime: time)
+                return relativeMotion(from: start, to: point, interval: time - startTime)
+            }
+            if mode == .drag {
+                return startDragging(touch: touch, from: start, to: point, time: time)
+            }
             velocity = .zero
             state = .scrolling(last: point, lastTime: time)
             scrollStartTime = time
             // スクロールはカーソルの下にあるものに効くので、先に指の位置へカーソルを移す
             return [.move(start), .scroll(dx: point.x - start.x, dy: point.y - start.y)]
+        case let .pointing(touch, last, lastTime):
+            guard touch == id else { return [] }
+            state = .pointing(touch: touch, last: point, lastTime: time)
+            return relativeMotion(from: last, to: point, interval: time - lastTime)
         case let .longPressed(touch, start):
-            guard touch == id, distance(start, point) > slop else { return [] }
-            state = .dragging(touch: touch)
-            return [.move(start), .press(.left, isDown: true, at: start), .move(point)]
-        case let .dragging(touch):
-            return touch == id ? [.move(point)] : []
+            guard touch == id, distance(start, point) > movementThreshold else { return [] }
+            return startDragging(touch: touch, from: start, to: point, time: time)
+        case let .dragging(touch, last, lastTime):
+            guard touch == id else { return [] }
+            state = .dragging(touch: touch, last: point, lastTime: time)
+            return mode == .trackpad ? relativeMotion(from: last, to: point, interval: time - lastTime) : [.move(point)]
         case let .twoFingerPending(start, _, startSpan):
             let center = centroid
-            // 間隔の変化が中心の移動より大きければ、スワイプではなくピンチとみなす
-            if touches.count == 2, abs(span - startSpan) > pinchThreshold, abs(span - startSpan) > distance(start, center) {
-                state = .pinching(lastCenter: center, lastSpan: span)
-                return [.zoom(scale: span / max(startSpan, 1), center: center, translation: CGVector(dx: center.x - start.x, dy: center.y - start.y))]
+            let currentSpan = span
+            let spread = abs(currentSpan - startSpan)
+            let travel = distance(start, center)
+            // 指を近くに置いた小さなピンチは、両指が逆向きに動いて中心がほぼ静止したときだけ早く拾う。
+            // 同じ方向にスクロールする 2 本のうち最初の 1 本だけが届いた時点では判定しない。
+            let smallPinch = spread > max(pinchThreshold / 2, startSpan / 4) && travel < spread / 4
+            if touches.count == 2, (spread > pinchThreshold && spread > travel) || smallPinch {
+                state = .pinching(lastCenter: center, lastSpan: currentSpan)
+                return [.zoom(scale: currentSpan / max(startSpan, 1), center: center, translation: CGVector(dx: center.x - start.x, dy: center.y - start.y))]
             }
-            guard distance(start, center) > slop else { return [] }
+            guard travel > slop, canTarget(start) else { return [] }
             velocity = .zero
             state = .scrolling(last: center, lastTime: time)
             scrollStartTime = time
@@ -165,20 +218,34 @@ public struct TouchInterpreter {
     public mutating func ended(touch id: Int, at point: CGPoint, time: TimeInterval) -> [Action] {
         guard touches.removeValue(forKey: id) != nil else { return [] }
         switch state {
-        case let .pending(touch, start, _, _) where touch == id:
+        case let .pending(touch, start, startTime, fromBottomEdge) where touch == id:
             state = .ignoring
             // 待っている間にスワイプを完了して離した場合は、タップではなくスクロールとして送る
-            guard distance(start, point) <= slop else {
+            guard distance(start, point) <= movementThreshold else {
                 state = .idle
+                if fromBottomEdge, start.y - point.y >= bottomEdgeSwipeDistance, start.y - point.y > abs(point.x - start.x) {
+                    return [.bottomEdgeSwipe]
+                }
+                guard canTarget(start) else { return [] }
+                if mode == .trackpad {
+                    return relativeMotion(from: start, to: point, interval: time - startTime)
+                }
+                if mode == .drag {
+                    return [.move(start), .press(.left, isDown: true, at: start), .move(point), .press(.left, isDown: false, at: point)]
+                }
                 return [.move(start), .scroll(dx: point.x - start.x, dy: point.y - start.y), .scrollEnded(velocityX: 0, velocityY: 0)]
             }
             return click(.left, at: start) + finishIfAllLifted()
         case let .longPressed(touch, start) where touch == id:
             state = .ignoring
             return click(.right, at: start) + finishIfAllLifted()
-        case let .dragging(touch) where touch == id:
+        case let .pointing(touch, last, lastTime) where touch == id:
             state = .ignoring
-            return [.press(.left, isDown: false, at: point)] + finishIfAllLifted()
+            return relativeMotion(from: last, to: point, interval: time - lastTime) + finishIfAllLifted()
+        case let .dragging(touch, last, lastTime) where touch == id:
+            state = .ignoring
+            let motion = mode == .trackpad ? relativeMotion(from: last, to: point, interval: time - lastTime) : []
+            return motion + [.press(.left, isDown: false, at: point)] + finishIfAllLifted()
         case let .twoFingerPending(start, startTime, _):
             state = .ignoring
             let actions = time - startTime <= twoFingerTapMaxDuration ? click(.right, at: start) : []
@@ -200,7 +267,7 @@ public struct TouchInterpreter {
         guard let point = touches.removeValue(forKey: id) else { return [] }
         var actions: [Action] = []
         switch state {
-        case let .dragging(touch) where touch == id:
+        case let .dragging(touch, _, _) where touch == id:
             actions = [.press(.left, isDown: false, at: point)]
         case .dragging:
             // ドラッグしている指はまだ触れている。ここで判定をやめると、その指を離しても左ボタンを離さず、Mac で押されたまま残る
@@ -215,16 +282,29 @@ public struct TouchInterpreter {
     }
 
     public mutating func longPressTimerFired() -> [Action] {
-        guard case let .pending(touch, start, _, _) = state else { return [] }
+        guard case let .pending(touch, start, _, _) = state, canTarget(start) else { return [] }
         state = .longPressed(touch: touch, start: start)
         return [.longPressRecognized]
+    }
+
+    private func relativeMotion(from start: CGPoint, to point: CGPoint, interval: TimeInterval) -> [Action] {
+        guard point != start else { return [] }
+        return [.relativeMove(dx: point.x - start.x, dy: point.y - start.y, interval: interval)]
+    }
+
+    private mutating func startDragging(touch: Int, from start: CGPoint, to point: CGPoint, time: TimeInterval) -> [Action] {
+        state = .dragging(touch: touch, last: point, lastTime: time)
+        let motion: [Action] = mode == .trackpad
+            ? relativeMotion(from: start, to: point, interval: Self.longPressDuration)
+            : [.move(point)]
+        return [.move(start), .press(.left, isDown: true, at: start)] + motion
     }
 
     /// 3 本目の指が触れたら、それまでの判定をやめて 3 本指のスワイプだけを待つ。
     private mutating func beginThreeFinger() -> [Action] {
         var actions: [Action] = []
         switch state {
-        case .pending, .longPressed, .twoFingerPending, .pinching:
+        case .pending, .longPressed, .pointing, .twoFingerPending, .pinching:
             break
         case .scrolling:
             actions = [.scrollEnded(velocityX: 0, velocityY: 0)]
@@ -260,7 +340,12 @@ public struct TouchInterpreter {
         hypot(a.x - b.x, a.y - b.y)
     }
 
+    private func canTarget(_ point: CGPoint) -> Bool {
+        mode == .trackpad || directContent.contains(point)
+    }
+
     private func click(_ button: MouseButton, at point: CGPoint) -> [Action] {
-        [.move(point), .press(button, isDown: true, at: point), .press(button, isDown: false, at: point)]
+        guard canTarget(point) else { return [] }
+        return [.move(point), .press(button, isDown: true, at: point), .press(button, isDown: false, at: point)]
     }
 }

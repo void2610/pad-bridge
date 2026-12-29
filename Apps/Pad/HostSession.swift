@@ -118,9 +118,51 @@ final class HostSession {
     private(set) var phoneMode = false
     private(set) var moreSpace = UserDefaults.standard.bool(forKey: "phoneMoreSpace")
     /// iPad でも初回から入力欄の通知を受け取る。明示的にオフにした端末では設定を優先する。
-    private(set) var automaticKeyboard = UserDefaults.standard.object(forKey: "automaticKeyboard") as? Bool ?? true
+    private(set) var automaticKeyboard = enabledByDefault("automaticKeyboard")
     /// 同じ入力欄をタップし直しても、手動で閉じたキーボードをもう一度開ける。
     private(set) var keyboardRequest = 0
+    /// 入力内容は扱わない。クリックした場所だけをキーボード表示中の目印にする。
+    @ObservationIgnored private var pendingTextPoint: NormalizedPoint?
+    @ObservationIgnored private var pressedTextPoint: NormalizedPoint?
+    private(set) var inputPoint: NormalizedPoint?
+    private(set) var keepsInputVisible = enabledByDefault("keepsInputVisible")
+    private(set) var touchMode = TouchInterpreter.Mode(rawValue: UserDefaults.standard.string(forKey: "touchMode") ?? "") ?? .scroll
+
+    // bool(forKey:) は設定画面の Bool と起動引数の YES / NO の両方を解釈できる。
+    private static func enabledByDefault(_ key: String) -> Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
+    }
+
+    func setTouchMode(_ mode: TouchInterpreter.Mode) {
+        guard mode != touchMode else { return }
+        cancelPendingClick()
+        if mode == .trackpad { UserDefaults.standard.set(touchMode.rawValue, forKey: "directTouchMode") }
+        touchMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "touchMode")
+        showNotice(TransientNotice(kind: .touchMode, text: mode.hint, systemImage: mode.symbol))
+    }
+
+    func toggleTrackpad() {
+        let direct = UserDefaults.standard.string(forKey: "directTouchMode") == TouchInterpreter.Mode.drag.rawValue
+            ? TouchInterpreter.Mode.drag : .scroll
+        setTouchMode(touchMode == .trackpad ? direct : .trackpad)
+    }
+
+    func setKeepsInputVisible(_ enabled: Bool) {
+        keepsInputVisible = enabled
+        UserDefaults.standard.set(enabled, forKey: "keepsInputVisible")
+    }
+
+    func cancelPendingClick() {
+        pressedTextPoint = nil
+        pendingTextPoint = nil
+    }
+
+    func resetInputPoint() {
+        cancelPendingClick()
+        inputPoint = nil
+    }
 
     var supportsWorkspace: Bool {
         phase == .connected && !isWindows && hostStatus?.supportsWorkspace == true && !isMacScreenLocked
@@ -134,6 +176,7 @@ final class HostSession {
         self.host = host
         dock.send = { [weak self] message in
             guard let self, supportsWorkspace, phoneMode else { return }
+            if case .activate = message { resetInputPoint() }
             send(.phoneDock(message))
         }
         transfer.send = { [weak self] message in
@@ -144,6 +187,7 @@ final class HostSession {
 
     func setPhoneMode(_ enabled: Bool) {
         guard enabled != phoneMode else { return }
+        resetInputPoint()
         phoneMode = enabled
         phoneReady = false
         fullScreenApp = false
@@ -163,6 +207,7 @@ final class HostSession {
     }
 
     func setAutomaticKeyboard(_ enabled: Bool) {
+        resetInputPoint()
         automaticKeyboard = enabled
         UserDefaults.standard.set(enabled, forKey: "automaticKeyboard")
         if supportsWorkspace { send(.observeTextFocus(enabled)) }
@@ -183,6 +228,7 @@ final class HostSession {
     }
 
     private func resetWorkspace() {
+        resetInputPoint()
         phoneReady = false
         requestedCanvas = nil
         fullScreenApp = false
@@ -280,6 +326,25 @@ final class HostSession {
 
     /// 画面のタッチによるクリックやドラッグに、バーの修飾キーを適用して送る。
     func sendPointer(_ messages: [ControlMessage]) {
+        if supportsWorkspace, automaticKeyboard {
+            for message in messages {
+                // Host はボタンを離すたびに入力欄を調べる。ドラッグや中断で勝手に開かないよう、
+                // 同じ場所で押して離した場合だけ結果を受け取る。
+                switch message {
+                case let .mouseButton(.left, true, point):
+                    pendingTextPoint = nil
+                    pressedTextPoint = point
+                case let .mouseButton(.left, false, point):
+                    pendingTextPoint = pressedTextPoint == point ? point : nil
+                    pressedTextPoint = nil
+                case let .mouseMove(point):
+                    if point != pressedTextPoint { pressedTextPoint = nil }
+                case .mouseButton, .scroll:
+                    cancelPendingClick()
+                default: break
+                }
+            }
+        }
         let wrapped = pointerModifiers.wrap(messages, modifiers: modifierLatch.active)
         wrapped.messages.forEach(send)
         if wrapped.didUseModifiers {
@@ -309,6 +374,7 @@ final class HostSession {
 
     private func showDisplay(_ id: UInt32) {
         guard id != shownDisplayID else { return }
+        resetInputPoint()
         let isSwitching = shownDisplayID != nil
         shownDisplayID = id
         guard isSwitching else { return }
@@ -507,6 +573,7 @@ final class HostSession {
     /// バックグラウンドに移っている間は操作用の接続だけ保ち、映像は止めてバッテリーと通信量を抑える。
     func setForeground(_ isForeground: Bool) {
         self.isForeground = isForeground
+        if !isForeground { resetInputPoint() }
         if !isForeground, transfer.isBusy { transfer.cancel() }
         if playsMacAudio {
             updateMacAudio()
@@ -717,7 +784,14 @@ final class HostSession {
         case let .transfer(event):
             if supportsWorkspace { transfer.receive(event) }
         case let .editableFocus(editable):
-            if editable, supportsWorkspace, isForeground, automaticKeyboard { keyboardRequest &+= 1 }
+            guard supportsWorkspace, isForeground, automaticKeyboard, let point = pendingTextPoint else { return }
+            pendingTextPoint = nil
+            if editable {
+                inputPoint = point
+                keyboardRequest &+= 1
+            } else {
+                inputPoint = nil
+            }
         case let .buildCommit(hostCommit):
             self.hostCommit = hostCommit
         case let .videoStats(stats):
@@ -822,6 +896,7 @@ enum HIDUsage {
 /// ディスプレイ上に短時間だけ表示する通知。
 struct TransientNotice: Equatable, Identifiable {
     enum Kind {
+        case touchMode
         case display
         case quality
         case workspace

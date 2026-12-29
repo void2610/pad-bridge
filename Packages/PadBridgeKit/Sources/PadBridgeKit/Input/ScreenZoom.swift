@@ -17,6 +17,18 @@ public struct ScreenZoom: Sendable, Equatable {
         scale > 1
     }
 
+    /// キーボードを出す前の文字サイズを保ち、入力欄を表示範囲に収める。
+    /// 元のズームを変更せず、一時的な拡大として扱う。
+    public func typing(at point: NormalizedPoint, original: CGRect, fitted: CGRect, area: CGRect) -> ScreenZoom {
+        guard !original.isEmpty, !fitted.isEmpty, !area.isEmpty else { return self }
+        var result = self
+        result.scale = min(Self.maximumScale, max(1, scale * original.width / fitted.width))
+        guard result.isZoomed else { return result }
+        // 入力位置の上に直前の行が読めるだけの余白を確保する。
+        result.focus = CGPoint(x: point.x, y: point.y - 0.1 * area.height / (result.scale * fitted.height))
+        return result
+    }
+
     /// 等倍のときの映像の位置 `fitted` と表示範囲 `area` から、拡大した映像の配置位置を求める。
     /// 映像が範囲より大きい方向では、端に余白が出ないよう制限する。
     public func rect(fitted: CGRect, in area: CGRect) -> CGRect {

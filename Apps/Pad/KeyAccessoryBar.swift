@@ -35,6 +35,9 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     ]
 
     private weak var session: HostSession?
+    var dismissKeyboard: (() -> Void)?
+    var composeText: (() -> Void)?
+    private let editButton = KeyCapButton(title: "編集")
     private var modifierButtons: [(KeyModifiers, KeyCapButton)] = []
     // 英数・かなのキー。Mac の文字入力で有効な方を示す
     private var inputModeButtons: [(MacInputMode, KeyCapButton)] = []
@@ -82,7 +85,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     private func buildKeys() {
         let stack = UIStackView()
         stack.axis = .horizontal
-        stack.spacing = 6
+        stack.spacing = 2
         stack.alignment = .center
         for key in Self.keys {
             switch key {
@@ -109,7 +112,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
                 stack.addArrangedSubview(button)
             case .gap:
                 let spacer = UIView()
-                spacer.widthAnchor.constraint(equalToConstant: 10).isActive = true
+                spacer.widthAnchor.constraint(equalToConstant: 2).isActive = true
                 stack.addArrangedSubview(spacer)
             case .paste:
                 pasteControl.widthAnchor.constraint(equalToConstant: 52).isActive = true
@@ -120,6 +123,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
 
         // 縦向きなどで幅が足りなくても、全部のキーに横スクロールで届くようにする
         let scroll = KeyScrollView()
+        scroll.accessibilityIdentifier = "keyboard-keys"
         scroll.showsHorizontalScrollIndicator = false
         // 既定ではスクロールかどうかの判定中にキーの押下が遅れ、短く押すと押下表示がほとんど出ない
         scroll.delaysContentTouches = false
@@ -127,18 +131,61 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         stack.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(stack)
         addSubview(scroll)
+        // 横スクロール中も閉じる操作と編集メニューには届くようにする。
+        editButton.showsMenuAsPrimaryAction = true
+        editButton.accessibilityLabel = "編集ショートカット"
+        editButton.accessibilityIdentifier = "keyboard-edit"
+        let dismiss = UIButton(type: .system)
+        dismiss.setImage(UIImage(systemName: "keyboard.chevron.compact.down"), for: .normal)
+        dismiss.tintColor = .label
+        dismiss.accessibilityLabel = "キーボードを閉じる"
+        dismiss.accessibilityIdentifier = "keyboard-dismiss"
+        dismiss.addAction(UIAction { [weak self] _ in self?.dismissKeyboard?() }, for: .touchUpInside)
+        let fixed = UIStackView(arrangedSubviews: [editButton, dismiss])
+        fixed.alignment = .center
+        fixed.spacing = 2
+        fixed.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(fixed)
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: fixed.leadingAnchor, constant: -4),
+            fixed.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -4),
+            fixed.centerYAnchor.constraint(equalTo: centerYAnchor),
+            editButton.heightAnchor.constraint(equalToConstant: 40),
+            editButton.widthAnchor.constraint(equalToConstant: 52),
+            dismiss.widthAnchor.constraint(equalToConstant: 44),
+            dismiss.heightAnchor.constraint(equalToConstant: 44),
             scroll.topAnchor.constraint(equalTo: topAnchor),
             scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 6),
             stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -12),
             stack.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
             stack.heightAnchor.constraint(equalToConstant: 40),
             // キーが少なく幅に余裕があるときは中央に寄せる
             stack.centerXAnchor.constraint(equalTo: scroll.centerXAnchor).withPriority(.defaultLow),
             scroll.contentLayoutGuide.widthAnchor.constraint(greaterThanOrEqualTo: scroll.frameLayoutGuide.widthAnchor),
+        ])
+    }
+
+    private func editMenu(isWindows: Bool) -> UIMenu {
+        let command: KeyModifiers = isWindows ? .control : .command
+        func shortcut(_ title: String, _ symbol: String, _ usage: Int, shift: Bool = false) -> UIAction {
+            UIAction(title: title, image: UIImage(systemName: symbol)) { [weak self] _ in
+                self?.session?.sendShortcut(usage: usage, modifiers: shift ? command.union(.shift) : command)
+            }
+        }
+        let target = isWindows ? "PC" : "Mac"
+        return UIMenu(children: [
+            UIAction(title: "端末で入力", image: UIImage(systemName: "square.and.pencil")) { [weak self] _ in
+                self?.composeText?()
+            },
+            shortcut("すべて選択", "selection.pin.in.out", 0x04),
+            shortcut("コピー", "doc.on.doc", 0x06),
+            shortcut("\(target) のペースト", "clipboard", 0x19),
+            shortcut("カット", "scissors", 0x1B),
+            shortcut("取り消す", "arrow.uturn.backward", 0x1D),
+            shortcut("やり直す", "arrow.uturn.forward", isWindows ? 0x1C : 0x1D, shift: !isWindows),
+            shortcut("検索", "magnifyingglass", 0x09),
         ])
     }
 
@@ -154,6 +201,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
 
     private func refreshModifiers() {
         guard let session else { return }
+        editButton.menu = editMenu(isWindows: session.isWindows)
         for (modifier, button) in modifierButtons {
             button.showLatchState(session.modifierLatch.state(of: modifier))
             // Windows では Ctrl / Alt / Win / Shift の表記にする (.command が Win キーになる)
@@ -204,7 +252,7 @@ fileprivate class KeyCapButton: UIButton {
         var configuration = UIButton.Configuration.gray()
         configuration.title = title
         configuration.cornerStyle = .medium
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 7, bottom: 8, trailing: 7)
         configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
             var attributes = attributes
             attributes.font = .systemFont(ofSize: 17, weight: .medium)

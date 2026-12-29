@@ -28,6 +28,10 @@ test-tsan:
 test-ios simulator="iPad Air 11-inch (M4)":
     cd Packages/PadBridgeKit && xcodebuild test -scheme PadBridgeKit -destination "platform=iOS Simulator,name={{simulator}}" -derivedDataPath ../../build/KitTestsIOS
 
+# 端末内のテスト用 Host で映像・タッチ・Dock・文字入力を通して確認する
+test-ux simulator="iPhone 16": generate
+    xcodebuild test -project PadBridge.xcodeproj -scheme PadBridge -destination "platform=iOS Simulator,name={{simulator}}" -parallel-testing-enabled NO -only-testing:PadBridgeUITests -derivedDataPath build/UIData PADBRIDGE_COMMIT={{commit}}
+
 # Mac 側の常駐アプリをビルドする
 build-host: generate
     xcodebuild -project PadBridge.xcodeproj -scheme PadBridgeHost -configuration Debug -derivedDataPath {{derived_data}} -allowProvisioningUpdates PADBRIDGE_COMMIT={{commit}} build

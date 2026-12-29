@@ -10,6 +10,7 @@ struct RemoteScreenView: UIViewRepresentable {
         let view = RemoteScreenUIView(displayLayer: session.renderer.displayLayer)
         view.send = { [weak session] message in session?.sendHardwareKey(message) }
         view.sendPointer = { [weak session] messages in session?.sendPointer(messages) }
+        view.cancelPendingClick = { [weak session] in session?.cancelPendingClick() }
         view.onThreeFingerSwipe = { [weak session] direction in session?.swipeDesktop(direction) }
         view.onBottomEdgeSwipe = { [weak session] in session?.showDock() }
         view.onRegionRequest = { [weak session] region in session?.requestVideoRegion(region) }
@@ -22,7 +23,10 @@ struct RemoteScreenView: UIViewRepresentable {
         view.shownRegion = session.videoRegion
         view.displayID = session.shownDisplayID
         view.canvas = session.requestedCanvas
+        view.touchMode = session.touchMode
+        view.inputPoint = session.keepsInputVisible ? session.inputPoint : nil
         view.accessibilityLabel = session.isWindows ? "Windows の画面" : "Mac の画面"
+        view.accessibilityValue = session.touchMode.title
     }
 }
 
@@ -30,6 +34,7 @@ struct RemoteScreenView: UIViewRepresentable {
 final class RemoteScreenUIView: UIView {
     var send: ((ControlMessage) -> Void)?
     var sendPointer: (([ControlMessage]) -> Void)?
+    var cancelPendingClick: (() -> Void)?
     var onThreeFingerSwipe: ((TouchInterpreter.SwipeDirection) -> Void)?
     var onBottomEdgeSwipe: (() -> Void)?
     var onRegionRequest: ((VideoRegion) -> Void)?
@@ -44,19 +49,29 @@ final class RemoteScreenUIView: UIView {
     var videoSize = CGSize.zero {
         // ディスプレイを切り替えると、切り替え通知で一度配置し直したあとに新しいディスプレイのサイズが届く。そのときも配置し直さないと、映像が前のディスプレイの縦横比の枠に縮んで描かれ、タッチ位置とずれる
         didSet {
-            if videoSize != oldValue { setNeedsLayout() }
+            if videoSize != oldValue {
+                refreshTypingZoom()
+                setNeedsLayout()
+            }
         }
     }
     /// 映像を表示しているか。表示していない間は Mac のポインタも見えないので、iPad のポインタを隠さない。
     var isVideoShown = false {
         didSet {
-            if isVideoShown != oldValue { pointerInteraction?.invalidate() }
+            if isVideoShown != oldValue {
+                pointerInteraction?.invalidate()
+                if !isVideoShown { cancelAllInput() }
+                setNeedsLayout()
+            }
         }
     }
     /// 表示している Mac のディスプレイ。別のディスプレイに切り替わったら、拡大を戻す。
     var displayID: UInt32? {
         didSet {
             guard oldValue != nil, displayID != oldValue else { return }
+            cancelAllInput()
+            pointer = TouchPointer()
+            typingZoom = nil
             regionRequestTimer?.invalidate()
             zoom = ScreenZoom()
             setNeedsLayout()
@@ -69,6 +84,8 @@ final class RemoteScreenUIView: UIView {
     var canvas: PhoneCanvas? {
         didSet {
             guard canvas != oldValue else { return }
+            cancelAllInput()
+            typingZoom = nil
             regionRequestTimer?.invalidate()
             zoom = ScreenZoom()
             setNeedsLayout()
@@ -81,13 +98,30 @@ final class RemoteScreenUIView: UIView {
     private var keyboardTop = CGFloat.infinity
     private var interpreter = TouchInterpreter()
     private var zoom = ScreenZoom()
+    private var typingZoom: ScreenZoom?
+    private var activeZoom: ScreenZoom { typingZoom ?? zoom }
+    var inputPoint: NormalizedPoint? {
+        didSet {
+            if inputPoint != oldValue { refreshTypingZoom() }
+        }
+    }
+    private var pointer = TouchPointer()
+    private let pointerRing = CAShapeLayer()
+    var touchMode = TouchInterpreter.Mode.scroll {
+        didSet {
+            guard touchMode != oldValue else { return }
+            cancelAllInput()
+            interpreter = TouchInterpreter(mode: touchMode)
+            setNeedsLayout()
+        }
+    }
     private var pointerInteraction: UIPointerInteraction?
     private var longPressTimer: DispatchWorkItem?
     // トラックパッドやマウスのクリックは、指と違って押した瞬間に押下として送る。押したボタンを指ごとに保持しておく
     private var pointerButtons: [ObjectIdentifier: MouseButton] = [:]
     // ペンやマウスのボタンを押している間に触れた指や手のひら。押したままのボタンに、指の位置への移動やクリックが割り込まないよう、離すまで無視する
     private var ignoredTouches: Set<ObjectIdentifier> = []
-    private var lastScrollTranslation = CGPoint.zero
+    private var lastScrollTranslation: CGPoint?
 
     init(displayLayer: AVSampleBufferDisplayLayer) {
         self.displayLayer = displayLayer
@@ -99,7 +133,20 @@ final class RemoteScreenUIView: UIView {
         isMultipleTouchEnabled = true
         displayLayer.videoGravity = .resizeAspect
         layer.addSublayer(displayLayer)
+        // 実際のカーソルは映像内にある。通信の往復を待たずにクリック位置を示す。
+        pointerRing.bounds = CGRect(x: 0, y: 0, width: 24, height: 24)
+        pointerRing.path = UIBezierPath(ovalIn: pointerRing.bounds.insetBy(dx: 1, dy: 1)).cgPath
+        pointerRing.fillColor = UIColor.clear.cgColor
+        pointerRing.strokeColor = UIColor.systemCyan.cgColor
+        pointerRing.lineWidth = 2
+        pointerRing.shadowColor = UIColor.black.cgColor
+        pointerRing.shadowOpacity = 0.9
+        pointerRing.shadowRadius = 1.5
+        pointerRing.shadowOffset = .zero
+        pointerRing.isHidden = true
+        layer.addSublayer(pointerRing)
         isAccessibilityElement = true
+        accessibilityIdentifier = "remote-screen"
         accessibilityLabel = "Mac の画面"
         // VoiceOver 中も、指の操作をそのまま Mac に届ける
         accessibilityTraits = .allowsDirectInteraction
@@ -107,6 +154,7 @@ final class RemoteScreenUIView: UIView {
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillChangeFrame), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillHide), name: UIResponder.keyboardWillHideNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(directTypingDidEnd), name: DirectTypingUIView.didEndTyping, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelAllInput), name: UIApplication.willResignActiveNotification, object: nil)
     }
 
     @available(*, unavailable)
@@ -146,16 +194,20 @@ final class RemoteScreenUIView: UIView {
         super.layoutSubviews()
         // 拡大中にキーボードの表示・非表示や回転で表示範囲が変わったら、表示範囲を要求し直す。前の範囲のままだと縁が黒くなる
         if screenArea != lastScreenArea {
+            if !lastScreenArea.isNull, screenArea.width != lastScreenArea.width { cancelAllInput() }
             lastScreenArea = screenArea
-            if zoom.isZoomed { scheduleRegionRequest() }
+            refreshTypingZoom()
+            if activeZoom.isZoomed || !shownRegion.isFull { scheduleRegionRequest() }
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         // 受信している映像は shownRegion の範囲だけなので、ディスプレイ全体の中でその範囲が占める位置に配置する
         displayLayer.frame = shownRegion.rect(in: videoRect)
         CATransaction.commit()
+        updatePointerRing()
         // キーボードが表示されている間は、その上端は画面下端ではないので、下端からのスワイプを受けない
         interpreter.bottomEdge = isKeyboardShown ? .infinity : bounds.maxY
+        interpreter.directContent = isVideoShown ? videoRect.intersection(screenArea) : .null
         // 拡大や回転で Mac のディスプレイの範囲が変わったので、ポインタを隠す範囲を再計算させる
         pointerInteraction?.invalidate()
     }
@@ -187,6 +239,20 @@ final class RemoteScreenUIView: UIView {
         keyboardTop < bounds.maxY - 1
     }
 
+    private func refreshTypingZoom() {
+        let previous = typingZoom
+        if let inputPoint, isKeyboardShown, DirectTypingUIView.isTyping,
+           videoSize.width > 0, videoSize.height > 0, !bounds.isEmpty, !screenArea.isEmpty {
+            let original = AVMakeRect(aspectRatio: videoSize, insideRect: bounds)
+            typingZoom = zoom.typing(at: inputPoint, original: original, fitted: fittedRect, area: screenArea)
+        } else {
+            typingZoom = nil
+        }
+        guard previous != typingZoom else { return }
+        setNeedsLayout()
+        scheduleRegionRequest()
+    }
+
     /// Mac のディスプレイを表示する範囲。キーボードが表示されている間は、その上までに縮める。
     private var screenArea: CGRect {
         CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: max(0, min(keyboardTop, bounds.maxY) - bounds.minY))
@@ -202,13 +268,23 @@ final class RemoteScreenUIView: UIView {
 
     /// 拡大を反映した、映像の配置位置。タッチ位置もここを基準に Mac の座標へ変換する。
     private var videoRect: CGRect {
-        zoom.rect(fitted: fittedRect, in: screenArea)
+        activeZoom.rect(fitted: fittedRect, in: screenArea)
     }
 
     private func normalized(_ location: CGPoint) -> NormalizedPoint {
-        let rect = videoRect
-        guard rect.width > 0, rect.height > 0 else { return NormalizedPoint(x: 0.5, y: 0.5) }
-        return NormalizedPoint(x: (location.x - rect.minX) / rect.width, y: (location.y - rect.minY) / rect.height)
+        let point = pointer.place(at: location, video: videoRect)
+        if interpreter.mode == .trackpad { updatePointerRing() }
+        return point
+    }
+
+    private func updatePointerRing() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        pointerRing.isHidden = touchMode != .trackpad || !isVideoShown || videoRect.intersection(screenArea).isEmpty
+        guard !pointerRing.isHidden else { return }
+        pointer.move(dx: 0, dy: 0, interval: 0, video: videoRect, area: screenArea)
+        pointerRing.position = pointer.location(in: videoRect)
     }
 
     // MARK: - タッチ
@@ -222,9 +298,15 @@ final class RemoteScreenUIView: UIView {
             let location = touch.location(in: self)
             // Apple Pencil は Sidecar と同様に、触れた位置を押してそのまま動かすとドラッグにする (指のスワイプはスクロールのまま)
             if touch.type == .indirectPointer || touch.type == .pencil {
+                guard interpreter.directContent.contains(location) else {
+                    ignoredTouches.insert(ObjectIdentifier(touch))
+                    continue
+                }
+                cancelFingerInput()
                 let button: MouseButton = event?.buttonMask.contains(.secondary) == true ? .right : .left
                 pointerButtons[ObjectIdentifier(touch)] = button
-                sendPointer?([.mouseMove(normalized(location)), .mouseButton(button, isDown: true, at: normalized(location))])
+                let target = normalized(location)
+                sendPointer?([.mouseMove(target), .mouseButton(button, isDown: true, at: target)])
             } else if !pointerButtons.isEmpty {
                 ignoredTouches.insert(ObjectIdentifier(touch))
             } else {
@@ -259,6 +341,7 @@ final class RemoteScreenUIView: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with _: UIEvent?) {
+        cancelPendingClick?()
         for touch in touches {
             if let button = pointerButtons.removeValue(forKey: ObjectIdentifier(touch)) {
                 sendPointer?([.mouseButton(button, isDown: false, at: normalized(touch.location(in: self)))])
@@ -285,6 +368,22 @@ final class RemoteScreenUIView: UIView {
         DispatchQueue.main.asyncAfter(deadline: .now() + TouchInterpreter.longPressDuration, execute: timer)
     }
 
+    @objc private func cancelAllInput() {
+        cancelPendingClick?()
+        cancelFingerInput()
+        lastScrollTranslation = nil
+        if !pointerButtons.isEmpty {
+            sendPointer?(pointerButtons.values.map { .mouseButton($0, isDown: false, at: pointer.position) })
+            pointerButtons.removeAll()
+        }
+    }
+
+    private func cancelFingerInput() {
+        longPressTimer?.cancel()
+        longPressTimer = nil
+        perform(interpreter.cancelAll())
+    }
+
     private func perform(_ actions: [TouchInterpreter.Action]) {
         let rect = videoRect
         var pointerMessages: [ControlMessage] = []
@@ -296,9 +395,14 @@ final class RemoteScreenUIView: UIView {
         for action in actions {
             switch action {
             case let .move(point):
-                pointerMessages.append(.mouseMove(normalized(point)))
+                pointerMessages.append(.mouseMove(interpreter.mode == .trackpad ? pointer.position : normalized(point)))
+            case let .relativeMove(dx, dy, interval):
+                let target = pointer.move(dx: dx, dy: dy, interval: interval, video: rect, area: screenArea)
+                updatePointerRing()
+                pointerMessages.append(.mouseMove(target))
             case let .press(button, isDown, point):
-                pointerMessages.append(.mouseButton(button, isDown: isDown, at: normalized(point)))
+                let target = interpreter.mode == .trackpad ? pointer.position : normalized(point)
+                pointerMessages.append(.mouseButton(button, isDown: isDown, at: target))
             case let .scroll(dx, dy):
                 guard rect.width > 0, rect.height > 0 else { continue }
                 pointerMessages.append(.scroll(dx: dx / rect.width, dy: dy / rect.height))
@@ -312,7 +416,9 @@ final class RemoteScreenUIView: UIView {
             case .bottomEdgeSwipe:
                 onBottomEdgeSwipe?()
             case let .zoom(scale, center, translation):
-                zoom.apply(scale: scale, center: center, translation: translation, fitted: fittedRect, area: screenArea)
+                var changed = activeZoom
+                changed.apply(scale: scale, center: center, translation: translation, fitted: fittedRect, area: screenArea)
+                if typingZoom != nil { typingZoom = changed } else { zoom = changed }
                 setNeedsLayout()
                 scheduleRegionRequest()
             }
@@ -325,7 +431,7 @@ final class RemoteScreenUIView: UIView {
         regionRequestTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                let region = self.zoom.isZoomed ? VideoRegion.visible(zoomed: self.videoRect, area: self.screenArea) : .full
+                let region = self.activeZoom.isZoomed ? VideoRegion.visible(zoomed: self.videoRect, area: self.screenArea) : .full
                 self.onRegionRequest?(region)
             }
         }
@@ -354,22 +460,28 @@ final class RemoteScreenUIView: UIView {
         guard rect.width > 0, rect.height > 0 else { return }
         switch recognizer.state {
         case .began:
+            lastScrollTranslation = nil
+            let location = recognizer.location(in: self)
+            guard interpreter.directContent.contains(location) else { return }
             lastScrollTranslation = .zero
-            sendPointer?([.mouseMove(normalized(recognizer.location(in: self)))])
+            sendPointer?([.mouseMove(normalized(location))])
         case .changed:
+            guard let previous = lastScrollTranslation else { return }
             let translation = recognizer.translation(in: self)
-            let dx = translation.x - lastScrollTranslation.x
-            let dy = translation.y - lastScrollTranslation.y
+            let dx = translation.x - previous.x
+            let dy = translation.y - previous.y
             lastScrollTranslation = translation
             sendPointer?([.scroll(dx: dx / rect.width, dy: dy / rect.height)])
         default:
-            break
+            lastScrollTranslation = nil
         }
     }
 
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         guard recognizer.state == .began || recognizer.state == .changed else { return }
-        sendPointer?([.mouseMove(normalized(recognizer.location(in: self)))])
+        let location = recognizer.location(in: self)
+        guard interpreter.directContent.contains(location) else { return }
+        sendPointer?([.mouseMove(normalized(location))])
     }
 
     // MARK: - ハードウェアキーボード

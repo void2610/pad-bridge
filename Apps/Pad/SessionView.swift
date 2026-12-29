@@ -6,46 +6,99 @@ struct SessionView: View {
     let model: AppModel
     let session: HostSession
     @State private var isTyping = false
+    @State private var isComposing = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
             Color.black
                 .ignoresSafeArea()
             // キーボード分は RemoteScreenView が UIKit のキーボードの位置から自分で縮める
-            VStack(spacing: 0) {
-                RemoteScreenView(session: session)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .onGeometryChange(for: CGSize.self) { $0.size } action: { session.setViewport($0) }
-                if session.showsDock {
-                    if session.phoneReady {
-                        PhoneDockView(dock: session.dock)
-                    } else {
-                        // 画面生成中にはアプリ一覧を要求しない。高さは Dock と同じに保つ。
-                        HStack {
-                            ProgressView()
-                            Text("Mac に専用画面を準備中…").font(.callout)
+            GeometryReader { proxy in
+                let top = proxy.safeAreaInsets.top
+                let hasSpace = UIDevice.current.userInterfaceIdiom == .phone && top >= 48 &&
+                    proxy.size.width >= 360 && proxy.size.height > proxy.size.width
+                VStack(spacing: 0) {
+                    RemoteScreenView(session: session)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { session.setViewport($0) }
+                    if session.showsDock {
+                        if session.phoneReady {
+                            FloatingControls(model: model, session: session, isTyping: $isTyping, docked: true, controlsAbove: hasSpace)
+                                .frame(height: 62)
+                        } else {
+                            // 画面生成中にはアプリ一覧を要求しない。高さは Dock と同じに保つ。
+                            HStack {
+                                ProgressView()
+                                Text("Mac に専用画面を準備中…").font(.callout)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 62)
+                            .background(.regularMaterial)
                         }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 62)
-                        .background(.regularMaterial)
                     }
+                }
+                // 上端の余白に 44pt のボタンが左右とも収まる端末だけ。横画面では Dock に戻す。
+                if hasSpace, session.showsDock, session.phoneReady {
+                    HStack {
+                        RemoteKeyboardButton(isTyping: $isTyping)
+                            .background(.white.opacity(0.15), in: Circle())
+                        Spacer()
+                        TouchModeButton(session: session)
+                            .background(.white.opacity(0.15), in: Circle())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .frame(height: top)
+                    .offset(y: -top)
                 }
             }
             // キーボードが出入りするたびに Mac のディスプレイを作り直さない。
             .ignoresSafeArea(session.phoneMode && session.supportsWorkspace ? .keyboard : .all)
             statusOverlay
-            FloatingControls(model: model, session: session, isTyping: $isTyping)
-                .padding(.bottom, session.showsDock && !isTyping ? 62 : 0)
-            DirectTypingField(session: session, isActive: $isTyping)
+            if !session.showsDock || !session.phoneReady {
+                FloatingControls(model: model, session: session, isTyping: $isTyping)
+                    .padding(.bottom, session.showsDock && !isTyping ? 62 : 0)
+            }
+            DirectTypingField(session: session, isActive: $isTyping, isComposing: $isComposing)
                 .frame(width: 1, height: 1)
                 .opacity(0)
                 .allowsHitTesting(false)
         }
+        .sheet(isPresented: $isComposing, onDismiss: {
+            // 下書きシートで外れたハードウェアキーの受け取り先も戻す。
+            NotificationCenter.default.post(name: DirectTypingUIView.didEndTyping, object: nil)
+        }) {
+            LocalTextComposer(session: session)
+        }
+        .onChange(of: isTyping) { _, active in
+            // すでに手で閉じていたら、その前のクリックの判定が遅れて返っても開き直さない。
+            if !active { session.resetInputPoint() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { isComposing = false }
+        }
+        .onChange(of: session.shownDisplayID) { _, _ in isComposing = false }
+        .onChange(of: session.isMacScreenLocked) { _, locked in
+            if locked { isComposing = false }
+        }
         .onChange(of: session.keyboardRequest) { _, _ in
-            if !session.transfer.isBusy { isTyping = true }
+            if !session.transfer.isBusy, !isComposing { isTyping = true }
         }
         .onChange(of: session.supportsWorkspace) { _, available in
             if !available { isTyping = false }
+        }
+        .onChange(of: session.phase) { _, phase in
+            if phase != .connected {
+                isTyping = false
+                isComposing = false
+            }
+        }
+        .onChange(of: session.dock.frontmost) { previous, selected in
+            if previous != nil, previous != selected {
+                isTyping = false
+                isComposing = false
+            }
         }
         .persistentSystemOverlays(.hidden)
         // 画面端を触ったときに、Mac の操作より先に iPadOS のジェスチャーが反応しないようにする

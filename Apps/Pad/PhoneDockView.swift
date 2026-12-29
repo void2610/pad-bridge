@@ -155,9 +155,8 @@ struct PhoneDockView: View {
             .accessibilityLabel("Mac のアプリを検索")
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 10)
+        .padding(.leading, 6)
         .frame(height: 62)
-        .background(.regularMaterial)
         .sheet(isPresented: $isShowingApps) {
             PhoneAppSearch(dock: dock)
         }
