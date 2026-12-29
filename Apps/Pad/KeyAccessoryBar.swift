@@ -37,6 +37,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     private weak var session: HostSession?
     var dismissKeyboard: (() -> Void)?
     var composeText: (() -> Void)?
+    var openPanel: (() -> Void)?
     private let editButton = KeyCapButton(title: "編集")
     private var modifierButtons: [(KeyModifiers, KeyCapButton)] = []
     // 英数・かなのキー。Mac の文字入力で有効な方を示す
@@ -178,6 +179,9 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         return UIMenu(children: [
             UIAction(title: "端末で入力", image: UIImage(systemName: "square.and.pencil")) { [weak self] _ in
                 self?.composeText?()
+            },
+            UIAction(title: "操作パネルを開く", image: UIImage(systemName: "slider.horizontal.3")) { [weak self] _ in
+                self?.openPanel?()
             },
             shortcut("すべて選択", "selection.pin.in.out", 0x04),
             shortcut("コピー", "doc.on.doc", 0x06),

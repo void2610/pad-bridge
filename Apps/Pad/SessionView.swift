@@ -7,6 +7,8 @@ struct SessionView: View {
     let session: HostSession
     @State private var isTyping = false
     @State private var isComposing = false
+    @State private var showsPanel = false
+    @AppStorage("showPinnedActions") private var showsPinned = false
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -22,9 +24,13 @@ struct SessionView: View {
                     RemoteScreenView(session: session)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .onGeometryChange(for: CGSize.self) { $0.size } action: { session.setViewport($0) }
+                    if showsPinned, session.phase == .connected, !session.isMacScreenLocked {
+                        PinnedShortcuts(session: session)
+                    }
                     if session.showsDock {
                         if session.phoneReady {
-                            FloatingControls(model: model, session: session, isTyping: $isTyping, docked: true, controlsAbove: hasSpace)
+                            FloatingControls(model: model, session: session, isTyping: $isTyping, openPanel: openPanel,
+                                             docked: true, controlsAbove: hasSpace)
                                 .frame(height: 62)
                         } else {
                             // 画面生成中にはアプリ一覧を要求しない。高さは Dock と同じに保つ。
@@ -44,8 +50,8 @@ struct SessionView: View {
                         RemoteKeyboardButton(isTyping: $isTyping)
                             .background(.white.opacity(0.15), in: Circle())
                         Spacer()
-                        TouchModeButton(session: session)
-                            .background(.white.opacity(0.15), in: Circle())
+                        TouchModeButton(session: session, showTitle: true)
+                            .background(.white.opacity(0.15), in: Capsule())
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 18)
@@ -54,16 +60,21 @@ struct SessionView: View {
                 }
             }
             // キーボードが出入りするたびに Mac のディスプレイを作り直さない。
-            .ignoresSafeArea(session.phoneMode && session.supportsWorkspace ? .keyboard : .all)
+            .ignoresSafeArea((session.phoneMode && session.supportsWorkspace) || showsPinned ? .keyboard : .all)
             statusOverlay
             if !session.showsDock || !session.phoneReady {
-                FloatingControls(model: model, session: session, isTyping: $isTyping)
-                    .padding(.bottom, session.showsDock && !isTyping ? 62 : 0)
+                FloatingControls(model: model, session: session, isTyping: $isTyping, openPanel: openPanel)
+                    .padding(.bottom, isTyping ? 0 : (session.showsDock ? 62 : 0) + (showsPinned ? 48 : 0))
             }
-            DirectTypingField(session: session, isActive: $isTyping, isComposing: $isComposing)
+            DirectTypingField(session: session, isActive: $isTyping, isComposing: $isComposing, openPanel: openPanel)
                 .frame(width: 1, height: 1)
                 .opacity(0)
                 .allowsHitTesting(false)
+        }
+        .sheet(isPresented: $showsPanel, onDismiss: {
+            NotificationCenter.default.post(name: DirectTypingUIView.didEndTyping, object: nil)
+        }) {
+            ControlPanel(session: session)
         }
         .sheet(isPresented: $isComposing, onDismiss: {
             // 下書きシートで外れたハードウェアキーの受け取り先も戻す。
@@ -76,20 +87,21 @@ struct SessionView: View {
             if !active { session.resetInputPoint() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { isComposing = false }
+            if phase == .background { isComposing = false; showsPanel = false }
         }
         .onChange(of: session.shownDisplayID) { _, _ in isComposing = false }
         .onChange(of: session.isMacScreenLocked) { _, locked in
-            if locked { isComposing = false }
+            if locked { isComposing = false; showsPanel = false }
         }
         .onChange(of: session.keyboardRequest) { _, _ in
-            if !session.transfer.isBusy, !isComposing { isTyping = true }
+            if !session.transfer.isBusy, !isComposing, !showsPanel { isTyping = true }
         }
         .onChange(of: session.supportsWorkspace) { _, available in
             if !available { isTyping = false }
         }
         .onChange(of: session.phase) { _, phase in
             if phase != .connected {
+                showsPanel = false
                 isTyping = false
                 isComposing = false
             }
@@ -104,6 +116,12 @@ struct SessionView: View {
         // 画面端を触ったときに、Mac の操作より先に iPadOS のジェスチャーが反応しないようにする
         .defersSystemGestures(on: .all)
         .statusBarHidden()
+    }
+
+    private func openPanel() {
+        session.resetInputPoint()
+        isTyping = false
+        showsPanel = true
     }
 
     // ロック中は macOS が画面キャプチャとロック画面への合成を制限するので、黒いまま止まっている理由を表示する

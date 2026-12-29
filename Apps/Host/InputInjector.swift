@@ -9,6 +9,8 @@ nonisolated final class InputInjector: @unchecked Sendable {
     private var clickCounter: ClickCounter
     private var currentClickCount = 1
     private var pressedButtons: Set<MouseButton> = []
+    private var trackpadButtons: Set<MouseButton> = []
+    private var lastMotion: TimeInterval?
     private var pressedKeys: Set<UInt16> = []
     private var scrollWheel = ScrollWheel()
     private(set) var location = CGPoint.zero
@@ -54,7 +56,66 @@ nonisolated final class InputInjector: @unchecked Sendable {
     }
 
     func setDisplay(_ displayID: CGDirectDisplayID?) {
+        if self.displayID != displayID { releaseTrackpad() }
         self.displayID = displayID
+    }
+
+    /// 合成イベントを送った最後の位置とは異なる。手元のマウスや別のアプリからの移動も反映する。
+    func systemCursor(on id: CGDirectDisplayID) -> NormalizedPoint? {
+        guard (displayID ?? CGMainDisplayID()) == id, let point = CGEvent(source: nil)?.location else { return nil }
+        return normalized(point, on: id)
+    }
+
+    private func normalized(_ point: CGPoint, on id: CGDirectDisplayID) -> NormalizedPoint? {
+        let bounds = CGDisplayBounds(id)
+        guard !bounds.isEmpty, bounds.contains(point) else { return nil }
+        return NormalizedPoint(x: (point.x - bounds.minX) / bounds.width, y: (point.y - bounds.minY) / bounds.height)
+    }
+
+    func releaseTrackpad() {
+        lastMotion = nil
+        for button in trackpadButtons where pressedButtons.contains(button) {
+            press(button, isDown: false, at: location)
+        }
+        trackpadButtons.removeAll()
+    }
+
+    enum TrackpadResult {
+        case outsideView
+        case leftUp(NormalizedPoint)
+    }
+
+    /// クリック時は指の位置を使わない。表示外での押下は無視し、押したボタンは必ず解放する。
+    func trackpad(_ event: TrackpadEvent, on id: CGDirectDisplayID) -> TrackpadResult? {
+        guard (displayID ?? CGMainDisplayID()) == id, !CGDisplayBounds(id).isEmpty else { return nil }
+        switch event {
+        case let .motion(dx, dy, visible):
+            let now = ProcessInfo.processInfo.systemUptime
+            // 同じ移動中に CGEvent の反映を待たずに次の差分が届いても取りこぼさない。
+            let continuing = lastMotion.map { now - $0 < 0.032 } ?? false
+            let start = continuing || !trackpadButtons.isEmpty ? normalized(location, on: id) : systemCursor(on: id)
+            if let end = visible.movingCursor(from: start, dx: dx, dy: dy) {
+                move(to: screenPoint(end))
+                lastMotion = now
+            }
+        case let .button(button, down, visible):
+            lastMotion = nil
+            if down {
+                guard !pressedButtons.contains(button) else { return nil }
+                guard let point = systemCursor(on: id), visible.includes(point) else { return .outsideView }
+                trackpadButtons.insert(button)
+                press(button, isDown: true, at: screenPoint(point))
+            } else if trackpadButtons.remove(button) != nil, pressedButtons.contains(button) {
+                press(button, isDown: false, at: location)
+                if button == .left, let point = normalized(location, on: id) { return .leftUp(point) }
+            }
+        case let .scroll(dx, dy, visible):
+            guard let point = systemCursor(on: id), visible.includes(point) else { return nil }
+            scroll(dx: dx, dy: dy)
+        case .observe, .position, .focus, .outsideView:
+            break
+        }
+        return nil
     }
 
     /// 表示するディスプレイを選び直したときに、ポインタをそのディスプレイの中央へ移動する。
@@ -78,6 +139,7 @@ nonisolated final class InputInjector: @unchecked Sendable {
 
     /// 押したままのボタンとキーを離す。iPad がバックグラウンドに回ったときにも呼ぶ (iPadOS に奪われて離した通知が届かなかったキーを、Mac に残さない)。
     func releaseHeldInput() {
+        releaseTrackpad()
         stopKeyRepeat()
         for button in pressedButtons {
             press(button, isDown: false, at: location)

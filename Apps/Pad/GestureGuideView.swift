@@ -22,7 +22,7 @@ extension TouchInterpreter.Mode {
         switch self {
         case .scroll: "タップでクリック、1 本指でスクロール"
         case .drag: "1 本指でドラッグ、2 本指でスクロール"
-        case .trackpad: "1 本指でポインタ移動、タップでクリック"
+        case .trackpad: "1 本指で移動、タップでカーソルの位置をクリック"
         }
     }
 }
@@ -39,11 +39,16 @@ struct GestureGuideView: View {
     }
 
     private var sections: [(title: String, items: [Item])] {
-        [("指の操作（「…」で変更）", [
-            Item(gesture: "指・矢印のボタン", action: "直接タップとトラックパッドを切り替え。長押しで操作方法を選択"),
+        [("指の操作", [
+            Item(gesture: "直接／パッド", action: "タップで切り替え。指や矢印のアイコンだけのときも同じです。長押しで操作方法を選択"),
             Item(gesture: "直接タップ・スクロール", action: "触れた位置をクリック。1 本指でスクロール"),
             Item(gesture: "直接タップ・ドラッグ", action: "触れた位置をクリック。1 本指でそのままドラッグ"),
             Item(gesture: "トラックパッド", action: "指を滑らせてポインタを移動。どこをタップしてもポインタの位置をクリック"),
+        ]), ("操作パネル", [
+            Item(gesture: "スライダーのボタン", action: "コピー・検索・保存・タブやウインドウの切り替え。キーボードの「編集」からも開けます"),
+            Item(gesture: "設定", action: "指の速さやスクロールの向き、リングの表示を変更。接続前は歯車から開けます"),
+            Item(gesture: "固定バー", action: "よく使う操作を最大 12 個まで選択。「編集」で並べ替え。バーは横にスクロールできます"),
+            Item(gesture: "全体を表示", action: "ピンチで拡大した画面を元の大きさに戻す"),
         ]), ("文字入力", [
             Item(gesture: "キーボードの上のバー", action: "左右にスワイプして矢印・英数・かなを表示。⇥ は Tab。右端のボタンで閉じる"),
             Item(gesture: "編集", action: "コピー・ペースト・検索・やり直しなどを接続先で実行"),
@@ -75,7 +80,7 @@ struct GestureGuideView: View {
             Item(gesture: "キーボード上部のバーの英数・かな", action: "Mac の入力モードを切り替える。現在の入力モードが青く表示される"),
             Item(gesture: "キーボード上部のバーのペースト", action: "iPad でコピーしたテキストを Mac の入力欄に貼り付ける"),
         ]),
-        ("操作パネル", [
+        ("画面の隅のボタン", [
             Item(gesture: "Enter", action: "Mac の Return キー"),
             Item(gesture: "マイク", action: "Mac の Typeless で音声入力を開始・終了"),
             Item(gesture: "アプリ切替", action: "⌘Tab。タップごとに次のアプリへ進み、1 秒で確定"),
@@ -114,7 +119,7 @@ struct GestureGuideView: View {
             Item(gesture: "キーボード上部のバーの英数・かな", action: "IME の切・入を切り替える。現在の状態が青く表示される"),
             Item(gesture: "キーボード上部のバーのペースト", action: "iPad でコピーしたテキストを PC の入力欄に貼り付ける"),
         ]),
-        ("操作パネル", [
+        ("画面の隅のボタン", [
             Item(gesture: "Enter", action: "PC の Enter キー"),
             Item(gesture: "アプリ切替", action: "Alt+Tab。タップごとに次のアプリへ進み、1 秒で確定"),
             Item(gesture: "パネルをドラッグ", action: "好きな隅へ移動"),

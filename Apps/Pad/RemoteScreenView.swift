@@ -5,6 +5,11 @@ import UIKit
 
 struct RemoteScreenView: UIViewRepresentable {
     let session: HostSession
+    @AppStorage("trackpadSpeed") private var pointerSpeed = 1.0
+    @AppStorage("scrollSpeed") private var scrollSpeed = 1.0
+    @AppStorage("reverseScroll") private var reverseScroll = false
+    @AppStorage("cursorRing") private var cursorRing = true
+    @AppStorage("tapFeedback") private var tapFeedback = false
 
     func makeUIView(context _: Context) -> RemoteScreenUIView {
         let view = RemoteScreenUIView(displayLayer: session.renderer.displayLayer)
@@ -24,6 +29,13 @@ struct RemoteScreenView: UIViewRepresentable {
         view.displayID = session.shownDisplayID
         view.canvas = session.requestedCanvas
         view.touchMode = session.touchMode
+        view.cursorDisplay = session.usesHostCursor ? session.shownDisplayID : nil
+        view.hostCursor = session.hostCursor
+        view.pointerSpeed = pointerSpeed
+        view.scrollMultiplier = (reverseScroll ? -1 : 1) * min(2.5, max(0.25, scrollSpeed))
+        view.showsCursorRing = cursorRing
+        view.tapFeedback = tapFeedback
+        view.zoomReset = session.zoomReset
         view.inputPoint = session.keepsInputVisible ? session.inputPoint : nil
         view.accessibilityLabel = session.isWindows ? "Windows の画面" : "Mac の画面"
         view.accessibilityValue = session.touchMode.title
@@ -106,6 +118,28 @@ final class RemoteScreenUIView: UIView {
         }
     }
     private var pointer = TouchPointer()
+    var pointerSpeed = 1.0
+    var scrollMultiplier = 1.0
+    var tapFeedback = false
+    var showsCursorRing = true {
+        didSet { if showsCursorRing != oldValue { updatePointerRing() } }
+    }
+    var cursorDisplay: UInt32? {
+        didSet { if cursorDisplay != oldValue { setNeedsLayout() } }
+    }
+    var hostCursor: NormalizedPoint? {
+        didSet { if hostCursor != oldValue { updatePointerRing() } }
+    }
+    var zoomReset = 0 {
+        didSet {
+            guard zoomReset != oldValue else { return }
+            cancelAllInput()
+            typingZoom = nil
+            regionRequestTimer?.invalidate()
+            zoom = ScreenZoom()
+            setNeedsLayout()
+        }
+    }
     private let pointerRing = CAShapeLayer()
     var touchMode = TouchInterpreter.Mode.scroll {
         didSet {
@@ -133,7 +167,7 @@ final class RemoteScreenUIView: UIView {
         isMultipleTouchEnabled = true
         displayLayer.videoGravity = .resizeAspect
         layer.addSublayer(displayLayer)
-        // 実際のカーソルは映像内にある。通信の往復を待たずにクリック位置を示す。
+        // 映像内のカーソルを見つけやすくする。対応する Mac では実際に報告された位置を使う。
         pointerRing.bounds = CGRect(x: 0, y: 0, width: 24, height: 24)
         pointerRing.path = UIBezierPath(ovalIn: pointerRing.bounds.insetBy(dx: 1, dy: 1)).cgPath
         pointerRing.fillColor = UIColor.clear.cgColor
@@ -281,8 +315,17 @@ final class RemoteScreenUIView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        pointerRing.isHidden = touchMode != .trackpad || !isVideoShown || videoRect.intersection(screenArea).isEmpty
+        pointerRing.isHidden = touchMode != .trackpad || !isVideoShown || videoRect.intersection(screenArea).isEmpty ||
+            !showsCursorRing
         guard !pointerRing.isHidden else { return }
+        if cursorDisplay != nil {
+            guard let p = hostCursor, VideoRegion.interactive(video: videoRect, area: screenArea)?.includes(p) == true else {
+                pointerRing.isHidden = true
+                return
+            }
+            pointerRing.position = CGPoint(x: videoRect.minX + p.x * videoRect.width, y: videoRect.minY + p.y * videoRect.height)
+            return
+        }
         pointer.move(dx: 0, dy: 0, interval: 0, video: videoRect, area: screenArea)
         pointerRing.position = pointer.location(in: videoRect)
     }
@@ -295,6 +338,10 @@ final class RemoteScreenUIView: UIView {
             becomeFirstResponder()
         }
         for touch in touches {
+            guard isVideoShown else {
+                ignoredTouches.insert(ObjectIdentifier(touch))
+                continue
+            }
             let location = touch.location(in: self)
             // Apple Pencil は Sidecar と同様に、触れた位置を押してそのまま動かすとドラッグにする (指のスワイプはスクロールのまま)
             if touch.type == .indirectPointer || touch.type == .pencil {
@@ -385,7 +432,9 @@ final class RemoteScreenUIView: UIView {
     }
 
     private func perform(_ actions: [TouchInterpreter.Action]) {
+        guard !actions.isEmpty else { return }
         let rect = videoRect
+        let visible = VideoRegion.interactive(video: rect, area: screenArea)
         var pointerMessages: [ControlMessage] = []
         defer {
             if !pointerMessages.isEmpty {
@@ -395,17 +444,37 @@ final class RemoteScreenUIView: UIView {
         for action in actions {
             switch action {
             case let .move(point):
+                // クリックや 2 本指スクロールの前に、端末が記憶した位置へ戻さない。
+                if cursorDisplay != nil { continue }
                 pointerMessages.append(.mouseMove(interpreter.mode == .trackpad ? pointer.position : normalized(point)))
             case let .relativeMove(dx, dy, interval):
-                let target = pointer.move(dx: dx, dy: dy, interval: interval, video: rect, area: screenArea)
+                if let id = cursorDisplay {
+                    guard let visible else { continue }
+                    let delta = TouchPointer.delta(dx: dx, dy: dy, interval: interval, sensitivity: pointerSpeed)
+                    pointerMessages.append(.trackpad(displayID: id, event: .motion(
+                        dx: delta.dx / rect.width, dy: delta.dy / rect.height, within: visible)))
+                    continue
+                }
+                let target = pointer.move(dx: dx, dy: dy, interval: interval, video: rect, area: screenArea, sensitivity: pointerSpeed)
                 updatePointerRing()
                 pointerMessages.append(.mouseMove(target))
             case let .press(button, isDown, point):
+                if isDown && tapFeedback { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+                if let id = cursorDisplay {
+                    guard !isDown || visible != nil else { continue }
+                    pointerMessages.append(.trackpad(displayID: id, event: .button(button, isDown: isDown, within: visible ?? .full)))
+                    continue
+                }
                 let target = interpreter.mode == .trackpad ? pointer.position : normalized(point)
                 pointerMessages.append(.mouseButton(button, isDown: isDown, at: target))
             case let .scroll(dx, dy):
-                guard rect.width > 0, rect.height > 0 else { continue }
-                pointerMessages.append(.scroll(dx: dx / rect.width, dy: dy / rect.height))
+                guard let visible else { continue }
+                let x = dx / rect.width * scrollMultiplier, y = dy / rect.height * scrollMultiplier
+                if let id = cursorDisplay {
+                    pointerMessages.append(.trackpad(displayID: id, event: .scroll(dx: x, dy: y, within: visible)))
+                } else {
+                    pointerMessages.append(.scroll(dx: x, dy: y))
+                }
             case .scrollEnded:
                 // 指を離したら止める。慣性スクロールさせると、映像の遅延の分だけ表示位置より先まで流れ、思った位置で止められない
                 break

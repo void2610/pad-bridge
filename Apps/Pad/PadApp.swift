@@ -21,7 +21,7 @@ struct PadBridgeApp: App {
                 case .active: model.setForeground(true)
                 case .background: model.setForeground(false)
                 // コントロールセンターや Spotlight を表示すると、押していたキーの離した通知がこのアプリに届かない
-                case .inactive: model.releaseHeldInput()
+                case .inactive: model.resignActive()
                 @unknown default: break
                 }
             }

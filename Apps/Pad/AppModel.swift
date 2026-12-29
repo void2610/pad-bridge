@@ -34,6 +34,7 @@ final class AppModel {
     private var browser: NWBrowser?
     // ユーザーが自分で切断したあとは、見つかった接続先に勝手に再接続しない
     private var isAutoConnectSuppressed = false
+    var editingPreferences = false
     // 起動直後は Bonjour の結果が出そろうまで待つ。先に見つかった 1 台へ、ほかの候補を見せる前に接続しない
     private var isGatheringCandidates = true
 
@@ -81,8 +82,8 @@ final class AppModel {
         session?.setForeground(isForeground)
     }
 
-    func releaseHeldInput() {
-        session?.send(.releaseHeldInput)
+    func resignActive() {
+        session?.resignActive()
     }
 
     private func connect(to host: DiscoveredHost) {
@@ -97,6 +98,8 @@ final class AppModel {
 
     /// 候補が 1 台だけなら接続する。2 台以上あれば毎回選んでもらい、選んでいる途中で 1 台に減っても勝手に接続しない。
     private func autoConnectIfPossible() {
+        guard !editingPreferences, UserDefaults.standard.object(forKey: "autoConnect") == nil ||
+                UserDefaults.standard.bool(forKey: "autoConnect") else { return }
         let candidates = hosts + addressedHosts
         if candidates.count >= 2 {
             isAutoConnectSuppressed = true

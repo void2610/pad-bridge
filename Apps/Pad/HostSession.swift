@@ -92,6 +92,7 @@ final class HostSession {
     private var video: MessageChannel?
     private var isClosed = false
     private var isForeground = true
+    private var isInteractionActive = true
     private var isWaitingForForeground = false
     // iPad から開始した音声入力か。バックグラウンドに移るときに、Mac で直接開始した音声入力まで止めないために保持する
     private var isVoiceInputStartedHere = false
@@ -116,6 +117,7 @@ final class HostSession {
     private(set) var fullScreenApp = false
     private(set) var phoneReady = false
     private(set) var phoneMode = false
+    private var hasChosenInitialDisplay = false
     private(set) var moreSpace = UserDefaults.standard.bool(forKey: "phoneMoreSpace")
     /// iPad でも初回から入力欄の通知を受け取る。明示的にオフにした端末では設定を優先する。
     private(set) var automaticKeyboard = enabledByDefault("automaticKeyboard")
@@ -127,6 +129,36 @@ final class HostSession {
     private(set) var inputPoint: NormalizedPoint?
     private(set) var keepsInputVisible = enabledByDefault("keepsInputVisible")
     private(set) var touchMode = TouchInterpreter.Mode(rawValue: UserDefaults.standard.string(forKey: "touchMode") ?? "") ?? .scroll
+    private(set) var hostCursor: NormalizedPoint?
+    @ObservationIgnored private var trackedDisplay: UInt32?
+    @ObservationIgnored private var cursorPressed = false
+    @ObservationIgnored private var awaitingCursorFocus = false
+    private(set) var zoomReset = 0
+    private(set) var savesBandwidth = UserDefaults.standard.bool(forKey: "savesBandwidth")
+
+    var usesHostCursor: Bool {
+        touchMode == .trackpad && hostStatus?.supportsTrackpad == true && !isWindows
+    }
+
+    private func updateCursorTracking() {
+        let display = usesHostCursor && isInteractionActive && phase == .connected && !isMacScreenLocked ? shownDisplayID : nil
+        guard trackedDisplay != display else { return }
+        if let old = trackedDisplay { send(.trackpad(displayID: old, event: .observe(false))) }
+        hostCursor = nil
+        trackedDisplay = display
+        if let display { send(.trackpad(displayID: display, event: .observe(true))) }
+    }
+
+    func fitVideo() {
+        zoomReset &+= 1
+        requestVideoRegion(.full)
+    }
+
+    func setSavesBandwidth(_ enabled: Bool) {
+        savesBandwidth = enabled
+        UserDefaults.standard.set(enabled, forKey: "savesBandwidth")
+        requestFrameRateIfChanged()
+    }
 
     // bool(forKey:) は設定画面の Bool と起動引数の YES / NO の両方を解釈できる。
     private static func enabledByDefault(_ key: String) -> Bool {
@@ -134,13 +166,16 @@ final class HostSession {
         return defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
     }
 
-    func setTouchMode(_ mode: TouchInterpreter.Mode) {
+    func setTouchMode(_ mode: TouchInterpreter.Mode, showHint: Bool = true) {
         guard mode != touchMode else { return }
         cancelPendingClick()
         if mode == .trackpad { UserDefaults.standard.set(touchMode.rawValue, forKey: "directTouchMode") }
         touchMode = mode
+        updateCursorTracking()
         UserDefaults.standard.set(mode.rawValue, forKey: "touchMode")
-        showNotice(TransientNotice(kind: .touchMode, text: mode.hint, systemImage: mode.symbol))
+        if showHint, Self.enabledByDefault("showModeHint") {
+            showNotice(TransientNotice(kind: .touchMode, text: mode.hint, systemImage: mode.symbol))
+        }
     }
 
     func toggleTrackpad() {
@@ -155,6 +190,8 @@ final class HostSession {
     }
 
     func cancelPendingClick() {
+        cursorPressed = false
+        awaitingCursorFocus = false
         pressedTextPoint = nil
         pendingTextPoint = nil
     }
@@ -229,6 +266,8 @@ final class HostSession {
 
     private func resetWorkspace() {
         resetInputPoint()
+        trackedDisplay = nil
+        hostCursor = nil
         phoneReady = false
         requestedCanvas = nil
         fullScreenApp = false
@@ -237,6 +276,7 @@ final class HostSession {
     }
 
     private func resumeWorkspace() {
+        updateCursorTracking()
         guard supportsWorkspace else { return }
         if automaticKeyboard { send(.observeTextFocus(true)) }
         updateCanvas()
@@ -273,7 +313,6 @@ final class HostSession {
         renderer.onRegionChange = { [weak self] region in
             Task { @MainActor in self?.videoRegion = region }
         }
-        BackgroundAudio.shared.start()
         connectControl()
     }
 
@@ -331,8 +370,16 @@ final class HostSession {
                 // Host はボタンを離すたびに入力欄を調べる。ドラッグや中断で勝手に開かないよう、
                 // 同じ場所で押して離した場合だけ結果を受け取る。
                 switch message {
+                case .trackpad(_, .button(.left, true, _)):
+                    cancelPendingClick()
+                    cursorPressed = true
+                case .trackpad(_, .button(.left, false, _)):
+                    awaitingCursorFocus = cursorPressed
+                    cursorPressed = false
+                case .trackpad(_, .motion), .trackpad(_, .button), .trackpad(_, .scroll):
+                    cancelPendingClick()
                 case let .mouseButton(.left, true, point):
-                    pendingTextPoint = nil
+                    cancelPendingClick()
                     pressedTextPoint = point
                 case let .mouseButton(.left, false, point):
                     pendingTextPoint = pressedTextPoint == point ? point : nil
@@ -362,8 +409,8 @@ final class HostSession {
     func selectDisplay(_ id: UInt32) {
         // 再接続中は Mac に届かないので、表示だけ先に切り替えない
         guard phase == .connected, id != shownDisplayID else { return }
-        showDisplay(id)
         send(.selectDisplay(id: id))
+        showDisplay(id)
     }
 
     /// 最前面のウィンドウをこのディスプレイへ移す。移せたら Mac がそのディスプレイを表示する。
@@ -377,6 +424,7 @@ final class HostSession {
         resetInputPoint()
         let isSwitching = shownDisplayID != nil
         shownDisplayID = id
+        updateCursorTracking()
         guard isSwitching else { return }
         // 前のディスプレイで拡大していた範囲は、別のディスプレイでは意味がない。切り替え前に要求した範囲が後から届いても、全体に戻させる
         requestedRegion = .full
@@ -406,7 +454,8 @@ final class HostSession {
     /// 低電力モードのときや本体が高温のときは、フレームレートを半分にしてもらい、デコードと描画の電力消費と発熱を抑える。
     private func requestFrameRateIfChanged() {
         let rate = PreferredFrameRate.choose(
-            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled, thermalState: ProcessInfo.processInfo.thermalState, current: requestedFrameRate
+            isLowPowerMode: savesBandwidth || ProcessInfo.processInfo.isLowPowerModeEnabled,
+            thermalState: ProcessInfo.processInfo.thermalState, current: requestedFrameRate
         )
         guard rate != requestedFrameRate, phase == .connected else { return }
         requestedFrameRate = rate
@@ -442,11 +491,13 @@ final class HostSession {
         send(.macAudio(isEnabled: isEnabled))
         if !isEnabled {
             BackgroundAudio.shared.macAudio.reset()
+            if isForeground, !microphone.isRunning { BackgroundAudio.shared.stop() }
         }
     }
 
     /// Mac のオーディオを Opus で送ってもらう。無圧縮だと約 1.5 Mbps になり、遅い回線では映像の帯域を圧迫する。
     private func sendMacAudioCodec() {
+        BackgroundAudio.shared.start()
         send(.macAudioCodec(BackgroundAudio.shared.macAudio.canDecodeOpus ? .opus : .pcm))
     }
 
@@ -515,6 +566,7 @@ final class HostSession {
             case .granted:
                 microphoneNotice = nil
                 if !microphone.isRunning, let channel = control {
+                    BackgroundAudio.shared.start()
                     // Tailscale の中継などの細い回線でも、無圧縮の 768 kbps が映像の帯域を食わないように
                     if hostStatus?.acceptsOpusMicrophone == true, let encoder = OpusEncoder.padMicrophone() {
                         microphone.start { samples in encoder.encode(samples).forEach { channel.send(.audioOpus($0)) } }
@@ -538,6 +590,7 @@ final class HostSession {
     private func stopMicrophone() {
         microphone.stop()
         BackgroundAudio.shared.macAudio.setSuppressed(false)
+        if isForeground, !playsMacAudio || isWindows { BackgroundAudio.shared.stop() }
     }
 
     func close() {
@@ -570,9 +623,22 @@ final class HostSession {
         connectControl(takingOver: true)
     }
 
+    /// 画面を開くときには音声ハードウェアの準備を待たない。バックグラウンドへ
+    /// 移るときは、まだアプリが前面にいる inactive の段階でセッションを確保する。
+    func resignActive() {
+        // ホームへ戻る途中やコントロールセンターを開いた時点でカーソルの通知を止める。
+        isInteractionActive = false
+        cancelPendingClick()
+        updateCursorTracking()
+        send(.releaseHeldInput)
+        if phase == .connected, !isClosed { BackgroundAudio.shared.start() }
+    }
+
     /// バックグラウンドに移っている間は操作用の接続だけ保ち、映像は止めてバッテリーと通信量を抑える。
     func setForeground(_ isForeground: Bool) {
         self.isForeground = isForeground
+        isInteractionActive = isForeground
+        updateCursorTracking()
         if !isForeground { resetInputPoint() }
         if !isForeground, transfer.isBusy { transfer.cancel() }
         if playsMacAudio {
@@ -580,13 +646,15 @@ final class HostSession {
         }
         if isForeground, isWaitingForForeground {
             isWaitingForForeground = false
-            BackgroundAudio.shared.start()
             watchReachability()
             retryDelay = .milliseconds(500)
             connectControl()
         } else if isForeground {
-            // バックグラウンドにいる間に無音の再生が止まっていたら再生し直す。止まったままだと、次にバックグラウンドに移ったときに iPadOS に停止されて接続が切れる
-            BackgroundAudio.shared.resumeIfNeeded()
+            if playsMacAudio && !isWindows || microphone.isRunning {
+                BackgroundAudio.shared.resumeIfNeeded()
+            } else {
+                BackgroundAudio.shared.stop()
+            }
             startVideoIfNeeded()
             updateCanvas()
         } else {
@@ -747,6 +815,12 @@ final class HostSession {
             retryDelay = .milliseconds(500)
             updateHostStatus(status)
             phase = .connected
+            // 再接続では直前の表示を保つ。未対応の Host に仮想画面の要求を送らない。
+            if !hasChosenInitialDisplay {
+                hasChosenInitialDisplay = true
+                phoneMode = status.supportsWorkspace == true && !status.isWindows &&
+                    UserDefaults.standard.bool(forKey: "startInPhoneMode")
+            }
             resumeWorkspace()
             // Mac は接続のたびにディスプレイ全体から始めるので、拡大していれば要求し直す
             if !requestedRegion.isFull {
@@ -761,6 +835,7 @@ final class HostSession {
             startVideoIfNeeded()
         case let .hostStatus(status):
             updateHostStatus(status)
+            updateCursorTracking()
         case let .displays(displays, shownID):
             self.displays = displays
             showDisplay(shownID)
@@ -783,6 +858,20 @@ final class HostSession {
             if supportsWorkspace, phoneMode { dock.receive(event) }
         case let .transfer(event):
             if supportsWorkspace { transfer.receive(event) }
+        case let .trackpad(display, event):
+            guard display == trackedDisplay, usesHostCursor else { return }
+            switch event {
+            case let .position(point):
+                hostCursor = point
+            case .outsideView:
+                showNotice(TransientNotice(kind: .touchMode, text: "カーソルが画面外です。指を滑らせると戻ります。", systemImage: "cursorarrow.motionlines"))
+            case let .focus(point):
+                guard awaitingCursorFocus, automaticKeyboard, isForeground, supportsWorkspace else { return }
+                awaitingCursorFocus = false
+                inputPoint = point
+                if point != nil { keyboardRequest &+= 1 }
+            default: break
+            }
         case let .editableFocus(editable):
             guard supportsWorkspace, isForeground, automaticKeyboard, let point = pendingTextPoint else { return }
             pendingTextPoint = nil

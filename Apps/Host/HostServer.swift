@@ -51,6 +51,9 @@ nonisolated final class HostServer: @unchecked Sendable {
     @MainActor private var workspace: MacWorkspace?
     private var phoneID: CGDirectDisplayID?
     private var observingTextFocus = false
+    private var cursorTimer: DispatchSourceTimer?
+    private var cursorReadPending = false
+    private var lastCursor: NormalizedPoint?
     private var focusCheck = 0
     private var approvalChannel: MessageChannel?
     private var approvingTransfer: Bool { approvalChannel != nil }
@@ -197,6 +200,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         Self.logger.notice("Mac のディスプレイ: \(isLocked ? "ロックされた" : "ロックが解除された", privacy: .public)")
         control?.send(.control(.macScreenLocked(isLocked)))
         if isLocked {
+            stopObservingCursor()
             focusCheck &+= 1
             observingTextFocus = false
             phoneID = nil
@@ -567,6 +571,9 @@ nonisolated final class HostServer: @unchecked Sendable {
         case let .desktopSwipe(direction):
             Self.logger.info("3 本指スワイプ: \(direction.rawValue, privacy: .public)")
             inputQueue.async { [injector] in injector.handle(message) }
+        case let .trackpad(displayID, event):
+            guard !isScreenLocked, selection.shownID == displayID else { return }
+            handleTrackpad(event, display: displayID, on: channel)
         case .mouseMove, .mouseButton, .scroll:
             Self.logger.debug("操作を受信: \(String(describing: message), privacy: .public)")
             inputQueue.async { [injector] in injector.handle(message) }
@@ -701,6 +708,60 @@ nonisolated final class HostServer: @unchecked Sendable {
         }
     }
 
+    private func stopObservingCursor() {
+        cursorTimer?.cancel()
+        cursorTimer = nil
+        lastCursor = nil
+        inputQueue.async { [injector] in injector.releaseTrackpad() }
+    }
+
+    private func handleTrackpad(_ event: TrackpadEvent, display: UInt32, on channel: MessageChannel) {
+        switch event {
+        case let .observe(enabled):
+            stopObservingCursor()
+            guard enabled else { return }
+            // 直接操作中やバックグラウンドでは監視しない。位置が変わったときだけ通知する。
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(40), leeway: .milliseconds(5))
+            timer.setEventHandler { [weak self, weak channel] in
+                guard let self, let channel, self.control === channel, self.selection.shownID == display,
+                      self.video != nil, !self.isScreenLocked, !self.approvingTransfer,
+                      !self.cursorReadPending, channel.pendingSendCount < 6 else { return }
+                self.cursorReadPending = true
+                self.inputQueue.async {
+                    let point = self.injector.systemCursor(on: display)
+                    self.queue.async {
+                        self.cursorReadPending = false
+                        guard self.cursorTimer != nil, self.control === channel, self.selection.shownID == display,
+                              !self.approvingTransfer, point != self.lastCursor else { return }
+                        self.lastCursor = point
+                        channel.send(.control(.trackpad(displayID: display, event: .position(point))))
+                    }
+                }
+            }
+            cursorTimer = timer
+            timer.resume()
+        case .motion, .scroll, .button:
+            if case .button = event { focusCheck &+= 1 }
+            let sequence = focusCheck
+            inputQueue.async {
+                guard let result = self.injector.trackpad(event, on: display) else { return }
+                let location = self.injector.location
+                self.queue.async {
+                    guard self.selection.shownID == display, self.control === channel, !self.isScreenLocked, !self.approvingTransfer else { return }
+                    guard case let .leftUp(click) = result else {
+                        channel.send(.control(.trackpad(displayID: display, event: .outsideView)))
+                        return
+                    }
+                    guard self.shouldCheckFocus(on: channel, sequence: sequence) else { return }
+                    self.checkFocus(on: channel, location: location, sequence: sequence, delays: [0.10, 0.15, 0.25, 0.4],
+                                    trackpad: (display, click))
+                }
+            }
+        case .position, .focus, .outsideView: break
+        }
+    }
+
     private func checkFocusAfterClick(on channel: MessageChannel) {
         let sequence = focusCheck
         // クリックを注入し終わってから計測する。AX の応答待ちで次の入力を止めない。
@@ -712,7 +773,8 @@ nonisolated final class HostServer: @unchecked Sendable {
         }
     }
 
-    private func checkFocus(on channel: MessageChannel, location: CGPoint, sequence: Int, delays: ArraySlice<TimeInterval>) {
+    private func checkFocus(on channel: MessageChannel, location: CGPoint, sequence: Int, delays: ArraySlice<TimeInterval>,
+                            trackpad: (UInt32, NormalizedPoint)? = nil) {
         // Web 画面やアプリ切替ではクリック直後にフォーカスが確定しない。成功したら一度だけ通知する。
         guard let delay = delays.first else { return }
         queue.asyncAfter(deadline: .now() + delay) {
@@ -722,7 +784,10 @@ nonisolated final class HostServer: @unchecked Sendable {
                 self.queue.async {
                     guard self.shouldCheckFocus(on: channel, sequence: sequence) else { return }
                     if !editable, delays.count > 1 {
-                        self.checkFocus(on: channel, location: location, sequence: sequence, delays: delays.dropFirst())
+                        self.checkFocus(on: channel, location: location, sequence: sequence, delays: delays.dropFirst(), trackpad: trackpad)
+                    } else if let (display, point) = trackpad {
+                        guard self.selection.shownID == display else { return }
+                        channel.send(.control(.trackpad(displayID: display, event: .focus(editable ? point : nil))))
                     } else {
                         channel.send(.control(.editableFocus(editable)))
                     }
@@ -1041,6 +1106,8 @@ nonisolated final class HostServer: @unchecked Sendable {
 
     /// 表示するディスプレイが変わったときに、拡大の範囲とタッチの送信先ディスプレイを合わせる。
     private func applyShownDisplay() {
+        stopObservingCursor()
+        focusCheck &+= 1
         // 前のディスプレイで拡大していた範囲は、別のディスプレイでは意味がない。iPad もディスプレイが変わると拡大を戻す
         videoRegion = .full
         let displayID = selection.shownID
@@ -1078,6 +1145,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         Self.logger.notice("切断")
         control.cancel()
         self.control = nil
+        stopObservingCursor()
         activationCount += 1
         // 端末を切り替えた直後に、前の接続専用の画面や入力先を引き継がない。
         if let phoneID {
@@ -1173,7 +1241,8 @@ nonisolated final class HostServer: @unchecked Sendable {
             typelessCannotReadPadMicrophone: typelessCannotReadPadMicrophone,
             typelessUsesOtherMicrophone: typelessUsesOtherMicrophone,
             acceptsOpusMicrophone: OpusDecoder.padMicrophone() != nil,
-            supportsWorkspace: true
+            supportsWorkspace: true,
+            supportsTrackpad: true
         )
     }
 }
