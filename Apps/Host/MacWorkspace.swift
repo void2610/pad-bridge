@@ -24,6 +24,16 @@ final class MacWorkspace {
         self.send = send
         self.select = select
         dock.send = { send(.phoneDock($0)) }
+        dock.prepareWindow = { [weak self] pid, frame in
+            guard let self, streaming, !approving, canvas != nil else { return false }
+            if configureTask == nil { await phone.prepareWindow(pid: pid, frame: frame) }
+            return streaming && !approving && canvas != nil
+        }
+        dock.didOpen = { [weak self] app in self?.scheduleFit(expectedPID: app.processIdentifier) }
+        phone.onDesktopSizeChange = { [weak self] width, height in
+            guard let self, let canvas, configureTask == nil, streaming, !approving else { return }
+            configure(canvas, adjustedSize: (width, height))
+        }
         transfer.send = { send(.transfer($0)) }
         transfer.approvalChanged = { [weak self] value in
             self?.approving = value != nil
@@ -48,20 +58,40 @@ final class MacWorkspace {
         }
     }
 
-    func scheduleFit() {
-        guard streaming, !approving, canvas != nil, phone.displayID != nil else { return }
+    func scheduleFit(expectedPID: pid_t? = nil) {
+        guard streaming, !approving, canvas != nil, phone.displayID != nil, configureTask == nil else { return }
         fitTask?.cancel()
         fitTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
-            guard let self, !Task.isCancelled, !approving else { return }
-            phone.fitFrontWindow()
+            for _ in 0 ..< 10 {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard let self, !Task.isCancelled, streaming, !approving else { return }
+                if let expectedPID, NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPID { continue }
+                dock.updateRunning()
+                guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { continue }
+                phone.fitFrontWindow()
+                // AX が移動成功を返したあと、アプリ自身が元の画面に戻す場合がある。
+                // WindowServer でも表示位置を確認して、未反映の場合だけ再試行する。
+                for _ in 0 ..< 4 {
+                    try? await Task.sleep(for: .milliseconds(550))
+                    guard !Task.isCancelled, streaming, !approving, let id = phone.displayID,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                    dock.updateRunning()
+                    if let frame = HostPhoneDock.frontWindow(of: pid),
+                       CGDisplayBounds(id).insetBy(dx: -1, dy: -1).contains(frame) { return }
+                    phone.fitFrontWindow()
+                }
+                return
+            }
         }
     }
 
     func receiveDock(_ message: PhoneDockMessage) {
-        if case .activate = message, approving { return }
+        if case .activate = message {
+            guard !approving else { return }
+            fitTask?.cancel()
+            phone.pauseFitting()
+        }
         dock.receive(message)
-        if case .activate = message { scheduleFit() }
     }
 
     func verifyDisplay(_ id: CGDirectDisplayID) {
@@ -78,7 +108,7 @@ final class MacWorkspace {
         }
     }
 
-    func configure(_ requested: PhoneCanvas?) {
+    func configure(_ requested: PhoneCanvas?, adjustedSize: (width: Int, height: Int)? = nil) {
         verificationTask?.cancel()
         verificationTask = nil
         configureTask?.cancel()
@@ -92,6 +122,8 @@ final class MacWorkspace {
             return
         }
         canvas = requested
+        phone.pauseFitting()
+        phone.canvas = requested
         configureTask = Task { [weak self] in
             // 回転・ウィンドウサイズ変更の途中で連続生成しない。
             try? await Task.sleep(for: .milliseconds(180))
@@ -104,7 +136,8 @@ final class MacWorkspace {
                     failDisplay()
                     return
                 }
-                try phone.configure(width: requested.width, height: requested.height, scale: requested.scale)
+                let size = adjustedSize ?? (width: requested.width, height: requested.height)
+                try phone.configure(width: size.width, height: size.height, scale: requested.scale)
                 // CG の登録から NSScreen の反映までは非同期。反映前には切り替えない。
                 for _ in 0 ..< 25 {
                     try await Task.sleep(for: .milliseconds(100))
@@ -112,8 +145,10 @@ final class MacWorkspace {
                     if let id = phone.displayID, phone.prepareForStreaming(), DisplayCatalog.current().usableAreas[id] != nil {
                         configureTask = nil
                         select(id)
-                        send(.phoneDisplayResult(requested, available: true))
-                        dock.start()
+                        if adjustedSize == nil {
+                            send(.phoneDisplayResult(requested, available: true))
+                            dock.start()
+                        }
                         scheduleFit()
                         return
                     }

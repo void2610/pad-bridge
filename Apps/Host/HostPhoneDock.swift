@@ -5,6 +5,9 @@ import PadBridgeKit
 @MainActor
 final class HostPhoneDock {
     var send: (PhoneDockMessage) -> Void = { _ in }
+    var prepareWindow: (pid_t, CGRect) async -> Bool = { _, _ in true }
+    var didOpen: (NSRunningApplication) -> Void = { _ in }
+    private var activation: Task<Void, Never>?
     private var observers: [any NSObjectProtocol] = []
     private var running: [String: NSRunningApplication] = [:]
     private var lastSnapshot: PhoneDockMessage?
@@ -16,8 +19,11 @@ final class HostPhoneDock {
         guard observers.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didActivateApplicationNotification] {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.updateRunning() }
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                // 通知の時点では frontmostApplication が切り替わる前のことがある。
+                let selected = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+                let activated = note.name == NSWorkspace.didActivateApplicationNotification ? selected : nil
+                MainActor.assumeIsolated { self?.updateRunning(activated: activated) }
             })
         }
         updateRunning()
@@ -28,6 +34,8 @@ final class HostPhoneDock {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         observers.removeAll()
+        activation?.cancel()
+        activation = nil
         catalogTask?.cancel()
         catalogTask = nil
         catalog = nil
@@ -69,10 +77,10 @@ final class HostPhoneDock {
         }
     }
 
-    private func updateRunning() {
+    func updateRunning(activated: String? = nil) {
         guard !observers.isEmpty else { return }
         let workspace = NSWorkspace.shared
-        let active = workspace.frontmostApplication?.bundleIdentifier
+        let active = activated ?? workspace.frontmostApplication?.bundleIdentifier
         var apps: [PhoneDockApp] = []
         running.removeAll(keepingCapacity: true)
         for process in workspace.runningApplications where process.activationPolicy == .regular && !process.isTerminated {
@@ -93,21 +101,75 @@ final class HostPhoneDock {
         send(snapshot)
     }
 
-    /// 起動済みならそのプロセスを選ぶ。起動するときも、Mac で列挙したアプリ以外を開かない。
+    nonisolated struct VisibleWindow: Sendable {
+        let owner: pid_t
+        let id: CGWindowID
+        let frame: CGRect
+    }
+
+    /// タイトルや内容は保持しない。Finder のデスクトップやメニューバーは除く。
+    nonisolated static func visibleWindows(of pid: pid_t? = nil) -> [VisibleWindow] {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return windows.compactMap { window in
+            guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, pid == nil || pid == owner,
+                  let id = window[kCGWindowNumber as String] as? CGWindowID,
+                  window[kCGWindowLayer as String] as? Int == 0,
+                  (window[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let raw = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: raw), !frame.isEmpty else { return nil }
+            return VisibleWindow(owner: owner, id: id, frame: frame)
+        }
+    }
+
+    static func frontWindow(of pid: pid_t) -> CGRect? {
+        visibleWindows(of: pid).first?.frame
+    }
+
+    /// ウィンドウがあるときはそのプロセスを選択し、すべて閉じたときだけ再オープンする。
+    /// Finder など検索対象外の起動済みアプリは、実行中のプロセスから URL を取得する。
     private func activate(_ id: String) {
-        if let app = running[id], !app.isTerminated, app.activate(options: []) { return }
-        guard let url = installed[id], Self.installedApp(at: url)?.id == id else {
+        activation?.cancel()
+        let url: URL
+        if let app = running[id], !app.isTerminated, app.bundleIdentifier == id,
+           let bundleURL = app.bundleURL, bundleURL.isFileURL, Bundle(url: bundleURL)?.bundleIdentifier == id {
+            if app.isHidden { app.unhide() }
+            if let frame = Self.frontWindow(of: app.processIdentifier) {
+                activation = Task { [weak self] in
+                    guard let self, !Task.isCancelled, !observers.isEmpty else { return }
+                    // Unity Editor は前面に出るとプロジェクト更新で AX が待たされる。
+                    // Finder などはウィンドウを先に動かすとデスクトップが選択される。
+                    if !app.isActive, id.hasPrefix("com.unity3d.UnityEditor") {
+                        guard await prepareWindow(app.processIdentifier, frame), !Task.isCancelled else { return }
+                    }
+                    guard !app.isTerminated, app.isActive || app.activate(options: []) else {
+                        send(.launchFailed(id: id))
+                        return
+                    }
+                    didOpen(app)
+                }
+                return
+            }
+            url = bundleURL
+        } else if let catalogURL = installed[id], Self.installedApp(at: catalogURL)?.id == id {
+            url = catalogURL
+        } else {
             send(.launchFailed(id: id))
             return
         }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] _, error in
-            guard error != nil else { return }
-            Task { @MainActor in
-                guard let self, self.installed[id] == url else { return }
-                self.send(.launchFailed(id: id))
+        activation = Task { [weak self] in
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            configuration.createsNewApplicationInstance = false
+            configuration.addsToRecentItems = false
+            let app = try? await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+            guard !Task.isCancelled, let self, !observers.isEmpty else { return }
+            guard let app, !app.isTerminated, app.bundleIdentifier == id else {
+                send(.launchFailed(id: id))
+                return
             }
+            updateRunning()
+            didOpen(app)
         }
     }
 

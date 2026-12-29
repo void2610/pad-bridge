@@ -30,6 +30,64 @@ struct WorkspaceTests {
         #expect(PhoneCanvas.desktopSize(width: 2048, height: 160).width == 2048)
     }
 
+    @Test func systemSettingsFitsPortraitWithoutRepeatedGrowth() throws {
+        let phone = try #require(PhoneCanvas(viewport: CGSize(width: 393, height: 697), moreSpace: false))
+        let settings = CGSize(width: 715, height: 545)
+        let size = try #require(phone.fittingDesktop(window: settings, usableArea: CGSize(width: 525, height: 906),
+                                                     display: CGSize(width: 525, height: 931)))
+        #expect(size.width >= 719)
+        #expect(abs(size.height * phone.width - size.width * phone.height) <= max(phone.width, phone.height))
+        let display = CGSize(width: size.width, height: size.height)
+        let area = CGSize(width: display.width, height: display.height - 25)
+        #expect(phone.fittingDesktop(window: settings, usableArea: area, display: display) == nil)
+        #expect(phone.fittingDesktop(window: CGSize(width: area.width + 0.5, height: area.height + 1),
+                                     usableArea: area, display: display) == nil)
+    }
+
+    @Test func finderAndSafariRespectUsableArea() throws {
+        let phone = try #require(PhoneCanvas(viewport: CGSize(width: 734, height: 311), moreSpace: false))
+        let display = CGSize(width: 1239, height: 525)
+        let usable = CGSize(width: 1175, height: 500)
+        // Finder と Safari のウィンドウを想定。左に 64 pt の Dock、上に 25 pt のメニューバー。
+        let finder = CGSize(width: 680, height: 450)
+        #expect(phone.fittingDesktop(window: finder, usableArea: usable, display: display) == nil)
+        let safari = CGSize(width: 1200.5, height: 575.5)
+        let next = try #require(phone.fittingDesktop(window: safari, usableArea: usable, display: display))
+        #expect(next.width >= 1265 && next.height >= 601)
+        #expect(abs(next.height * phone.width - next.width * phone.height) <= max(phone.width, phone.height))
+        let wider = try #require(phone.fittingDesktop(window: CGSize(width: 1200, height: 480),
+                                                      usableArea: usable, display: display))
+        #expect(wider.width >= 1264 && wider.height >= 525)
+    }
+
+    @Test func largeWindowsPrioritizeContainmentAtDisplayLimit() throws {
+        let phone = try #require(PhoneCanvas(viewport: CGSize(width: 393, height: 697), moreSpace: false))
+        let display = CGSize(width: 525, height: 931)
+        let area = CGSize(width: 525, height: 906)
+        let unityHub = try #require(phone.fittingDesktop(window: CGSize(width: 1280, height: 720),
+                                                        usableArea: area, display: display))
+        #expect(unityHub.width >= 1280 && unityHub.width < 1300)
+        #expect(unityHub.height == 2048)
+        let full = try #require(phone.fittingDesktop(window: CGSize(width: 2048, height: 2023),
+                                                    usableArea: area, display: display))
+        #expect(full.width == 2048 && full.height == 2048)
+        #expect(phone.fittingDesktop(window: CGSize(width: 1280, height: 2024), usableArea: area, display: display) == nil)
+        #expect(phone.fittingDesktop(window: CGSize(width: 1280, height: CGFloat.nan), usableArea: area, display: display) == nil)
+        #expect(phone.fittingDesktop(window: CGSize(width: 1280, height: 720), usableArea: .zero, display: display) == nil)
+    }
+
+    @Test func desktopFittingKeepsHiDPIFloorsAndExistingExpansion() throws {
+        let phone = try #require(PhoneCanvas(viewport: CGSize(width: 393, height: 697), moreSpace: false))
+        let small = try #require(phone.fittingDesktop(window: CGSize(width: 420, height: 450),
+                                                     usableArea: CGSize(width: 393, height: 672),
+                                                     display: CGSize(width: 393, height: 697)))
+        #expect(small.width >= 525 && small.height >= 800)
+        let expanded = try #require(phone.fittingDesktop(window: CGSize(width: 1290, height: 720),
+                                                        usableArea: CGSize(width: 1284, height: 2023),
+                                                        display: CGSize(width: 1284, height: 2048)))
+        #expect(expanded.width >= 1290 && expanded.height == 2048)
+    }
+
     @Test func clampsAtPhysicalLimitAndRejectsInvalidWireSizes() throws {
         let wide = try #require(PhoneCanvas(viewport: CGSize(width: 3000, height: 1500), moreSpace: true))
         #expect(wide.width == 2048)
