@@ -68,12 +68,20 @@ nonisolated final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelega
         self.region = region
     }
 
-    func start() async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        // 別のディスプレイで代わりに表示すると、タッチ位置がそのディスプレイに届かないので、見つからなければ開始しない
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            throw ScreenStreamerError.displayNotFound
+    /// 新しい仮想画面は NSScreen に現れてから ScreenCaptureKit が認識するまでに時間がかかる。
+    private func captureDisplay(waitForRegistration: Bool) async throws -> SCDisplay {
+        let retries = waitForRegistration ? 8 : 0
+        for attempt in 0 ... retries {
+            if attempt != 0 { try await Task.sleep(for: .milliseconds(250)) }
+            guard !lock.withLock({ isStopped }) else { throw CancellationError() }
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if let display = content.displays.first(where: { $0.displayID == displayID }) { return display }
         }
+        throw ScreenStreamerError.displayNotFound
+    }
+
+    func start(waitForRegistration: Bool = false) async throws {
+        let display = try await captureDisplay(waitForRegistration: waitForRegistration)
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let pixelWidth = filter.contentRect.width * CGFloat(filter.pointPixelScale)
         let pixelHeight = filter.contentRect.height * CGFloat(filter.pointPixelScale)

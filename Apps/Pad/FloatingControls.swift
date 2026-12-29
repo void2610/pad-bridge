@@ -27,6 +27,7 @@ struct FloatingControls: View {
     @GestureState private var isDragging = false
     @State private var isShowingGuide = false
     @State private var isShowingStats = false
+    @State private var isShowingTransfer = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -114,7 +115,20 @@ struct FloatingControls: View {
             }
             PanelButton(title: "アプリ切替", systemImage: "rectangle.2.swap", isActive: false, action: session.switchApp)
             Menu {
-                if session.displays.count > 1 {
+                if session.supportsWorkspace {
+                    Section {
+                        Toggle("スマホモード", systemImage: "iphone", isOn: Binding(get: { session.phoneMode }, set: { session.setPhoneMode($0) }))
+                        if session.phoneMode {
+                            Toggle("作業領域を広げる", systemImage: "arrow.up.left.and.arrow.down.right", isOn: Binding(get: { session.moreSpace }, set: { session.setMoreSpace($0) }))
+                        }
+                        Toggle("入力欄でキーボードを開く", systemImage: "keyboard", isOn: Binding(get: { session.automaticKeyboard }, set: { session.setAutomaticKeyboard($0) }))
+                        Button("クリップボードとファイル", systemImage: "arrow.left.arrow.right") {
+                            isTyping = false
+                            isShowingTransfer = true
+                        }
+                    }
+                }
+                if session.displays.count > 1 && !(session.supportsWorkspace && session.phoneMode) {
                     Section("表示するディスプレイ") {
                         Picker("表示するディスプレイ", selection: Binding(get: { session.shownDisplayID ?? 0 }, set: { session.selectDisplay($0) })) {
                             ForEach(session.displays) { display in
@@ -156,6 +170,12 @@ struct FloatingControls: View {
                     .contentShape(Circle())
             }
             .accessibilityLabel("その他")
+            .sheet(isPresented: $isShowingTransfer) {
+                TransferView(transfer: session.transfer)
+            }
+            .onChange(of: session.supportsWorkspace) { _, available in
+                if !available { isShowingTransfer = false }
+            }
             .sheet(isPresented: $isShowingGuide) {
                 GestureGuideView(isWindows: session.isWindows)
             }

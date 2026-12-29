@@ -21,6 +21,7 @@ struct RemoteScreenView: UIViewRepresentable {
         view.isVideoShown = session.isVideoShown
         view.shownRegion = session.videoRegion
         view.displayID = session.shownDisplayID
+        view.canvas = session.requestedCanvas
         view.accessibilityLabel = session.isWindows ? "Windows の画面" : "Mac の画面"
     }
 }
@@ -61,6 +62,16 @@ final class RemoteScreenUIView: UIView {
             setNeedsLayout()
             // 切り替え前に待機していた拡大範囲の要求が先に送られていても、全体に戻させる
             onRegionRequest?(.full)
+        }
+    }
+
+    // 回転や表示サイズの変更では仮想画面の ID が同じなので、拡大を別途リセットする。
+    var canvas: PhoneCanvas? {
+        didSet {
+            guard canvas != oldValue else { return }
+            regionRequestTimer?.invalidate()
+            zoom = ScreenZoom()
+            setNeedsLayout()
         }
     }
 

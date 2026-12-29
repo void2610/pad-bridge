@@ -109,8 +109,91 @@ final class HostSession {
     private var commandControlRemapper = CommandControlRemapper()
     private var appSwitchCommit: Task<Void, Never>?
 
+    let dock = PadPhoneDock()
+    let transfer = PadTransfer()
+    private var viewport = CGSize.zero
+    private(set) var requestedCanvas: PhoneCanvas?
+    private(set) var fullScreenApp = false
+    private(set) var phoneReady = false
+    private(set) var phoneMode = false
+    private(set) var moreSpace = UserDefaults.standard.bool(forKey: "phoneMoreSpace")
+    private(set) var automaticKeyboard = UserDefaults.standard.object(forKey: "automaticKeyboard") as? Bool
+        ?? (UIDevice.current.userInterfaceIdiom == .phone)
+    // 同じ入力欄をタップし直しても、手動で閉じたキーボードをもう一度開ける。
+    private(set) var keyboardRequest = 0
+
+    var supportsWorkspace: Bool {
+        phase == .connected && !isWindows && hostStatus?.supportsWorkspace == true && !isMacScreenLocked
+    }
+
+    var showsDock: Bool {
+        supportsWorkspace && phoneMode && !fullScreenApp
+    }
+
     init(host: DiscoveredHost) {
         self.host = host
+        dock.send = { [weak self] message in
+            guard let self, supportsWorkspace, phoneMode else { return }
+            send(.phoneDock(message))
+        }
+        transfer.send = { [weak self] message in
+            guard let self, supportsWorkspace else { return }
+            send(.transfer(message))
+        }
+    }
+
+    func setPhoneMode(_ enabled: Bool) {
+        guard enabled != phoneMode else { return }
+        phoneMode = enabled
+        phoneReady = false
+        fullScreenApp = false
+        requestedCanvas = nil
+        if enabled {
+            updateCanvas()
+        } else {
+            dock.reset()
+            if supportsWorkspace { send(.phoneDisplay(nil)) }
+        }
+    }
+
+    func setMoreSpace(_ enabled: Bool) {
+        moreSpace = enabled
+        UserDefaults.standard.set(enabled, forKey: "phoneMoreSpace")
+        updateCanvas()
+    }
+
+    func setAutomaticKeyboard(_ enabled: Bool) {
+        automaticKeyboard = enabled
+        UserDefaults.standard.set(enabled, forKey: "automaticKeyboard")
+        if supportsWorkspace { send(.observeTextFocus(enabled)) }
+    }
+
+    func setViewport(_ size: CGSize) {
+        viewport = size
+        updateCanvas()
+    }
+
+    private func updateCanvas() {
+        guard supportsWorkspace, phoneMode, isForeground,
+              let canvas = PhoneCanvas(viewport: viewport, moreSpace: moreSpace), canvas != requestedCanvas else { return }
+        requestedCanvas = canvas
+        requestedRegion = .full
+        send(.videoRegion(.full))
+        send(.phoneDisplay(canvas))
+    }
+
+    private func resetWorkspace() {
+        phoneReady = false
+        requestedCanvas = nil
+        fullScreenApp = false
+        transfer.reset()
+        dock.reset()
+    }
+
+    private func resumeWorkspace() {
+        guard supportsWorkspace else { return }
+        if automaticKeyboard { send(.observeTextFocus(true)) }
+        updateCanvas()
     }
 
     private func watchReachability() {
@@ -232,7 +315,7 @@ final class HostSession {
         // 前のディスプレイで拡大していた範囲は、別のディスプレイでは意味がない。切り替え前に要求した範囲が後から届いても、全体に戻させる
         requestedRegion = .full
         send(.videoRegion(.full))
-        announceDisplay(id)
+        if !phoneMode { announceDisplay(id) }
     }
 
     private func announceDisplay(_ id: UInt32) {
@@ -311,6 +394,11 @@ final class HostSession {
     }
 
     func showDock() {
+        if phoneMode, supportsWorkspace {
+            // フルスクリーン中も下端スワイプでアプリを選び直せる。
+            fullScreenApp = false
+            return
+        }
         send(.showDock)
     }
 
@@ -387,6 +475,7 @@ final class HostSession {
     }
 
     func close() {
+        resetWorkspace()
         powerObservers.forEach(NotificationCenter.default.removeObserver)
         powerObservers = []
         commitAppSwitch()
@@ -418,6 +507,7 @@ final class HostSession {
     /// バックグラウンドに移っている間は操作用の接続だけ保ち、映像は止めてバッテリーと通信量を抑える。
     func setForeground(_ isForeground: Bool) {
         self.isForeground = isForeground
+        if !isForeground, transfer.isBusy { transfer.cancel() }
         if playsMacAudio {
             updateMacAudio()
         }
@@ -431,6 +521,7 @@ final class HostSession {
             // バックグラウンドにいる間に無音の再生が止まっていたら再生し直す。止まったままだと、次にバックグラウンドに移ったときに iPadOS に停止されて接続が切れる
             BackgroundAudio.shared.resumeIfNeeded()
             startVideoIfNeeded()
+            updateCanvas()
         } else {
             // iPadOS に奪われて離した通知が届かなかったキーやボタンを、接続先に押したまま残さない
             send(.releaseHeldInput)
@@ -517,6 +608,7 @@ final class HostSession {
     }
 
     private func dropConnection() {
+        resetWorkspace()
         // 接続が切れた時点で Mac 側は iPad が開始した音声入力を停止する。再接続したら Mac から実際の状態が届く
         isVoiceInputActive = false
         isVoiceInputStartedHere = false
@@ -588,6 +680,7 @@ final class HostSession {
             retryDelay = .milliseconds(500)
             updateHostStatus(status)
             phase = .connected
+            resumeWorkspace()
             // Mac は接続のたびにディスプレイ全体から始めるので、拡大していれば要求し直す
             if !requestedRegion.isFull {
                 send(.videoRegion(requestedRegion))
@@ -608,6 +701,23 @@ final class HostSession {
             macInputMode = mode
         case let .macScreenLocked(isLocked):
             isMacScreenLocked = isLocked
+            if isLocked { resetWorkspace() } else { resumeWorkspace() }
+        case let .phoneDisplayResult(canvas, available):
+            guard requestedCanvas == canvas else { return }
+            if available {
+                phoneReady = true
+                return
+            }
+            setPhoneMode(false)
+            showNotice(TransientNotice(kind: .workspace, text: "専用画面を作成できないため、ミラーリングに戻りました。", systemImage: "display.trianglebadge.exclamationmark"), for: .seconds(5))
+        case let .phoneFullScreen(full):
+            if phoneMode { fullScreenApp = full }
+        case let .phoneDock(event):
+            if supportsWorkspace, phoneMode { dock.receive(event) }
+        case let .transfer(event):
+            if supportsWorkspace { transfer.receive(event) }
+        case let .editableFocus(editable):
+            if editable, supportsWorkspace, isForeground, automaticKeyboard { keyboardRequest &+= 1 }
         case let .buildCommit(hostCommit):
             self.hostCommit = hostCommit
         case let .videoStats(stats):
@@ -714,6 +824,7 @@ struct TransientNotice: Equatable, Identifiable {
     enum Kind {
         case display
         case quality
+        case workspace
     }
 
     var kind: Kind

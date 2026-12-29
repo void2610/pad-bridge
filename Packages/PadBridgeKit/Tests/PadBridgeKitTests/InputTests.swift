@@ -75,7 +75,7 @@ struct TypelessShortcutTests {
     @Test func letterKeyIsPressedWithModifiers() {
         let shortcut = TypelessShortcut("Ctrl+Cmd+V")!
         let down = shortcut.events(isDown: true)
-        #expect(down.last == .init(keyCode: 0x09, isDown: true, isModifier: false, flags: 0x40001 | 0x100008 | 0x100))
+        #expect(down.last == .init(keyCode: 0x09, isDown: true, isModifier: false, flags: UInt64(0x40001) | 0x100008 | 0x100))
     }
 
     @Test(arguments: ["", "Ctrl+Unknown", "Hyper"])

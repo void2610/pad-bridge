@@ -12,14 +12,40 @@ struct SessionView: View {
             Color.black
                 .ignoresSafeArea()
             // キーボード分は RemoteScreenView が UIKit のキーボードの位置から自分で縮める
-            RemoteScreenView(session: session)
-                .ignoresSafeArea()
+            VStack(spacing: 0) {
+                RemoteScreenView(session: session)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onGeometryChange(for: CGSize.self) { $0.size } action: { session.setViewport($0) }
+                if session.showsDock {
+                    if session.phoneReady {
+                        PhoneDockView(dock: session.dock)
+                    } else {
+                        // 画面生成中にはアプリ一覧を要求しない。高さは Dock と同じに保つ。
+                        HStack {
+                            ProgressView()
+                            Text("Mac に専用画面を準備中…").font(.callout)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 62)
+                        .background(.regularMaterial)
+                    }
+                }
+            }
+            // キーボードが出入りするたびに Mac のディスプレイを作り直さない。
+            .ignoresSafeArea(session.phoneMode && session.supportsWorkspace ? .keyboard : .all)
             statusOverlay
             FloatingControls(model: model, session: session, isTyping: $isTyping)
+                .padding(.bottom, session.showsDock && !isTyping ? 62 : 0)
             DirectTypingField(session: session, isActive: $isTyping)
                 .frame(width: 1, height: 1)
                 .opacity(0)
                 .allowsHitTesting(false)
+        }
+        .onChange(of: session.keyboardRequest) { _, _ in
+            if !session.transfer.isBusy { isTyping = true }
+        }
+        .onChange(of: session.supportsWorkspace) { _, available in
+            if !available { isTyping = false }
         }
         .persistentSystemOverlays(.hidden)
         // 画面端を触ったときに、Mac の操作より先に iPadOS のジェスチャーが反応しないようにする
