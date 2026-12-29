@@ -117,9 +117,9 @@ final class HostSession {
     private(set) var phoneReady = false
     private(set) var phoneMode = false
     private(set) var moreSpace = UserDefaults.standard.bool(forKey: "phoneMoreSpace")
-    private(set) var automaticKeyboard = UserDefaults.standard.object(forKey: "automaticKeyboard") as? Bool
-        ?? (UIDevice.current.userInterfaceIdiom == .phone)
-    // 同じ入力欄をタップし直しても、手動で閉じたキーボードをもう一度開ける。
+    /// iPad でも初回から入力欄の通知を受け取る。明示的にオフにした端末では設定を優先する。
+    private(set) var automaticKeyboard = UserDefaults.standard.object(forKey: "automaticKeyboard") as? Bool ?? true
+    /// 同じ入力欄をタップし直しても、手動で閉じたキーボードをもう一度開ける。
     private(set) var keyboardRequest = 0
 
     var supportsWorkspace: Bool {

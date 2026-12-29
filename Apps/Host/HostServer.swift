@@ -13,6 +13,7 @@ nonisolated final class HostServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.void2610.padbridge.host.server")
     // 文字入力の AX 呼び出しは相手アプリの応答待ちでブロックしうるので、通信とは別のシリアルキューで順に処理する
     private let inputQueue = DispatchQueue(label: "dev.void2610.padbridge.host.input")
+    private let focusQueue = DispatchQueue(label: "dev.void2610.padbridge.host.focus", qos: .userInitiated)
     private let hostName: String
     private let onClientChange: @Sendable (String?) -> Void
     private let onListenerChange: @Sendable (String) -> Void
@@ -569,8 +570,9 @@ nonisolated final class HostServer: @unchecked Sendable {
         case .mouseMove, .mouseButton, .scroll:
             Self.logger.debug("操作を受信: \(String(describing: message), privacy: .public)")
             inputQueue.async { [injector] in injector.handle(message) }
-            if case .mouseButton(.left, false, _) = message, observingTextFocus, !isScreenLocked {
-                checkFocusAfterClick(on: channel)
+            if case let .mouseButton(button, down, _) = message, observingTextFocus, !isScreenLocked {
+                focusCheck &+= 1
+                if button == .left, !down { checkFocusAfterClick(on: channel) }
             }
         case .key:
             // 押したキーは記録に残さない (パスワードも入力するため)
@@ -700,22 +702,37 @@ nonisolated final class HostServer: @unchecked Sendable {
     }
 
     private func checkFocusAfterClick(on channel: MessageChannel) {
-        focusCheck &+= 1
         let sequence = focusCheck
-        // 必ずクリックを注入してから少し待つ。入力キュー自体は AX の応答を待たない。
+        // クリックを注入し終わってから計測する。AX の応答待ちで次の入力を止めない。
         inputQueue.async {
-            self.queue.asyncAfter(deadline: .now() + 0.16) {
-                guard self.focusCheck == sequence else { return }
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let editable = HostPhoneDock.hasEditableFocus()
-                    self.queue.async {
-                        guard self.control === channel, self.observingTextFocus, self.focusCheck == sequence,
-                              !self.isScreenLocked, !self.approvingTransfer else { return }
+            let location = self.injector.location
+            self.queue.async {
+                self.checkFocus(on: channel, location: location, sequence: sequence, delays: [0.10, 0.15, 0.25, 0.4])
+            }
+        }
+    }
+
+    private func checkFocus(on channel: MessageChannel, location: CGPoint, sequence: Int, delays: ArraySlice<TimeInterval>) {
+        // Web 画面やアプリ切替ではクリック直後にフォーカスが確定しない。成功したら一度だけ通知する。
+        guard let delay = delays.first else { return }
+        queue.asyncAfter(deadline: .now() + delay) {
+            guard self.shouldCheckFocus(on: channel, sequence: sequence) else { return }
+            self.focusQueue.async {
+                let editable = TextFocus.isEditable(at: location)
+                self.queue.async {
+                    guard self.shouldCheckFocus(on: channel, sequence: sequence) else { return }
+                    if !editable, delays.count > 1 {
+                        self.checkFocus(on: channel, location: location, sequence: sequence, delays: delays.dropFirst())
+                    } else {
                         channel.send(.control(.editableFocus(editable)))
                     }
                 }
             }
         }
+    }
+
+    private func shouldCheckFocus(on channel: MessageChannel, sequence: Int) -> Bool {
+        control === channel && observingTextFocus && focusCheck == sequence && !isScreenLocked && !approvingTransfer
     }
 
     private func beginSession(on channel: MessageChannel, deviceName: String, takingOver: Bool = false) {

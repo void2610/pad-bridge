@@ -11,7 +11,7 @@ nonisolated final class InputInjector: @unchecked Sendable {
     private var pressedButtons: Set<MouseButton> = []
     private var pressedKeys: Set<UInt16> = []
     private var scrollWheel = ScrollWheel()
-    private var location = CGPoint.zero
+    private(set) var location = CGPoint.zero
     // iPad に表示しているディスプレイ。タッチ位置はこのディスプレイ上の割合で届く
     private var displayID: CGDirectDisplayID?
     private var typeless = TypelessToggle()

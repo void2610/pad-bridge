@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import PadBridgeKit
 
 /// スマートフォンを接続している間だけ起動中のアプリを監視する。
@@ -155,28 +154,5 @@ final class HostPhoneDock {
         NSGraphicsContext.restoreGraphicsState()
         guard let data = bitmap.representation(using: .png, properties: [:]), data.count <= PhoneDockMessage.maxIconBytes else { return nil }
         return data
-    }
-
-    /// 文字の内容や選択範囲は読まず、フォーカス中の要素に文字を書き込めるかだけを調べる。
-    nonisolated static func hasEditableFocus() -> Bool {
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, 0.1)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return false }
-        let element = unsafeDowncast(value, to: AXUIElement.self)
-        AXUIElementSetMessagingTimeout(element, 0.1)
-        func isWritable(_ attribute: String) -> Bool {
-            var writable: DarwinBoolean = false
-            return AXUIElementIsAttributeSettable(element, attribute as CFString, &writable) == .success && writable.boolValue
-        }
-        if isWritable(kAXSelectedTextAttribute) { return true }
-        // パスワード欄などは選択文字列を扱えない。スライダー等の値も変更できるのでロールを確認する。
-        var role: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
-              let role = role as? String, [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
-        else { return false }
-        return isWritable(kAXValueAttribute)
     }
 }

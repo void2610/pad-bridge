@@ -11,8 +11,23 @@ struct WorkspaceTests {
         #expect(portrait.scale == 2)
         #expect(portrait.isSupported)
         let more = try #require(PhoneCanvas(viewport: CGSize(width: 393, height: 720), moreSpace: true))
-        #expect(more.width == 590)
-        #expect(more.height == 1080)
+        #expect(more.width == 788)
+        #expect(more.height == 1443)
+    }
+
+    @Test func desktopModesForPhoneViewports() throws {
+        let portrait = PhoneCanvas.desktopSize(width: 393, height: 697)
+        #expect(portrait.width == 525)
+        #expect(portrait.height == 931)
+        let landscape = PhoneCanvas.desktopSize(width: 734, height: 311)
+        #expect(landscape.width == 1239)
+        #expect(landscape.height == 525)
+        let larger = try #require(PhoneCanvas(viewport: CGSize(width: 734, height: 311), moreSpace: true))
+        #expect(larger.width > landscape.width)
+        #expect(larger.height > landscape.height)
+        let pad = PhoneCanvas.desktopSize(width: 1180, height: 820)
+        #expect(pad.width == 1180 && pad.height == 820)
+        #expect(PhoneCanvas.desktopSize(width: 2048, height: 160).width == 2048)
     }
 
     @Test func clampsAtPhysicalLimitAndRejectsInvalidWireSizes() throws {

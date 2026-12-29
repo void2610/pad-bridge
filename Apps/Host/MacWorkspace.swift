@@ -1,9 +1,11 @@
 import AppKit
+import os
 import PadBridgeKit
 
 /// 操作用の接続ごとに作成する。AppKit とディスプレイの寿命はメインスレッドで管理する。
 @MainActor
 final class MacWorkspace {
+    private static let logger = Logger(subsystem: "dev.void2610.padbridge.host", category: "phone-display")
     private let phone = PhoneDisplay()
     private let dock = HostPhoneDock()
     let transfer = HostTransfer()
@@ -95,15 +97,19 @@ final class MacWorkspace {
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled, let self else { return }
             do {
-                guard requested.isSupported, AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else {
-                    throw CocoaError(.featureUnsupported)
+                let trusted = AXIsProcessTrusted()
+                let capture = CGPreflightScreenCaptureAccess()
+                guard requested.isSupported, trusted, capture else {
+                    Self.logger.error("Phone display unavailable: supported=\(requested.isSupported), accessibility=\(trusted), capture=\(capture)")
+                    failDisplay()
+                    return
                 }
                 try phone.configure(width: requested.width, height: requested.height, scale: requested.scale)
                 // CG の登録から NSScreen の反映までは非同期。反映前には切り替えない。
                 for _ in 0 ..< 25 {
                     try await Task.sleep(for: .milliseconds(100))
                     guard !Task.isCancelled else { return }
-                    if let id = phone.displayID, phone.isReady, DisplayCatalog.current().usableAreas[id] != nil {
+                    if let id = phone.displayID, phone.prepareForStreaming(), DisplayCatalog.current().usableAreas[id] != nil {
                         configureTask = nil
                         select(id)
                         send(.phoneDisplayResult(requested, available: true))
@@ -112,8 +118,10 @@ final class MacWorkspace {
                         return
                     }
                 }
+                phone.logTimeout()
             } catch {
                 if Task.isCancelled { return }
+                Self.logger.error("Phone display failed for \(requested.width)x\(requested.height): \(String(describing: error), privacy: .public)")
             }
             failDisplay()
         }

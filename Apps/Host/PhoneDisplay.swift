@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import os
 import PadBridgeKit
 
 /// 1 接続で 1 つの追加ディスプレイを所有する。向きが変わっても同じ画面にモードだけを適用する。
@@ -10,9 +11,11 @@ final class PhoneDisplay {
         case unavailable
     }
 
+    private static let logger = Logger(subsystem: "dev.void2610.padbridge.host", category: "phone-display")
     private var device: PBPhoneDisplay?
     private var dimensions: (width: Int, height: Int, scale: Int)?
-    private var requestedModeSwitch = false
+    private var modeAttempts = 0
+    private var extendAttempts = 0
     private var focusObserver: AXObserver?
     private var observedPID: pid_t?
     private var pendingFit: DispatchWorkItem?
@@ -21,22 +24,63 @@ final class PhoneDisplay {
     private let queue = DispatchQueue(label: "dev.void2610.padbridge.host.phone-windows")
 
     var displayID: CGDirectDisplayID? { device?.displayID }
-    /// applySettings 直後は古い向きのままのことがある。要求した論理サイズになってから配信する。
+
+    /// applySettings 直後は古い向きや等倍モードのことがある。論理サイズと画素数の両方を確認する。
     var isReady: Bool {
-        guard let id = displayID, let dimensions, CGDisplayIsActive(id) != 0, CGDisplayIsInMirrorSet(id) == 0 else { return false }
-        let size = CGSize(width: dimensions.width, height: dimensions.height)
-        if CGDisplayBounds(id).size == size { return true }
-        // macOS が同じ画素数の等倍モードを選んだ場合は、この接続が作成した画面だけを HiDPI にする。
+        guard let id = displayID, let dimensions, CGDisplayIsActive(id) > 0, CGDisplayIsInMirrorSet(id) == 0,
+              let mode = CGDisplayCopyDisplayMode(id) else { return false }
+        return CGDisplayBounds(id).size == CGSize(width: dimensions.width, height: dimensions.height)
+            && matchesTarget(mode)
+    }
+
+    private func matchesTarget(_ mode: CGDisplayMode) -> Bool {
+        guard let dimensions else { return false }
+        return mode.width == dimensions.width && mode.height == dimensions.height
+            && mode.pixelWidth == dimensions.width * dimensions.scale && mode.pixelHeight == dimensions.height * dimensions.scale
+    }
+
+    /// 初期設定と回転時にだけ呼ぶ。macOS が新しい画面を自動でミラーリングした場合は
+    /// 先に仮想画面を分離する。ミラー中のモード変更は物理画面にも作用するため行わない。
+    func prepareForStreaming() -> Bool {
+        if isReady { return true }
+        guard let id = displayID, CGDisplayIsOnline(id) > 0, CGDisplayIsBuiltin(id) == 0 else { return false }
+        if CGDisplayIsInMirrorSet(id) != 0 {
+            if extendAttempts < 3 {
+                extendAttempts += 1
+                applyTemporary { CGConfigureDisplayMirrorOfDisplay($0, id, kCGNullDirectDisplay) }
+            }
+            return false
+        }
+        guard CGDisplayIsActive(id) > 0, modeAttempts < 3 else { return false }
         let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
-        if !requestedModeSwitch,
-           let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode],
-           let requested = modes.first(where: {
-               $0.width == dimensions.width && $0.height == dimensions.height
-                   && $0.pixelWidth == dimensions.width * dimensions.scale && $0.pixelHeight == dimensions.height * dimensions.scale
-           }) {
-            requestedModeSwitch = CGDisplaySetDisplayMode(id, requested, nil) == .success
+        if let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode],
+           let requested = modes.first(where: { $0.isUsableForDesktopGUI() && matchesTarget($0) }) {
+            modeAttempts += 1
+            applyTemporary { CGConfigureDisplayWithDisplayMode($0, id, requested, nil) }
         }
         return false
+    }
+
+    private func applyTemporary(_ change: (CGDisplayConfigRef) -> CGError) {
+        var config: CGDisplayConfigRef?
+        var status = CGBeginDisplayConfiguration(&config)
+        if status == .success, let config {
+            status = change(config)
+            if status == .success {
+                status = CGCompleteDisplayConfiguration(config, .forAppOnly)
+            } else {
+                CGCancelDisplayConfiguration(config)
+            }
+        }
+        if status != .success {
+            Self.logger.error("Temporary virtual display configuration failed (CGError \(status.rawValue))")
+        }
+    }
+
+    func logTimeout() {
+        guard let id = displayID, let dimensions else { return }
+        let mode = CGDisplayCopyDisplayMode(id)
+        Self.logger.error("Virtual display timeout: expected \(dimensions.width)x\(dimensions.height) @\(dimensions.scale)x, actual \(mode?.width ?? 0)x\(mode?.height ?? 0), pixels \(mode?.pixelWidth ?? 0)x\(mode?.pixelHeight ?? 0), active=\(CGDisplayIsActive(id)), mirrored=\(CGDisplayIsInMirrorSet(id))")
     }
 
     var onFullScreenChange: ((Bool) -> Void)?
@@ -50,18 +94,21 @@ final class PhoneDisplay {
 
     func configure(width: Int, height: Int, scale: Int) throws {
         guard PhoneWindowLayout.supports(width: width, height: height, scale: scale) else { throw Failure.invalidDimensions }
-        let size = (width, height, scale)
+        // 従来のクライアントは macOS のデスクトップ表示に必要な最小サイズを考慮していない。
+        let target = PhoneCanvas.desktopSize(width: width, height: height)
+        let size = (target.width, target.height, scale)
+        modeAttempts = 0
+        extendAttempts = 0
         if let device {
             if let dimensions, dimensions == size { return }
-            guard device.updateWidth(UInt32(width), height: UInt32(height), scale: UInt32(scale)) else { throw Failure.unavailable }
+            guard device.updateWidth(UInt32(target.width), height: UInt32(target.height), scale: UInt32(scale)) else { throw Failure.unavailable }
         } else {
-            guard let created = PBPhoneDisplay(width: UInt32(width), height: UInt32(height), scale: UInt32(scale)) else {
+            guard let created = PBPhoneDisplay(width: UInt32(target.width), height: UInt32(target.height), scale: UInt32(scale)) else {
                 throw Failure.unavailable
             }
             device = created
         }
         dimensions = size
-        requestedModeSwitch = false
     }
 
     /// 画面構成の反映後と、最前面アプリが変わったときに呼ぶ。アプリ内のウィンドウ切替にも追従する。
@@ -73,7 +120,7 @@ final class PhoneDisplay {
         pendingFit?.cancel()
         pendingFit = nil
         fitNumber &+= 1
-        guard let id = displayID, AXIsProcessTrusted(), CGDisplayIsActive(id) != 0,
+        guard let id = displayID, AXIsProcessTrusted(), CGDisplayIsActive(id) > 0,
               CGDisplayIsInMirrorSet(id) == 0,
               let app = NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier
@@ -88,7 +135,7 @@ final class PhoneDisplay {
 
         // AX の呼び出しは相手アプリの応答を待つので通信キューや UI を止めない。
         let number = fitNumber
-        let work = DispatchWorkItem { [weak self, windows] in
+        let work = DispatchWorkItem { @Sendable [weak self, windows] in
             let isFullScreen = windows.fit(pid: pid, id: id, areas: areas, checkOnly: checkOnly)
             DispatchQueue.main.async { [weak self] in
                 guard let self, fitNumber == number else { return }

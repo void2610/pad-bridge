@@ -1,4 +1,5 @@
 #import "PhoneDisplayBridge.h"
+#import <os/log.h>
 
 // CGVirtualDisplay は非公開 API。型宣言はこのファイル内に閉じ、シンボルは
 // 実行時に探す。未対応の macOS でも Host は起動でき、通常のミラーリングが働く。
@@ -36,7 +37,10 @@
     @try {
         Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
         Class displayClass = NSClassFromString(@"CGVirtualDisplay");
-        if (!descriptorClass || !displayClass) return nil;
+        if (!descriptorClass || !displayClass) {
+            os_log_error(OS_LOG_DEFAULT, "PadBridge: CGVirtualDisplay or its descriptor is unavailable");
+            return nil;
+        }
         id<PBDisplayDescriptor> descriptor = [descriptorClass new];
         descriptor.name = @"PadBridge iPhone";
         descriptor.queue = dispatch_get_main_queue();
@@ -57,11 +61,15 @@
         descriptor.greenPrimary = CGPointMake(0.30, 0.60);
         descriptor.bluePrimary = CGPointMake(0.15, 0.06);
         _device = [(id<PBDisplayDevice>)[displayClass alloc] initWithDescriptor:descriptor];
-        if (!_device || _device.displayID == kCGNullDirectDisplay) return nil;
+        if (!_device || _device.displayID == kCGNullDirectDisplay) {
+            os_log_error(OS_LOG_DEFAULT, "PadBridge: CGVirtualDisplay initialization returned no display");
+            return nil;
+        }
         _displayID = _device.displayID;
         if (![self updateWidth:width height:height scale:scale]) return nil;
         return self;
     } @catch (NSException *exception) {
+        os_log_error(OS_LOG_DEFAULT, "PadBridge: creating CGVirtualDisplay raised %{public}@: %{private}@", exception.name, exception.reason);
         return nil;
     }
 }
@@ -70,14 +78,23 @@
     @try {
         Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
         Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
-        if (!modeClass || !settingsClass) return NO;
+        if (!modeClass || !settingsClass) {
+            os_log_error(OS_LOG_DEFAULT, "PadBridge: CGVirtualDisplayMode or settings are unavailable");
+            return NO;
+        }
         id mode = [(id<PBDisplayMode>)[modeClass alloc] initWithWidth:width height:height refreshRate:60];
-        if (!mode) return NO;
+        if (!mode) {
+            os_log_error(OS_LOG_DEFAULT, "PadBridge: CGVirtualDisplayMode rejected %ux%u", width, height);
+            return NO;
+        }
         id<PBDisplaySettings> settings = [settingsClass new];
         settings.hiDPI = scale == 2;
         settings.modes = @[mode];
-        return [_device applySettings:settings];
+        if ([_device applySettings:settings]) return YES;
+        os_log_error(OS_LOG_DEFAULT, "PadBridge: CGVirtualDisplay rejected %ux%u @%ux", width, height, scale);
+        return NO;
     } @catch (NSException *exception) {
+        os_log_error(OS_LOG_DEFAULT, "PadBridge: configuring CGVirtualDisplay raised %{public}@: %{private}@", exception.name, exception.reason);
         return NO;
     }
 }

@@ -10,12 +10,28 @@ public struct PhoneCanvas: Equatable, Codable, Sendable {
     public init?(viewport: CGSize, moreSpace: Bool) {
         guard viewport.width.isFinite, viewport.height.isFinite,
               viewport.width >= 160, viewport.height >= 160 else { return nil }
-        let longer = max(viewport.width, viewport.height)
-        let ratio = min(moreSpace ? 1.5 : 1.0, 2048 / longer)
-        width = Int((viewport.width * ratio).rounded())
-        height = Int((viewport.height * ratio).rounded())
+        let limit = min(1, 2048 / max(viewport.width, viewport.height))
+        let standard = (width: Int((viewport.width * limit).rounded()), height: Int((viewport.height * limit).rounded()))
+        guard standard.width >= 160, standard.height >= 160 else { return nil }
+        // 「広げる」は macOS が表示できる標準モードを基準にする。小さい横画面でも違いを出す。
+        let base = moreSpace ? Self.desktopSize(width: standard.width, height: standard.height) : standard
+        let ratio = min(moreSpace ? 1.5 : 1.0, 2048 / CGFloat(max(base.width, base.height)))
+        width = Int((CGFloat(base.width) * ratio).rounded())
+        height = Int((CGFloat(base.height) * ratio).rounded())
         scale = 2
         guard width >= 160, height >= 160 else { return nil }
+    }
+
+    /// 小さすぎる HiDPI モードは CGDisplayMode の候補にあってもデスクトップには選べない。
+    /// 旧クライアントの要求にも同じ下限を使う。指定の縦横比を優先し、仮想画面の上限で止める。
+    public static func desktopSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        guard PhoneWindowLayout.supports(width: width, height: height, scale: 2) else { return (width, height) }
+        let scale = min(minimumDesktopScale(width: CGFloat(width), height: CGFloat(height)), 2048 / CGFloat(max(width, height)))
+        return (Int((CGFloat(width) * scale).rounded()), Int((CGFloat(height) * scale).rounded()))
+    }
+
+    private static func minimumDesktopScale(width: CGFloat, height: CGFloat) -> CGFloat {
+        max(1, 525 / min(width, height), 800 / max(width, height))
     }
 
     public var isSupported: Bool {
