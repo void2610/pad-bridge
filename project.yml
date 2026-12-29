@@ -35,6 +35,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.void2610.padbridge.pad
         INFOPLIST_FILE: Apps/Pad/Info.plist
+        "PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]": "$(PADBRIDGE_APP_PROFILE)"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   PadBridgeUITests:

@@ -1,0 +1,41 @@
+name: PadBridge TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      build-number:
+        description: 'App Store Connect の前回番号より大きい未使用のビルド番号（YYYYMMDDnn）'
+        type: string
+        required: true
+      host-revision:
+        description: '配信時は同じソースから作った Host のビルド表示を指定'
+        type: string
+        default: ''
+      upload:
+        description: 'main の iPhone・iPad 共通ビルドを内部テストに送信する'
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/testflight.yml'
+      - '.github/testflight/**'
+      - 'project.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  testflight:
+    uses: void2610/unity-coding-standards/.github/workflows/testflight.yml@59574cda0b8537ae287d6346d0bbec04f35523fe
+    with:
+      project: PadBridge.xcodeproj
+      scheme: PadBridge
+      bundle-id: dev.void2610.padbridge.pad
+      signing: manual
+      app-profile-setting: PADBRIDGE_APP_PROFILE
+      build-number: ${{ inputs.build-number || '' }}
+      host-revision: ${{ inputs.host-revision || '' }}
+      upload: ${{ github.event_name == 'workflow_dispatch' && inputs.upload }}
+      concurrency-group: padbridge-testflight-upload
+      prepare: .github/testflight/prepare.sh
+      verify: .github/testflight/verify.sh
