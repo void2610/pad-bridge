@@ -71,6 +71,8 @@ public struct HostStatus: Codable, Sendable, Equatable {
     public var platform: HostPlatform?
     /// 対応する Mac だけが true を送る。古い Host と Windows には追加メッセージを送らない。
     public var supportsWorkspace: Bool?
+    /// true の Host だけが、実際のマウス位置を基準にした相対操作を受け取る。
+    public var supportsTrackpad: Bool?
 
     public var isWindows: Bool {
         platform == .windows
@@ -84,7 +86,8 @@ public struct HostStatus: Codable, Sendable, Equatable {
         typelessUsesOtherMicrophone: Bool = false,
         acceptsOpusMicrophone: Bool? = nil,
         platform: HostPlatform? = nil,
-        supportsWorkspace: Bool? = nil
+        supportsWorkspace: Bool? = nil,
+        supportsTrackpad: Bool? = nil
     ) {
         self.canCaptureScreen = canCaptureScreen
         self.canControlInput = canControlInput
@@ -94,6 +97,7 @@ public struct HostStatus: Codable, Sendable, Equatable {
         self.acceptsOpusMicrophone = acceptsOpusMicrophone
         self.platform = platform
         self.supportsWorkspace = supportsWorkspace
+        self.supportsTrackpad = supportsTrackpad
     }
 }
 
@@ -111,6 +115,7 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case hostStatus(HostStatus)
     case mouseMove(NormalizedPoint)
     case mouseButton(MouseButton, isDown: Bool, at: NormalizedPoint)
+    case trackpad(displayID: UInt32, event: TrackpadEvent)
     /// ディスプレイの幅・高さに対する割合で表した、指の移動量。
     case scroll(dx: Double, dy: Double)
     /// `usage` は USB HID の Keyboard/Keypad ページの usage。

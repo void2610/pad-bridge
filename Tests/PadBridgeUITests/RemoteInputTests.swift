@@ -8,7 +8,7 @@ final class RemoteInputTests: XCTestCase {
     private var mode: XCUIElement { app.buttons["touch-mode"] }
     private var more: XCUIElement { app.buttons["session-menu"] }
 
-    private func start(_ host: LoopbackHost, automatic: Bool = true) throws {
+    private func start(_ host: LoopbackHost, automatic: Bool = true, beforeConnect: (() -> Void)? = nil) throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         let deadline = Date().addingTimeInterval(4)
@@ -20,16 +20,37 @@ final class RemoteInputTests: XCTestCase {
         // 候補を 2 台にして、Bonjour で見つかった実機へ自動接続させない。
         app.launchArguments = ["-AppleLanguages", "(ja)", "-AppleLocale", "ja_JP",
                                "-hostAddresses", "(\"\(address)\", \"127.0.0.1:1\")",
-                               "-touchMode", "scroll",
                                "-automaticKeyboard", automatic ? "YES" : "NO",
                                "-keepsInputVisible", "YES", "-playsMacAudio", "NO"]
+        if beforeConnect == nil {
+            app.launchArguments += ["-touchMode", "scroll", "-startInPhoneMode", "NO", "-savesBandwidth", "NO"]
+        } else {
+            app.launchArguments += ["-directTouchMode", "scroll"]
+        }
         app.launch()
         let button = app.buttons[address]
         XCTAssertTrue(button.waitForExistence(timeout: 5))
+        beforeConnect?()
         button.tap()
         XCTAssertTrue(screen.waitForExistence(timeout: 5))
         XCTAssertTrue(mode.waitForExistence(timeout: 4))
         XCTAssertTrue(more.isHittable)
+        let bounds = app.frame.insetBy(dx: -1, dy: -1)
+        for button in [mode, more, app.buttons["remote-keyboard"]] {
+            XCTAssertTrue(bounds.contains(button.frame), "ボタンが画面外です \(button.frame) / \(bounds)")
+        }
+    }
+
+    private func openPanel() {
+        let panel = app.buttons["control-panel"]
+        if panel.exists {
+            XCTAssertTrue(app.frame.insetBy(dx: -1, dy: -1).contains(panel.frame))
+            panel.tap()
+        } else {
+            more.tap()
+            tap("操作パネル")
+        }
+        XCTAssertTrue(app.buttons["choose-direct"].waitForExistence(timeout: 4))
     }
 
     func testPointerAndDirectTouch() throws {
@@ -58,15 +79,322 @@ final class RemoteInputTests: XCTestCase {
         guard case let .mouseButton(_, _, point) = press else { return XCTFail() }
         XCTAssertEqual(point.x, 0.2, accuracy: 0.02)
     }
+
+    func testClickAtLiveCursorAndReturnToDirectTouch() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        let left = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+        let right = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.49))
+        mode.tap()
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 1, event: .observe(true))))
+        host.clear()
+        right.tap()
+        let initial = NormalizedPoint(x: 0.21, y: 0.37)
+        XCTAssertEqual(host.cursorClicks, [initial])
+        left.press(forDuration: 0.08, thenDragTo: right)
+        let moved = host.cursorPosition
+        XCTAssertGreaterThan(moved.x, initial.x + 0.3)
+        left.tap()
+        XCTAssertEqual(host.cursorClicks, [initial, moved])
+        let external = NormalizedPoint(x: 0.3, y: 0.8)
+        host.moveMouse(to: external)
+        try checkPointerRing(at: external)
+        right.tap()
+        XCTAssertEqual(host.cursorClicks, [initial, moved, external])
+        XCTAssertFalse(host.events.contains {
+            switch $0 {
+            case .mouseMove, .mouseButton: true
+            default: false
+            }
+        })
+        let dismiss = app.buttons["keyboard-dismiss"]
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        dismissQuickPathIfNeeded()
+        dismiss.tap()
+        XCTAssertTrue(dismiss.waitForNonExistence(timeout: 4))
+        mode.tap()
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 1, event: .observe(false))))
+        host.clear()
+        right.tap()
+        let position = try XCTUnwrap(host.events.compactMap { event -> NormalizedPoint? in
+            if case let .mouseButton(.left, false, point) = event { return point }
+            return nil
+        }.last)
+        XCTAssertEqual(position.x, 0.82, accuracy: 0.02)
+    }
+
+    /// ミラー映像は 320 × 200。テスト用 Host が動かした位置にリング自体が描かれることも確認する。
+    private func checkPointerRing(at point: NormalizedPoint) throws {
+        let frame = screen.frame
+        let expected = CGPoint(x: frame.minX + frame.width * point.x, y: frame.midY + frame.width * (200.0 / 320.0) * (point.y - 0.5))
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            let shot = XCUIScreen.main.screenshot()
+            let image = shot.image
+            let crop = CGRect(x: expected.x - 15, y: expected.y - 15, width: 30, height: 30)
+                .applying(CGAffineTransform(scaleX: image.scale, y: image.scale))
+            let region = try XCTUnwrap(image.cgImage?.cropping(to: crop))
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 30, height: 30, bitsPerComponent: 8, bytesPerRow: 120,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.draw(region, in: CGRect(x: 0, y: 0, width: 30, height: 30))
+            let pixels = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+            let cyan = stride(from: 0, to: 3600, by: 4).filter { pixels[$0] < 140 && pixels[$0 + 1] > 130 && pixels[$0 + 2] > 208 }
+            if cyan.count > 45 {
+                let attachment = XCTAttachment(screenshot: shot)
+                attachment.name = "trackpad"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        } while Date() < deadline
+        XCTFail("接続先のカーソルの位置にリングが見つかりません")
+    }
+
+    func testBackgroundAndReturnToTrackpad() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        mode.tap()
+        host.clear()
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 6))
+        let untilRelease = Date().addingTimeInterval(3)
+        while !host.events.contains(.releaseHeldInput), Date() < untilRelease {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertTrue(host.events.contains(.releaseHeldInput))
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 1, event: .observe(false))))
+        host.clear()
+        app.activate()
+        XCTAssertTrue(mode.wait(for: \.isHittable, toEqual: true, timeout: 6))
+        XCTAssertEqual(mode.value as? String, "トラックパッド")
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 1, event: .observe(true))))
+        func videoResumed() -> Bool {
+            host.events.contains { if case .hello(.video, _, _, _) = $0 { true } else { false } }
+        }
+        let untilVideo = Date().addingTimeInterval(4)
+        while !videoResumed(), Date() < untilVideo { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        XCTAssertTrue(videoResumed())
+        let target = NormalizedPoint(x: 0.68, y: 0.4)
+        host.moveMouse(to: target)
+        screen.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.49)).tap()
+        XCTAssertEqual(host.cursorClicks, [target])
+    }
+
+    func testLiveCursorDragInterruptedByDisplayChange() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        mode.tap()
+        host.clear()
+        host.switchDisplayDuringNextDrag()
+        let start = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        let end = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+        start.press(forDuration: 0.7, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        XCTAssertEqual(host.events.compactMap { event -> Bool? in
+            if case let .trackpad(_, .button(.left, down, _)) = event { return down }
+            return nil
+        }, [true, false])
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 1, event: .observe(false))))
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 3, event: .observe(true))))
+        XCTAssertFalse(host.events.contains { if case .trackpad(3, .motion) = $0 { true } else { false } })
+        XCTAssertFalse(app.buttons["keyboard-dismiss"].exists)
+    }
+
+    private func changeSwitch(_ name: String) {
+        let toggle = app.switches[name].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 4), name)
+        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+    }
+
+    func testControlPanelAndPinnedShortcuts() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        enterPhoneMode()
+        openPanel()
+        tap("choose-trackpad")
+        photo("controls")
+        changeSwitch("toggle-pinned")
+        tap("panel-done")
+        let undo = app.buttons["pinned-undo"]
+        XCTAssertTrue(undo.waitForExistence(timeout: 4))
+        XCTAssertEqual(mode.value as? String, "トラックパッド")
+        XCTAssertGreaterThanOrEqual(undo.frame.minY, screen.frame.maxY - 1)
+        photo("bar")
+        host.clear()
+        undo.tap()
+        XCTAssertTrue(host.events.contains(.key(usage: 0x1D, isDown: true, modifiers: .command)))
+        XCTAssertTrue(undo.isHittable)
+        tap("hide-pinned")
+        XCTAssertTrue(undo.waitForNonExistence(timeout: 4))
+        openPanel()
+        tap("choose-direct")
+        let copy = app.buttons["action-copy"]
+        reveal(copy)
+        copy.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["panel-done"].firstMatch.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(host.events.contains(.key(usage: 0x06, isDown: true, modifiers: .command)))
+        XCTAssertNotEqual(mode.value as? String, "トラックパッド")
+    }
+
+    private func reveal(_ element: XCUIElement) {
+        for _ in 0 ..< 5 where !element.exists || !element.isHittable {
+            app.collectionViews.firstMatch.swipeUp()
+        }
+        XCTAssertTrue(element.isHittable)
+    }
+
+    func testSavedSettingsBeforeConnecting() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host, beforeConnect: {
+            self.tap("connection-settings")
+            self.tap("choose-trackpad")
+            self.reveal(self.app.switches["start-in-phone-mode"].firstMatch)
+            self.changeSwitch("start-in-phone-mode")
+            self.changeSwitch("limit-fps")
+            self.photo("preferences")
+            self.tap("panel-done")
+        })
+        XCTAssertEqual(mode.value as? String, "トラックパッド")
+        XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 5))
+        XCTAssertTrue(host.events.contains(.videoFrameRate(30)))
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 2, event: .observe(true))))
+        openPanel()
+        tap("choose-direct")
+        app.segmentedControls.buttons["設定"].tap()
+        reveal(app.switches["start-in-phone-mode"].firstMatch)
+        changeSwitch("start-in-phone-mode")
+        changeSwitch("limit-fps")
+        tap("panel-done")
+        XCTAssertEqual(mode.value as? String, "直接タップ・スクロール")
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 2, event: .observe(false))))
+    }
+
+    func testCustomizeBarAndKeyboardPanel() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        tap("remote-keyboard")
+        tap("keyboard-edit")
+        tap("操作パネルを開く")
+        XCTAssertTrue(app.descendants(matching: .any)["panel-done"].firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["keyboard-dismiss"].waitForNonExistence(timeout: 4))
+        app.segmentedControls.buttons["固定バー"].tap()
+        reveal(app.buttons["reset-pinned"])
+        tap("reset-pinned")
+        let pin = app.buttons["pin-shiftTab"]
+        reveal(pin)
+        pin.tap()
+        XCTAssertTrue(pin.isSelected)
+        photo("customize")
+        tap("panel-done")
+        let item = app.buttons["pinned-shiftTab"]
+        XCTAssertTrue(item.waitForExistence(timeout: 4))
+        if !item.isHittable { app.buttons["pinned-undo"].swipeLeft(velocity: .fast) }
+        XCTAssertTrue(item.isHittable)
+        host.clear()
+        item.tap()
+        XCTAssertTrue(host.events.contains(.key(usage: RemoteKeys.tab, isDown: true, modifiers: .shift)))
+        tap("hide-pinned")
+        openPanel()
+        app.segmentedControls.buttons["固定バー"].tap()
+        reveal(app.buttons["reset-pinned"])
+        tap("reset-pinned")
+        app.segmentedControls.buttons["操作"].tap()
+        let overview = app.buttons["action-overview"]
+        reveal(overview)
+        photo("window-actions")
+        overview.tap()
+        XCTAssertTrue(host.events.contains(.desktopSwipe(.up)))
+        XCTAssertTrue(app.descendants(matching: .any)["panel-done"].firstMatch.waitForNonExistence(timeout: 4))
+        XCTAssertFalse(item.exists)
+    }
+
+    func testTrackpadOutsideAndSecondaryClick() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        mode.tap()
+        screen.twoFingerTap()
+        let buttons = host.events.compactMap { event -> Bool? in
+            if case let .trackpad(1, .button(.right, down, _)) = event { return down }
+            return nil
+        }
+        XCTAssertEqual(buttons, [true, false])
+        XCTAssertTrue(host.cursorClicks.isEmpty)
+        host.notify(.trackpad(displayID: 1, event: .outsideView))
+        XCTAssertTrue(app.staticTexts["カーソルが画面外です。指を滑らせると戻ります。"].waitForExistence(timeout: 3))
+        host.notify(.macScreenLocked(true))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "ロックされています")).firstMatch.waitForExistence(timeout: 3))
+        host.clear()
+        host.notify(.macScreenLocked(false))
+        XCTAssertTrue(mode.wait(for: \.isHittable, toEqual: true, timeout: 4))
+        screen.tap()
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 1, event: .observe(true))))
+        XCTAssertEqual(host.cursorClicks, [host.cursorPosition])
+    }
+
+    func testSettingsAndScrollDirection() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        let a = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.52))
+        let b = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.42))
+        func scroll() throws -> Double {
+            host.clear()
+            a.press(forDuration: 0.08, thenDragTo: b)
+            return try XCTUnwrap(host.events.compactMap { event -> Double? in
+                if case let .scroll(_, dy) = event, dy != 0 { return dy }
+                return nil
+            }.first)
+        }
+        // 失敗した試行の設定が端末に残っていても、毎回標準の向き・速さから比べる。
+        openPanel()
+        app.segmentedControls.buttons["設定"].tap()
+        reveal(app.buttons["reset-speeds"])
+        tap("reset-speeds")
+        tap("panel-done")
+        let normal = try scroll()
+        openPanel()
+        app.segmentedControls.buttons["設定"].tap()
+        let slider = app.sliders["trackpad-speed"]
+        XCTAssertTrue(slider.waitForExistence(timeout: 4))
+        let original = slider.value as? String
+        slider.adjust(toNormalizedSliderPosition: 0.8)
+        XCTAssertNotEqual(slider.value as? String, original)
+        changeSwitch("flip-scroll")
+        photo("settings")
+        tap("panel-done")
+        XCTAssertLessThan(try scroll() * normal, 0)
+        openPanel()
+        app.segmentedControls.buttons["設定"].tap()
+        XCTAssertNotEqual(slider.value as? String, original)
+        reveal(app.buttons["reset-speeds"])
+        tap("reset-speeds")
+        if !slider.exists || !slider.isHittable { app.collectionViews.firstMatch.swipeDown() }
+        XCTAssertEqual(slider.value as? String, original)
+        tap("panel-done")
+        XCTAssertGreaterThan(try scroll() * normal, 0)
+    }
+
     private func tap(_ name: String) {
         let element = app.descendants(matching: .any)[name].firstMatch
         XCTAssertTrue(element.waitForExistence(timeout: 4), name)
-        // 新規シミュレーターの QuickPath 初回案内がキーの前に出ることがある。
-        if name == "keyboard-edit", app.buttons["Continue"].exists,
+        if name.hasPrefix("keyboard-") { dismissQuickPathIfNeeded() }
+        element.tap()
+    }
+
+    // 新規シミュレーターでキーボードを遮る QuickPath 初回案内だけを閉じる。
+    private func dismissQuickPathIfNeeded() {
+        if app.buttons["Continue"].exists,
            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "sliding your finger")).firstMatch.exists {
             app.buttons["Continue"].tap()
+            XCTAssertTrue(app.buttons["Continue"].waitForNonExistence(timeout: 4))
         }
-        element.tap()
     }
 
     @discardableResult private func photo(_ name: String) -> UIImage {
@@ -126,13 +454,16 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertEqual(mode.value as? String, "トラックパッド")
         mode.tap()
         XCTAssertNotEqual(mode.value as? String, "トラックパッド")
-        XCTAssertTrue(app.buttons["Safari"].isHittable)
+        let safari = app.buttons["Safari"]
+        XCTAssertTrue(safari.isHittable)
+        XCTAssertLessThanOrEqual(safari.frame.maxX, app.buttons["Mac のアプリを検索"].frame.minX + 1)
         app.buttons["Safari"].tap()
         XCTAssertTrue(host.events.contains(.phoneDock(.activate(id: "test.Safari"))))
         let tapField = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
         tapField.tap()
         let dismiss = app.buttons["keyboard-dismiss"]
         XCTAssertTrue(dismiss.waitForExistence(timeout: 5))
+        dismissQuickPathIfNeeded()
         XCTAssertTrue(dismiss.isHittable)
         let typing = try field(in: photo("typing"))
         XCTAssertEqual(typing.width, original.width, accuracy: 3)
@@ -174,12 +505,14 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertFalse(dismiss.waitForExistence(timeout: 1.2))
         end.tap()
         XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        dismissQuickPathIfNeeded()
         let smaller = try field(in: photo("typing"))
         XCTAssertLessThan(smaller.width, original.width - 10)
         dismiss.tap()
         XCTAssertTrue(dismiss.waitForNonExistence(timeout: 4))
         end.tap()
         XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        dismissQuickPathIfNeeded()
         dismiss.tap()
     }
 
@@ -194,6 +527,7 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertFalse(host.events.contains(.observeTextFocus(true)))
         tap("remote-keyboard")
         XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        dismissQuickPathIfNeeded()
         let kana = app.descendants(matching: .any)["かな"].firstMatch
         let longVowel = app.descendants(matching: .any)["ー"].firstMatch
         host.clear()
@@ -216,6 +550,7 @@ final class RemoteInputTests: XCTestCase {
         tap("入力欄でキーボードを開く")
         screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)).tap()
         XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        dismissQuickPathIfNeeded()
         XCTAssertTrue(host.events.contains(.observeTextFocus(true)))
         dismiss.tap()
     }
@@ -410,6 +745,7 @@ final class RemoteInputTests: XCTestCase {
         tap("remote-keyboard")
         let dismiss = app.buttons["keyboard-dismiss"]
         XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        dismissQuickPathIfNeeded()
         host.clear()
         host.delayNextFocus()
         screen.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.3)).tap()

@@ -7,6 +7,7 @@ struct DirectTypingField: UIViewRepresentable {
     let session: HostSession
     @Binding var isActive: Bool
     @Binding var isComposing: Bool
+    let openPanel: () -> Void
 
     func makeUIView(context _: Context) -> DirectTypingUIView {
         let view = DirectTypingUIView()
@@ -15,6 +16,11 @@ struct DirectTypingField: UIViewRepresentable {
         view.onPaste = { [weak session] text in session?.send(.insertText(text)) }
         view.send = { [weak session] message in session?.sendHardwareKey(message) }
         let bar = KeyAccessoryBar(session: session)
+        bar.openPanel = { [weak view] in
+            view?.requested = false
+            _ = view?.resignFirstResponder()
+            openPanel()
+        }
         bar.dismissKeyboard = { [weak view] in _ = view?.resignFirstResponder() }
         bar.composeText = { [weak view] in
             view?.requested = false

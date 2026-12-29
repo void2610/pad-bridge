@@ -2,7 +2,7 @@
 import os
 import PadBridgeKit
 
-/// バックグラウンドに移っても iPadOS にアプリを停止させないよう、接続中は他のアプリのオーディオとミックスして無音を再生し続ける。
+/// バックグラウンド移行前に他のアプリのオーディオとミックスして無音の再生を始め、接続を保つ。
 /// 要求があれば、同じエンジンで Mac のオーディオも再生する。
 final class BackgroundAudio {
     static let shared = BackgroundAudio()
@@ -53,6 +53,7 @@ final class BackgroundAudio {
     }
 
     private func applyCategory() {
+        guard isRunning else { return }
         do {
             try setCategory()
             try AVAudioSession.sharedInstance().setActive(true)

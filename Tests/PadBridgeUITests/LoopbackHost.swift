@@ -26,11 +26,15 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     private var interruptDrag = false
     private var delayFocus = false
     private let windows: Bool
+    private let tracksCursor: Bool
+    private var cursor = NormalizedPoint(x: 0.21, y: 0.37)
+    private var clicks: [NormalizedPoint] = []
     private let apps = ["Finder", "Safari", "Notes", "Settings", "Preview", "Mail"].compactMap {
         PhoneDockApp(id: "test." + $0, name: $0)
     }
 
-    init(windows: Bool = false) throws {
+    init(windows: Bool = false, tracksCursor: Bool = false) throws {
+        self.tracksCursor = tracksCursor
         self.windows = windows
         let bundle = Bundle(for: LoopbackHost.self)
         guard let url = bundle.url(forResource: "TestFrames", withExtension: "json") else {
@@ -46,6 +50,14 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
 
     var address: String? { listener.port.map { "127.0.0.1:\($0.rawValue)" } }
     var events: [ControlMessage] { queue.sync { messages } }
+    var cursorPosition: NormalizedPoint { queue.sync { cursor } }
+    var cursorClicks: [NormalizedPoint] { queue.sync { clicks } }
+    func moveMouse(to position: NormalizedPoint, display: UInt32 = 1) {
+        queue.sync {
+            cursor = position
+            control?.send(.control(.trackpad(displayID: display, event: .position(position))))
+        }
+    }
     func clear() { queue.sync { messages.removeAll() } }
     func switchDisplayDuringNextDrag() { queue.sync { interruptDrag = true } }
     func delayNextFocus() { queue.sync { delayFocus = true } }
@@ -74,7 +86,8 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
         case .hello(.control, _, _, _):
             control = channel
             let status = HostStatus(canCaptureScreen: true, canControlInput: true,
-                                    platform: windows ? .windows : nil, supportsWorkspace: !windows)
+                                    platform: windows ? .windows : nil, supportsWorkspace: !windows,
+                                    supportsTrackpad: tracksCursor ? true : nil)
             channel.send(.control(.welcome(hostName: "Test", status: status)))
             show(nil)
         case .hello(.video, _, _, _):
@@ -84,7 +97,8 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
             sendFrame()
         case let .observeTextFocus(value):
             observing = value
-        case .mouseButton(.left, true, _) where interruptDrag:
+        case .mouseButton(.left, true, _) where interruptDrag,
+             .trackpad(_, .button(.left, true, _)) where interruptDrag:
             interruptDrag = false
             let second = RemoteDisplay(id: 3, name: "Second", placement: .main)
             channel.send(.control(.displays([second], shownID: second.id)))
@@ -96,6 +110,21 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
             }
             // 緑の帯の内側が編集可能な入力欄。値そのものは送らない。
             channel.send(.control(.editableFocus((0.74 ... 0.86).contains(point.y))))
+        case let .trackpad(id, event) where tracksCursor:
+            switch event {
+            case .observe(true): break
+            case let .motion(dx, dy, region):
+                guard let point = region.movingCursor(from: cursor, dx: dx, dy: dy) else { return }
+                cursor = point
+            case let .button(.left, false, region) where region.includes(cursor):
+                clicks.append(cursor)
+                if observing {
+                    let focus = (0.74 ... 0.86).contains(cursor.y) ? cursor : nil
+                    channel.send(.control(.trackpad(displayID: id, event: .focus(focus))))
+                }
+            default: return
+            }
+            channel.send(.control(.trackpad(displayID: id, event: .position(cursor))))
         case let .phoneDisplay(canvas):
             show(canvas)
         case let .phoneDock(.requestIcon(id)):

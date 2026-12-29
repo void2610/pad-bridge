@@ -4,6 +4,7 @@ struct HostListView: View {
     let model: AppModel
     @State private var isAddingAddress = false
     @State private var addressText = ""
+    @State private var showsSettings = false
 
     var body: some View {
         NavigationStack {
@@ -48,6 +49,18 @@ struct HostListView: View {
                 }
             }
             .navigationTitle("PadBridge")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("操作設定", systemImage: "gearshape") {
+                        model.editingPreferences = true
+                        showsSettings = true
+                    }
+                    .accessibilityIdentifier("connection-settings")
+                }
+            }
+            .sheet(isPresented: $showsSettings, onDismiss: { model.editingPreferences = false }) {
+                ControlPanel()
+            }
             .alert("接続先のアドレス", isPresented: $isAddingAddress) {
                 TextField("端末名またはアドレス:ポート", text: $addressText)
                     .textInputAutocapitalization(.never)

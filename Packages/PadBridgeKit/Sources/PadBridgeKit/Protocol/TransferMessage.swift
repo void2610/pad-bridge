@@ -256,7 +256,7 @@ extension ControlMessage {
     /// バックグラウンド移行に伴う停止や転送キャンセルは引き続き受け付ける。
     public var allowedDuringTransferApproval: Bool {
         switch self {
-        case .phoneDock(.requestIcon), .phoneDock(.requestCatalog), .macAudio(false), .voiceInput(false),
+        case .phoneDock(.requestIcon), .phoneDock(.requestCatalog), .macAudio(false), .voiceInput(false), .trackpad(_, .observe(false)),
              .transfer, .requestKeyFrame, .videoRegion, .videoFrameRate, .releaseHeldInput, .phoneDisplay, .observeTextFocus:
             true
         default:

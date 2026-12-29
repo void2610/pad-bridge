@@ -182,7 +182,11 @@ public struct PointerModifierHold: Sendable {
         var result: [ControlMessage] = []
         var didUse = false
         for message in messages {
-            guard case let .mouseButton(_, isDown, _) = message else {
+            let isDown: Bool
+            switch message {
+            case let .mouseButton(_, down, _), let .trackpad(_, .button(_, down, _)):
+                isDown = down
+            default:
                 result.append(message)
                 continue
             }

@@ -22,6 +22,7 @@ struct FloatingControls: View {
     let model: AppModel
     let session: HostSession
     @Binding var isTyping: Bool
+    let openPanel: () -> Void
     var docked = false
     var controlsAbove = false
     @AppStorage("floatingControlsCorner") private var cornerName = Corner.bottomTrailing.rawValue
@@ -37,7 +38,7 @@ struct FloatingControls: View {
                 HStack(spacing: 4) {
                     PhoneDockView(dock: session.dock)
                     Divider().frame(height: 30)
-                    controls(compact: proxy.size.width < 600)
+                    controls(compact: proxy.size.width < 620, width: proxy.size.width)
                         .fixedSize()
                 }
                 .padding(.trailing, 6)
@@ -50,7 +51,7 @@ struct FloatingControls: View {
     }
 
     private func floatingPanel(in proxy: GeometryProxy) -> some View {
-        controls(compact: proxy.size.width < 320 || proxy.size.height < 180)
+        controls(compact: proxy.size.width < 360 || proxy.size.height < 180, width: proxy.size.width)
             .padding(4)
             .background(.regularMaterial, in: Capsule())
             .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
@@ -120,8 +121,12 @@ struct FloatingControls: View {
         return min(Self.margin + edgeInset, (band - Self.panelHeight) / 2) - edgeInset
     }
 
-    private func controls(compact: Bool) -> some View {
-        HStack(spacing: 4) {
+    private func controls(compact: Bool, width: CGFloat) -> some View {
+        // 検索ボタンの左に少なくとも 2 個のアプリアイコンを残す。
+        let showPanel = docked ? (controlsAbove || width >= 420) : width >= 280
+        // 7 個のボタンとモード名、ボタン間の余白、カプセル両端の余白まで確保する。
+        let showSwitcher = !compact && (docked || width >= 410)
+        return HStack(spacing: 4) {
             // Typeless で話したあとにそのまま送れるよう、キーボードを出さなくても押せる場所に置く
             if !compact {
                 PanelButton(title: "Enter", systemImage: "return", isActive: false) {
@@ -135,14 +140,23 @@ struct FloatingControls: View {
             }
             if !controlsAbove {
                 RemoteKeyboardButton(isTyping: $isTyping)
-                TouchModeButton(session: session)
+                TouchModeButton(session: session, showTitle: docked ? width >= 680 : width >= 360)
             }
-            if !compact {
+            if showSwitcher {
                 PanelButton(title: "アプリ切替", systemImage: "rectangle.2.swap", isActive: false, action: session.switchApp)
             }
+            if showPanel {
+                PanelButton(title: "操作パネル", systemImage: "slider.horizontal.3", isActive: false, action: openPanel)
+                    .accessibilityIdentifier("control-panel")
+            }
             Menu {
+                if !showPanel {
+                    Button("操作パネル", systemImage: "slider.horizontal.3", action: openPanel)
+                }
                 if compact {
                     Button("Enter", systemImage: "return") { session.tapKey(usage: HIDUsage.returnKey) }
+                }
+                if !showSwitcher {
                     Button("アプリ切替", systemImage: "rectangle.2.swap", action: session.switchApp)
                 }
                 Menu("指の操作", systemImage: session.touchMode.symbol) { TouchModePicker(session: session) }
@@ -184,7 +198,7 @@ struct FloatingControls: View {
                         }
                     }
                 } else {
-                    Toggle("Mac のサウンドを iPad で再生", systemImage: "speaker.wave.2", isOn: Binding(get: { session.playsMacAudio }, set: { session.setPlaysMacAudio($0) }))
+                    Toggle("Mac の音をこの端末で再生", systemImage: "speaker.wave.2", isOn: Binding(get: { session.playsMacAudio }, set: { session.setPlaysMacAudio($0) }))
                     // ハードウェアキーボードで押しても iPadOS が受け取ってしまい、Mac に届かないもの
                     Menu("Mac のショートカット", systemImage: "command") {
                         ForEach(Self.reservedShortcuts, id: \.title) { shortcut in
@@ -254,16 +268,22 @@ private struct TouchModePicker: View {
 
 struct TouchModeButton: View {
     let session: HostSession
+    var showTitle = false
 
     var body: some View {
         Menu {
             TouchModePicker(session: session)
         } label: {
-            Image(systemName: session.touchMode.symbol)
-                .font(.body.weight(.semibold))
-                .frame(width: 44, height: 44)
-                .background(session.touchMode == .trackpad ? Color.accentColor.opacity(0.28) : .clear, in: Circle())
-                .contentShape(Circle())
+            HStack(spacing: 4) {
+                Image(systemName: session.touchMode.symbol).font(.body.weight(.semibold))
+                if showTitle {
+                    Text(session.touchMode == .trackpad ? "パッド" : "直接")
+                        .font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.7)
+                }
+            }
+            .frame(width: showTitle ? 78 : 44, height: 44)
+            .background(session.touchMode == .trackpad ? Color.accentColor.opacity(0.28) : .clear, in: Capsule())
+            .contentShape(Capsule())
         } primaryAction: {
             session.toggleTrackpad()
         }
