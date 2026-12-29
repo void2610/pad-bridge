@@ -2,58 +2,28 @@
 
 PadBridge の iPad・iPhone 版は共通のアプリなので、同じビルドを 1 回アップロードする。PadBridge Host (Mac 版) は TestFlight の対象外。
 
-## ビルドからアップロードまで
+## GitHub Actions で検証・配信する
 
-リポジトリのルートで実行する。Xcode に App Store Connect の権限がある Apple Account でサインインしておく。対象は App Store Connect の PadBridge (`dev.void2610.padbridge.pad`)。署名には既存の [チーム設定](signing.md) を使い、認証情報はコマンドやリポジトリに書かない。
+1. 配信する変更をテストして main に取り込み、同じクリーンなコミットから `just build-host` で Host を作る。Host のビルド表示を確認する。配信時は `git describe --always --dirty` と一致し、未コミットの変更がないことが必要。
+2. App Store Connect で PadBridge (`dev.void2610.padbridge.pad`) の最大ビルド番号を調べ、これより大きい未使用の `YYYYMMDDnn` を用意する。2026-12-29 に `0.1.0 (2026122901)` の内部配信を確認済み。
+3. Actions → PadBridge TestFlight → Run workflow で main とビルド番号を選ぶ。`upload` がオフなら署名せずに Release アーカイブを検査する。プロジェクト定義か配信手順を変えた PR でも同じ検査が走る。
+4. 内部配信する場合は `host-revision` に対応する Host のビルド表示を入れ、`upload` をオンにして一度だけ実行する。書庫の `PadBridgeCommit` と iPhone・iPad の両方が入った `UIDeviceFamily` を照合する。
 
-1. 配信する差分をテストし、コミットする。作業ツリーに配信対象外の変更がないことを確認する。
-2. App Store Connect に登録済みの番号を確認して、未使用で前回より大きいビルド番号を指定する。以下は実際にアップロードに成功した `0.1.0 (2026121501)` の例。次回は番号を置き換える。
+[呼び出し元](../.github/workflows/testflight.yml) は [共通ワークフロー](https://github.com/void2610/unity-coding-standards/blob/59574cda0b8537ae287d6346d0bbec04f35523fe/.github/workflows/testflight.yml) をコミット指定で使う。アプリ固有の準備と検査は `.github/testflight/` に残している。
 
-```sh
-set -eu
-build_number=2026121501
-rev=$(git rev-parse --short HEAD)
-out="$PWD/build/TestFlight-$build_number"
-test -z "$(git status --porcelain)"
-mkdir -p "$out"
+## 初回の配信設定
 
-xcodebuild -project PadBridge.xcodeproj -scheme PadBridge \
-  -configuration Release -destination 'generic/platform=iOS' \
-  -archivePath "$out/PadBridge.xcarchive" -derivedDataPath "$out/DerivedData" \
-  CURRENT_PROJECT_VERSION="$build_number" PADBRIDGE_COMMIT="$rev" \
-  -allowProvisioningUpdates archive >"$out/archive.log" 2>&1
+このリポジトリの Settings → Environments で `testflight` を作り、配信可能なブランチを main に制限する。次の環境 secrets を登録する。署名なしの検証では不要。
 
-/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' -c 'Print :UIDeviceFamily' \
-  "$out/PadBridge.xcarchive/Products/Applications/PadBridge.app/Info.plist"
-```
+- `APPLE_TEAM_ID` と、配布専用の証明書を秘密鍵付きで書き出した `IOS_DISTRIBUTION_P12_BASE64`、そのパスワード `IOS_DISTRIBUTION_P12_PASSWORD`。
+- 同じ証明書を含む PadBridge 専用の App Store Connect 配布プロファイル `IOS_APP_PROFILE_BASE64`。
+- アップロード用の `ASC_KEY_ID`、`ASC_ISSUER_ID`、`ASC_KEY_P8_BASE64`。
 
-アーカイブ内のビルド番号が指定と一致し、`UIDeviceFamily` に `1` (iPhone) と `2` (iPad) の両方があることを確認する。プロジェクト設定を変更した場合は、アーカイブ前に `just generate` で Xcode プロジェクトを更新する。
-
-3. 同じシェルで次を実行する。内部テスト専用なので外部テスターや App Store には公開しない。
-
-```sh
-cat >"$out/InternalTestFlight.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>method</key><string>app-store-connect</string>
-  <key>destination</key><string>upload</string>
-  <key>signingStyle</key><string>automatic</string>
-  <key>manageAppVersionAndBuildNumber</key><false/>
-  <key>testFlightInternalTestingOnly</key><true/>
-</dict>
-</plist>
-PLIST
-
-xcodebuild -exportArchive -archivePath "$out/PadBridge.xcarchive" \
-  -exportPath "$out/Upload" -exportOptionsPlist "$out/InternalTestFlight.plist" \
-  -allowProvisioningUpdates >"$out/upload.log" 2>&1
-```
+[開発用の共有証明書](signing.md) は Mac に残す。秘密鍵やプロファイルの内容はログ・コミット・共有リポジトリに書かない。
 
 ## 配信できたことの確認
 
-- `upload.log` の `Upload succeeded.` と `EXPORT SUCCEEDED` は Apple に受理された証拠で、まだ端末からインストールできるとは限らない。再送する前に、App Store Connect の PadBridge → TestFlight で同じ番号の処理状況を確認する。
+- Actions の送信成功は Apple が受理したことを示す。まだ端末からインストールできるとは限らない。再送する前に、App Store Connect の PadBridge → TestFlight で同じ番号の処理状況を確認する。
 - 処理完了後、既存の内部テスターグループで対象ビルドが配信可能になっていることを確認する。iPad と iPhone の TestFlight で同じビルド番号が表示されればインストールできる。
 - 接続プロトコルに変更があるときは、同じコミットの Mac 版も `just deploy-host` で更新する。接続中・音声入力中は通常のデプロイ手順が更新を止めるので、操作が終わってから実行する。
 - 2026-12-15 の `42d1652` では Apple への内部テスト用アップロードを確認した。「別の端末が接続中です」の表示には、この変更以降の Mac 版と iPad・iPhone 版の両方が必要。
