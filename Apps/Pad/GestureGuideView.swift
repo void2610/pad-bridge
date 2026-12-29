@@ -1,4 +1,31 @@
+import PadBridgeKit
 import SwiftUI
+
+extension TouchInterpreter.Mode {
+    var title: String {
+        switch self {
+        case .scroll: "直接タップ・スクロール"
+        case .drag: "直接タップ・ドラッグ"
+        case .trackpad: "トラックパッド"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .scroll: "hand.tap"
+        case .drag: "hand.draw"
+        case .trackpad: "cursorarrow"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .scroll: "タップでクリック、1 本指でスクロール"
+        case .drag: "1 本指でドラッグ、2 本指でスクロール"
+        case .trackpad: "1 本指でポインタ移動、タップでクリック"
+        }
+    }
+}
 
 /// iPad での操作と、それに対応する接続先での動作の一覧。「…」から開く。
 struct GestureGuideView: View {
@@ -11,12 +38,23 @@ struct GestureGuideView: View {
         var id: String { gesture }
     }
 
-    private var sections: [(title: String, items: [Item])] { isWindows ? Self.windowsSections : Self.macSections }
+    private var sections: [(title: String, items: [Item])] {
+        [("指の操作（「…」で変更）", [
+            Item(gesture: "指・矢印のボタン", action: "直接タップとトラックパッドを切り替え。長押しで操作方法を選択"),
+            Item(gesture: "直接タップ・スクロール", action: "触れた位置をクリック。1 本指でスクロール"),
+            Item(gesture: "直接タップ・ドラッグ", action: "触れた位置をクリック。1 本指でそのままドラッグ"),
+            Item(gesture: "トラックパッド", action: "指を滑らせてポインタを移動。どこをタップしてもポインタの位置をクリック"),
+        ]), ("文字入力", [
+            Item(gesture: "キーボードの上のバー", action: "左右にスワイプして矢印・英数・かなを表示。⇥ は Tab。右端のボタンで閉じる"),
+            Item(gesture: "編集", action: "コピー・ペースト・検索・やり直しなどを接続先で実行"),
+            Item(gesture: "編集 → 端末で入力", action: "日本語や絵文字を端末で入力し、「挿入」でまとめて送る。キャンセルすると送らない"),
+        ])] + (isWindows ? Self.windowsSections : Self.macSections)
+    }
 
     private static let macSections: [(title: String, items: [Item])] = [
         ("指", [
-            Item(gesture: "1 本指でタップ", action: "クリック (続けてタップするとダブルクリック)"),
-            Item(gesture: "1 本指でスワイプ・2 本指で動かす", action: "スクロール (指を離すと止まる)"),
+            Item(gesture: "2 回続けてタップ", action: "ダブルクリック"),
+            Item(gesture: "2 本指で動かす", action: "スクロール (指を離すと止まる)"),
             Item(gesture: "長押ししてから動かす", action: "ドラッグ"),
             Item(gesture: "長押しして離す・2 本指で短くタップ", action: "右クリック"),
             Item(gesture: "2 本指で広げる・縮める", action: "iPad の上で拡大・縮小 (5 倍まで。縮めきると等倍)"),
@@ -55,8 +93,8 @@ struct GestureGuideView: View {
 
     private static let windowsSections: [(title: String, items: [Item])] = [
         ("指", [
-            Item(gesture: "1 本指でタップ", action: "クリック (続けてタップするとダブルクリック)"),
-            Item(gesture: "1 本指でスワイプ・2 本指で動かす", action: "スクロール (指を離すと止まる)"),
+            Item(gesture: "2 回続けてタップ", action: "ダブルクリック"),
+            Item(gesture: "2 本指で動かす", action: "スクロール (指を離すと止まる)"),
             Item(gesture: "長押ししてから動かす", action: "ドラッグ"),
             Item(gesture: "長押しして離す・2 本指で短くタップ", action: "右クリック"),
             Item(gesture: "2 本指で広げる・縮める", action: "iPad の上で拡大・縮小 (5 倍まで。縮めきると等倍)"),

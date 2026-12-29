@@ -13,6 +13,7 @@ nonisolated final class HostServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.void2610.padbridge.host.server")
     // 文字入力の AX 呼び出しは相手アプリの応答待ちでブロックしうるので、通信とは別のシリアルキューで順に処理する
     private let inputQueue = DispatchQueue(label: "dev.void2610.padbridge.host.input")
+    private let focusQueue = DispatchQueue(label: "dev.void2610.padbridge.host.focus", qos: .userInitiated)
     private let hostName: String
     private let onClientChange: @Sendable (String?) -> Void
     private let onListenerChange: @Sendable (String) -> Void
@@ -46,6 +47,13 @@ nonisolated final class HostServer: @unchecked Sendable {
     private var streamedDisplay: DisplayLayout?
     // 表示可能なディスプレイと、iPad に表示中のディスプレイ。名前はメインスレッドでしか取得できないので、そこで取得した一覧を保持しておく
     private var selection = DisplaySelection()
+    // 仮想画面の選択は接続中だけ有効。物理ディスプレイの選択を上書きしない。
+    @MainActor private var workspace: MacWorkspace?
+    private var phoneID: CGDirectDisplayID?
+    private var observingTextFocus = false
+    private var focusCheck = 0
+    private var approvalChannel: MessageChannel?
+    private var approvingTransfer: Bool { approvalChannel != nil }
     // ディスプレイごとの、メニューバーと Dock を除いた範囲。最前面のウィンドウの移動先の決定に使う
     private var usableAreas: [UInt32: CGRect] = [:]
     private static let preferredDisplayKey = "preferredDisplayUUID"
@@ -188,6 +196,12 @@ nonisolated final class HostServer: @unchecked Sendable {
         isScreenLocked = isLocked
         Self.logger.notice("Mac のディスプレイ: \(isLocked ? "ロックされた" : "ロックが解除された", privacy: .public)")
         control?.send(.control(.macScreenLocked(isLocked)))
+        if isLocked {
+            focusCheck &+= 1
+            observingTextFocus = false
+            phoneID = nil
+            DispatchQueue.main.async { self.workspace?.reset() }
+        }
         // ロック中に停止したキャプチャは、解除しても自動では復帰しないので作り直す
         if !isLocked, let video, streamer != nil {
             startStreamer(on: video)
@@ -286,6 +300,7 @@ nonisolated final class HostServer: @unchecked Sendable {
             checkTypelessMicrophone()
         }
         if !isRecording {
+            listeningRequest = nil
             microphone?.endListening()
             // 別のマイクでの音声入力の通知は、その音声入力の間だけ表示する。Typeless で選択されたマイクを変えないときに、表示が出続けないように
             if typelessUsesOtherMicrophone {
@@ -472,7 +487,24 @@ nonisolated final class HostServer: @unchecked Sendable {
         if video == nil {
             restartIdleTimer()
         }
+        // Mac の確認画面をリモートから承認できないよう、転送と映像の制御以外を止める。
+        if approvingTransfer, !message.allowedDuringTransferApproval { return }
         switch message {
+        case let .phoneDisplay(size):
+            guard !isScreenLocked else { return }
+            activationCount += 1
+            DispatchQueue.main.async { self.workspace?.configure(size) }
+        case let .phoneDock(command):
+            guard !isScreenLocked, phoneID != nil else { return }
+            DispatchQueue.main.async { self.workspace?.receiveDock(command) }
+        case let .transfer(transfer):
+            guard !isScreenLocked else { return }
+            DispatchQueue.main.async { self.workspace?.transfer.receive(transfer) }
+        case let .observeTextFocus(enabled):
+            focusCheck &+= 1
+            observingTextFocus = enabled && !isScreenLocked
+        case .editableFocus, .phoneDisplayResult, .phoneFullScreen:
+            break
         case .requestKeyFrame:
             streamer?.requestKeyFrame()
         case let .videoRegion(region):
@@ -523,11 +555,13 @@ nonisolated final class HostServer: @unchecked Sendable {
             Self.logger.notice("Mac のサウンドを iPad で再生する: \(isEnabled ? "開始" : "停止", privacy: .public)")
             setMacAudio(isEnabled, on: channel)
         case let .selectDisplay(id):
+            guard phoneID == nil else { return }
             selectDisplay(id)
         case let .moveFrontWindow(id):
+            guard phoneID == nil else { return }
             moveFrontWindow(to: id)
         case .showDock:
-            showDock()
+            if phoneID == nil { showDock() }
         case .releaseHeldInput:
             inputQueue.async { [injector] in injector.releaseHeldInput() }
         case let .desktopSwipe(direction):
@@ -536,6 +570,10 @@ nonisolated final class HostServer: @unchecked Sendable {
         case .mouseMove, .mouseButton, .scroll:
             Self.logger.debug("操作を受信: \(String(describing: message), privacy: .public)")
             inputQueue.async { [injector] in injector.handle(message) }
+            if case let .mouseButton(button, down, _) = message, observingTextFocus, !isScreenLocked {
+                focusCheck &+= 1
+                if button == .left, !down { checkFocusAfterClick(on: channel) }
+            }
         case .key:
             // 押したキーは記録に残さない (パスワードも入力するため)
             inputQueue.async { [injector] in injector.handle(message) }
@@ -606,10 +644,95 @@ nonisolated final class HostServer: @unchecked Sendable {
             } else {
                 Self.logger.notice("Typeless が音声入力を開始しなかった")
                 voiceInputRequests.settle(requestCount)
+                listeningRequest = nil
                 control?.send(.control(.voiceInputState(isActive: false)))
                 microphone?.endListening()
             }
         }
+    }
+
+    private func startWorkspace(on channel: MessageChannel) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.workspace = MacWorkspace(
+                send: { [weak self] message in
+                    guard let self else { return }
+                    queue.async {
+                        guard self.control === channel, !self.isScreenLocked else { return }
+                        channel.send(.control(message))
+                    }
+                },
+                select: { [weak self] id in
+                    guard let self else { return }
+                    let snapshot = DisplayCatalog.current()
+                    queue.async {
+                        guard self.control === channel, !self.isScreenLocked || id == nil else { return }
+                        self.activationCount += 1
+                        self.phoneID = id
+                        self.videoRegion = .full
+                        self.displaysChanged(snapshot)
+                    }
+                },
+                approval: { [weak self] ready in
+                    guard let self else { return }
+                    queue.async {
+                        guard let ready else {
+                            // 切り替え時は前の端末の確認画面が閉じるまで、次の端末の操作も保留する。
+                            if self.approvalChannel === channel { self.approvalChannel = nil }
+                            return
+                        }
+                        guard self.control === channel, !self.isScreenLocked, self.listeningRequest == nil,
+                              !self.approvingTransfer else {
+                            DispatchQueue.main.async { ready(false) }
+                            return
+                        }
+                        self.approvalChannel = channel
+                        // 遅い AX 応答や Typeless 起動を待つ間も UI と通信を止めない。
+                        self.inputQueue.async {
+                            self.injector.releaseHeldInput()
+                            self.queue.async {
+                                guard self.control === channel, self.approvalChannel === channel, !self.isScreenLocked else { return }
+                                DispatchQueue.main.async { ready(true) }
+                            }
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private func checkFocusAfterClick(on channel: MessageChannel) {
+        let sequence = focusCheck
+        // クリックを注入し終わってから計測する。AX の応答待ちで次の入力を止めない。
+        inputQueue.async {
+            let location = self.injector.location
+            self.queue.async {
+                self.checkFocus(on: channel, location: location, sequence: sequence, delays: [0.10, 0.15, 0.25, 0.4])
+            }
+        }
+    }
+
+    private func checkFocus(on channel: MessageChannel, location: CGPoint, sequence: Int, delays: ArraySlice<TimeInterval>) {
+        // Web 画面やアプリ切替ではクリック直後にフォーカスが確定しない。成功したら一度だけ通知する。
+        guard let delay = delays.first else { return }
+        queue.asyncAfter(deadline: .now() + delay) {
+            guard self.shouldCheckFocus(on: channel, sequence: sequence) else { return }
+            self.focusQueue.async {
+                let editable = TextFocus.isEditable(at: location)
+                self.queue.async {
+                    guard self.shouldCheckFocus(on: channel, sequence: sequence) else { return }
+                    if !editable, delays.count > 1 {
+                        self.checkFocus(on: channel, location: location, sequence: sequence, delays: delays.dropFirst())
+                    } else {
+                        channel.send(.control(.editableFocus(editable)))
+                    }
+                }
+            }
+        }
+    }
+
+    private func shouldCheckFocus(on channel: MessageChannel, sequence: Int) -> Bool {
+        control === channel && observingTextFocus && focusCheck == sequence && !isScreenLocked && !approvingTransfer
     }
 
     private func beginSession(on channel: MessageChannel, deviceName: String, takingOver: Bool = false) {
@@ -633,6 +756,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         }
         control = channel
         controlDeviceName = deviceName
+        startWorkspace(on: channel)
         isUsingPadMicrophone = false
         listeningRequest = nil
         videoFrameRate = PreferredFrameRate.normal
@@ -685,6 +809,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         guard status.canCaptureScreen else { return }
         // スリープ中のディスプレイはキャプチャできないことがあるので、開始前に復帰させる。開始できずに接続の張り直しが続くときは、iPad が張り直す間隔を延ばしていく
         keepDisplayAwake(true)
+        DispatchQueue.main.async { self.workspace?.setStreaming(true) }
         startStreamer(on: channel)
         startStatsTimer()
     }
@@ -705,9 +830,10 @@ nonisolated final class HostServer: @unchecked Sendable {
         )
         self.streamer = streamer
         streamedDisplay = DisplayLayout(of: displayID)
+        let isPhoneDisplay = phoneID == displayID
         Task {
             do {
-                try await streamer.start()
+                try await streamer.start(waitForRegistration: isPhoneDisplay)
                 self.queue.async {
                     if self.streamer === streamer { self.missingDisplayRetries = 0 }
                 }
@@ -717,7 +843,14 @@ nonisolated final class HostServer: @unchecked Sendable {
                 self.queue.async {
                     guard self.streamer === streamer else { return }
                     // ScreenCaptureKit の一覧にないディスプレイ (CoreGraphics からは見えていてもキャプチャできないもの) で黒画面のまま繰り返さないよう、メインディスプレイを表示する
-                    if isDisplayMissing, let video = self.video, self.selection.fallBackToMain() {
+                    if self.phoneID == displayID, let video = self.video {
+                        self.phoneID = nil
+                        DispatchQueue.main.async { self.workspace?.failDisplay() }
+                        _ = self.selection.fallBackToMain()
+                        self.applyShownDisplay()
+                        self.sendDisplays()
+                        self.startStreamer(on: video)
+                    } else if isDisplayMissing, let video = self.video, self.selection.fallBackToMain() {
                         self.applyShownDisplay()
                         self.sendDisplays()
                         self.startStreamer(on: video)
@@ -795,7 +928,12 @@ nonisolated final class HostServer: @unchecked Sendable {
     /// キャプチャは開始時のディスプレイサイズのまま続き、タッチ位置とずれるので、表示するディスプレイやその解像度・配置が変わったら作り直す。
     private func displaysChanged(_ snapshot: DisplayCatalog.Snapshot) {
         usableAreas = snapshot.usableAreas
-        let update = selection.update(snapshot.displays, preferred: preferredDisplayID())
+        if let phoneID, !snapshot.displays.contains(where: { $0.id == phoneID }) {
+            // 回転中は一瞬一覧から消える。別の画面に入力が届くのを防ぎ、状態が確定するのを待つ。
+            DispatchQueue.main.async { self.workspace?.verifyDisplay(phoneID) }
+            return
+        }
+        let update = selection.update(snapshot.displays, preferred: phoneID ?? preferredDisplayID())
         if update.isShownChanged {
             applyShownDisplay()
         }
@@ -852,6 +990,10 @@ nonisolated final class HostServer: @unchecked Sendable {
     private func applicationActivated(_ pid: pid_t) {
         activationCount += 1
         let count = activationCount
+        if phoneID != nil {
+            DispatchQueue.main.async { self.workspace?.scheduleFit() }
+            return
+        }
         guard video != nil, selection.hasMultipleDisplays, pid != ProcessInfo.processInfo.processIdentifier else { return }
         // 最前面に出てからウィンドウが前面に来るまで少しかかる。アクセシビリティの問い合わせは相手の応答を待つので、サーバーのキューの外で行う
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -872,6 +1014,7 @@ nonisolated final class HostServer: @unchecked Sendable {
 
     /// ディスプレイを記憶して表示する。取り外したあとで再接続しても、そのディスプレイを表示する。
     private func switchDisplay(to id: CGDirectDisplayID, reason: String, movesPointer: Bool) {
+        guard phoneID == nil else { return }
         let result = selection.switchTo(id)
         guard result != .missing, let display = selection.displays.first(where: { $0.id == id }) else {
             sendDisplays()
@@ -917,6 +1060,7 @@ nonisolated final class HostServer: @unchecked Sendable {
     }
 
     private func stopVideo() {
+        DispatchQueue.main.async { self.workspace?.setStreaming(false) }
         statsTimer?.cancel()
         statsTimer = nil
         onVideoStatsChange(nil)
@@ -934,6 +1078,21 @@ nonisolated final class HostServer: @unchecked Sendable {
         Self.logger.notice("切断")
         control.cancel()
         self.control = nil
+        activationCount += 1
+        // 端末を切り替えた直後に、前の接続専用の画面や入力先を引き継がない。
+        if let phoneID {
+            self.phoneID = nil
+            usableAreas[phoneID] = nil
+            _ = selection.update(selection.displays.filter { $0.id != phoneID }, preferred: preferredDisplayID())
+            applyShownDisplay()
+        }
+        observingTextFocus = false
+        focusCheck &+= 1
+        DispatchQueue.main.async {
+            self.workspace?.reset()
+            self.workspace = nil
+            self.refreshDisplays()
+        }
         controlDeviceName = nil
         // 押し直しやヘルパーアプリの応答を待っているリクエストが、切断後に Typeless を開始しないようにする
         voiceInputRequests.cancelAll()
@@ -1013,7 +1172,8 @@ nonisolated final class HostServer: @unchecked Sendable {
             canRelayMicrophone: !(microphone?.isKnownUnauthorized ?? false),
             typelessCannotReadPadMicrophone: typelessCannotReadPadMicrophone,
             typelessUsesOtherMicrophone: typelessUsesOtherMicrophone,
-            acceptsOpusMicrophone: OpusDecoder.padMicrophone() != nil
+            acceptsOpusMicrophone: OpusDecoder.padMicrophone() != nil,
+            supportsWorkspace: true
         )
     }
 }

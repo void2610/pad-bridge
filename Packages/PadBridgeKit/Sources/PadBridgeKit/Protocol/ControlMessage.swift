@@ -69,6 +69,8 @@ public struct HostStatus: Codable, Sendable, Equatable {
     /// Host の OS。古い Mac の Host からは届かないので nil のときは Mac として扱う。
     /// この項目を知らない古い iPad アプリは読み飛ばす。
     public var platform: HostPlatform?
+    /// 対応する Mac だけが true を送る。古い Host と Windows には追加メッセージを送らない。
+    public var supportsWorkspace: Bool?
 
     public var isWindows: Bool {
         platform == .windows
@@ -81,7 +83,8 @@ public struct HostStatus: Codable, Sendable, Equatable {
         typelessCannotReadPadMicrophone: Bool = false,
         typelessUsesOtherMicrophone: Bool = false,
         acceptsOpusMicrophone: Bool? = nil,
-        platform: HostPlatform? = nil
+        platform: HostPlatform? = nil,
+        supportsWorkspace: Bool? = nil
     ) {
         self.canCaptureScreen = canCaptureScreen
         self.canControlInput = canControlInput
@@ -90,6 +93,7 @@ public struct HostStatus: Codable, Sendable, Equatable {
         self.typelessUsesOtherMicrophone = typelessUsesOtherMicrophone
         self.acceptsOpusMicrophone = acceptsOpusMicrophone
         self.platform = platform
+        self.supportsWorkspace = supportsWorkspace
     }
 }
 
@@ -145,6 +149,14 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     /// iPad から Mac へ。Dock を表示してキーボードで選べるようにする (ディスプレイの下端から上へスワイプしたとき)。
     /// Dock は 1 台のディスプレイにしかないので、表示していないディスプレイにあれば Mac はそのディスプレイを表示してから出す。
     case showDock
+    /// nil はミラーリングに戻す。応答に要求サイズを含め、回転前の結果を無視できるようにする。
+    case phoneDisplay(PhoneCanvas?)
+    case phoneDisplayResult(PhoneCanvas, available: Bool)
+    case phoneFullScreen(Bool)
+    case phoneDock(PhoneDockMessage)
+    case observeTextFocus(Bool)
+    case editableFocus(Bool)
+    case transfer(TransferMessage)
     /// iPad から Mac へ。iPad がバックグラウンドに移るので、押したままのキーとボタンを離す。iPadOS に奪われて解放通知が届かなかったキーを Mac に残さない。
     case releaseHeldInput
     /// Mac から iPad へ。Mac の文字入力が英数とかなのどちらか。接続時と変化時に通知する。

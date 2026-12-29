@@ -6,6 +6,7 @@ import UIKit
 struct DirectTypingField: UIViewRepresentable {
     let session: HostSession
     @Binding var isActive: Bool
+    @Binding var isComposing: Bool
 
     func makeUIView(context _: Context) -> DirectTypingUIView {
         let view = DirectTypingUIView()
@@ -14,6 +15,13 @@ struct DirectTypingField: UIViewRepresentable {
         view.onPaste = { [weak session] text in session?.send(.insertText(text)) }
         view.send = { [weak session] message in session?.sendHardwareKey(message) }
         let bar = KeyAccessoryBar(session: session)
+        bar.dismissKeyboard = { [weak view] in _ = view?.resignFirstResponder() }
+        bar.composeText = { [weak view] in
+            view?.requested = false
+            _ = view?.resignFirstResponder()
+            isActive = false
+            isComposing = true
+        }
         bar.pasteTarget = view
         view.accessoryBar = bar
         return view
@@ -24,8 +32,10 @@ struct DirectTypingField: UIViewRepresentable {
         view.onResign = { isActive = false }
         // 値はここで読む。後で実行される処理の中でだけ読むと SwiftUI が依存を記録せず、切り替えてもこの更新が呼ばれなくなる
         let shouldBeActive = isActive
+        view.requested = shouldBeActive
         // SwiftUI の更新中にキーボードを表示・非表示にすると、キーボード分の余白が戻らないので、更新の完了後に行う
         DispatchQueue.main.async {
+            guard view.requested == shouldBeActive else { return }
             if shouldBeActive, !view.isFirstResponder {
                 _ = view.becomeFirstResponder()
             } else if !shouldBeActive, view.isFirstResponder {
@@ -40,6 +50,9 @@ struct DirectTypingField: UIViewRepresentable {
 final class DirectTypingUIView: UIView, UITextInput {
     /// 直接入力中か。画面のタップでキーボードが閉じないよう、画面側が参照する。
     static var isTyping = false
+    // シートを閉じると UIKit が以前の入力先を復元しようとする。
+    // すでに閉じた直接入力欄が最前面に戻ってキーボードだけ再表示されるのを防ぐ。
+    var requested = false
     /// 直接入力の終了通知。画面側がハードウェアキーボードのファーストレスポンダに戻す。
     static let didEndTyping = Notification.Name("DirectTypingUIView.didEndTyping")
 
@@ -75,7 +88,7 @@ final class DirectTypingUIView: UIView, UITextInput {
     }
 
     override var canBecomeFirstResponder: Bool {
-        true
+        requested
     }
 
     private lazy var shortcutCommands = HardwareKeys.priorityCommands(action: #selector(forwardShortcut(_:)))
@@ -95,6 +108,7 @@ final class DirectTypingUIView: UIView, UITextInput {
     }
 
     override func becomeFirstResponder() -> Bool {
+        guard requested else { return false }
         // キーボード上部のバーの取り消し・やり直し・ペーストは使わない。手元のドキュメントはダミーで、そのペーストは iOS がペーストの許可を確認する
         inputAssistantItem.leadingBarButtonGroups = []
         inputAssistantItem.trailingBarButtonGroups = []
@@ -138,6 +152,7 @@ final class DirectTypingUIView: UIView, UITextInput {
     override func resignFirstResponder() -> Bool {
         let didResign = super.resignFirstResponder()
         if didResign {
+            requested = false
             Self.isTyping = false
             let onResign = onResign
             DispatchQueue.main.async {
@@ -212,7 +227,7 @@ extension DirectTypingUIView {
         guard !markedText.isEmpty else { return }
         let text = markedText
         markedText = ""
-        onText?(text)
+        if !isCovered { onText?(text) }
     }
 
     func text(in range: UITextRange) -> String? {
