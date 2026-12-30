@@ -673,11 +673,15 @@ final class RemoteInputTests: XCTestCase {
 
     // 新規シミュレーターでキーボードを遮る QuickPath 初回案内だけを閉じる。
     private func dismissQuickPathIfNeeded() {
-        if app.buttons["Continue"].exists,
-           app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "sliding your finger")).firstMatch.exists {
-            app.buttons["Continue"].tap()
-            XCTAssertTrue(app.buttons["Continue"].waitForNonExistence(timeout: 4))
+        let button = app.buttons["Continue"]
+        guard button.exists,
+              app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "sliding your finger")).firstMatch.exists
+        else { return }
+        // キーボードの切り替え中は、案内が一瞬だけ現れて位置が決まる前に消えることもある。
+        if button.wait(for: \.isHittable, toEqual: true, timeout: 2) {
+            button.tap()
         }
+        XCTAssertTrue(button.waitForNonExistence(timeout: 4))
     }
 
     @discardableResult private func photo(_ name: String) -> UIImage {
