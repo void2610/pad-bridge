@@ -193,11 +193,17 @@ struct SessionView: View {
                 .padding()
                 .animation(.easeInOut(duration: 0.2), value: session.notices)
                 .allowsHitTesting(false)
-                if session.isRecoveringVideo, session.hostStatus?.canCaptureScreen == true {
-                    ProgressView("映像を再取得中…")
-                        .padding()
-                        .background(.regularMaterial, in: .rect(cornerRadius: 16))
-                        .allowsHitTesting(false)
+                if session.isRecoveringVideo || session.isWaitingForCursorDisplay, session.hostStatus?.canCaptureScreen == true {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(BridgeStyle.highlight)
+                        Text(session.isRecoveringVideo ? "映像を再取得中…" : "操作する画面を確認中…")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.white)
+                    }
+                    .padding()
+                    .background(BridgeStyle.chrome.opacity(0.96), in: .rect(cornerRadius: 16))
+                    .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.18)) }
+                    .allowsHitTesting(false)
                 }
             }
         }

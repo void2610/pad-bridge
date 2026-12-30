@@ -32,6 +32,7 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     private var holdFrames = false
     private var holdNextStream = false
     private var skipWelcome = false
+    private var delayDisplays = false
     private let windows: Bool
     private let tracksCursor: Bool
     private let numbersClicks: Bool
@@ -113,9 +114,10 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     func delayNextFocus() { queue.sync { delayFocus = true } }
     func queueOldReply(_ reply: ControlMessage) { queue.sync { delayedFocusReply = reply } }
     func ignoreCanvases(_ count: Int) { queue.sync { ignoredCanvases = count } }
-    func disconnectControl(skipNextWelcome: Bool = false) {
+    func disconnectControl(skipNextWelcome: Bool = false, delayNextDisplays: Bool = false) {
         queue.sync {
             skipWelcome = skipNextWelcome
+            delayDisplays = delayNextDisplays
             control?.cancel()
             video?.cancel()
             control = nil
@@ -166,6 +168,11 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
                                     supportsTrackpad: tracksCursor ? true : nil,
                                     supportsFocusSequence: numbersClicks ? true : nil)
             channel.send(.control(.welcome(hostName: "Test", status: status)))
+            if delayDisplays {
+                delayDisplays = false
+                frame = "mirror"
+                return
+            }
             show(nil)
         case .hello(.video, _, _, _):
             video = channel

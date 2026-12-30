@@ -119,8 +119,14 @@ final class HostSession {
     private var viewport = CGSize.zero
     private(set) var requestedCanvas: PhoneCanvas?
     private var canvasTask: Task<Void, Never>?
+    // 接続先のカーソルを使う場合、映像用の接続が画面一覧の通知を追い越すことがある。
+    // 表示先が決まる前に端末の仮のカーソル位置へクリックを送らない。
+    var isWaitingForCursorDisplay: Bool {
+        isVideoShown && usesHostCursor && shownDisplayID == nil
+    }
+
     var acceptsScreenTouches: Bool {
-        isInteractionActive && isVideoShown && !isMacScreenLocked &&
+        isInteractionActive && isVideoShown && !isMacScreenLocked && !isWaitingForCursorDisplay &&
             (!supportsWorkspace || !phoneMode || (phoneReady && canvasTask == nil))
     }
 

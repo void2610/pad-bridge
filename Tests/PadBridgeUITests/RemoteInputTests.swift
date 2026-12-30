@@ -74,11 +74,50 @@ final class RemoteInputTests: XCTestCase {
         host.notify(.sessionIdleTimeout)
         XCTAssertFalse(waitUntil(timeout: 2) { host.controlConnections > 0 })
         app.activate()
-        XCTAssertTrue(waitUntil { host.videoConnections == 1 })
+        // 操作用の接続に届くカーソル通知の要求と、映像用の接続開始は順不同。
+        let observe = ControlMessage.trackpad(displayID: 1, event: .observe(true))
+        XCTAssertTrue(waitUntil { host.videoConnections == 1 && host.events.contains(observe) })
         XCTAssertEqual(host.controlConnections, 1)
-        XCTAssertTrue(host.events.contains(.trackpad(displayID: 1, event: .observe(true))))
         screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertEqual(host.events.filter { $0 == observe }.count, 1)
         XCTAssertEqual(host.cursorClicks, [host.cursorPosition])
+    }
+
+    func testTrackpadWaitsForDisplayWhenVideoArrivesFirst() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        mode.tap()
+        let old = ControlMessage.trackpad(displayID: 1, event: .observe(true))
+        XCTAssertTrue(waitUntil { host.events.contains(old) })
+        host.clear()
+        host.disconnectControl(delayNextDisplays: true)
+        XCTAssertTrue(waitUntil { host.videoConnections == 1 })
+        XCTAssertTrue(mode.waitForExistence(timeout: 4))
+        XCTAssertEqual(mode.value as? String, "トラックパッド")
+        let checking = app.staticTexts["操作する画面を確認中…"]
+        XCTAssertTrue(checking.waitForExistence(timeout: 4))
+        _ = try field(in: photo("video-before-display"))
+        // 表示先がまだ分からない間、端末側の座標で移動やクリックを代行しない。
+        let point = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5))
+        point.tap()
+        let early = host.events.filter {
+            switch $0 {
+            case .mouseMove, .mouseButton, .trackpad: true
+            default: false
+            }
+        }
+        XCTAssertEqual(early, [])
+        let display = RemoteDisplay(id: 3, name: "After reconnect", placement: .main)
+        host.notify(.displays([display], shownID: display.id))
+        let observe = ControlMessage.trackpad(displayID: display.id, event: .observe(true))
+        XCTAssertTrue(waitUntil { host.events.contains(observe) })
+        XCTAssertTrue(checking.waitForNonExistence(timeout: 4))
+        point.tap()
+        XCTAssertEqual(host.cursorClicks, [host.cursorPosition])
+        XCTAssertEqual(host.events.filter { $0 == observe }.count, 1)
+        XCTAssertFalse(host.events.contains(old))
+        XCTAssertFalse(host.events.contains { if case .mouseButton = $0 { return true }; return false })
     }
 
     func testShortAndLongAppSwitchesKeepOneControlConnection() throws {
