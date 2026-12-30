@@ -24,6 +24,7 @@ struct FloatingControls: View {
     @Binding var isTyping: Bool
     @Binding var collapsed: Bool
     let present: (SessionSheet) -> Void
+    let showsVoiceControl: Bool
     var docked = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("floatingControlsCorner") private var cornerName = Corner.bottomTrailing.rawValue
@@ -67,7 +68,7 @@ struct FloatingControls: View {
             .accessibilityIdentifier(collapsed ? "expand-controls" : "collapse-controls")
             if !collapsed {
                 controls(width: proxy.size.width)
-            } else if session.isVoiceInputActive {
+            } else if showsVoiceControl, session.isVoiceInputActive {
                 // 操作バーを畳んでも、音声入力だけはその場で停止できる。
                 TypelessButton(session: session)
                     .frame(width: 44, height: 44)
@@ -212,7 +213,7 @@ struct FloatingControls: View {
     private func controls(width: CGFloat) -> some View {
         // Dock ではアプリ二つと検索の 132pt、区切りと外側の 19pt を先に確保する。
         let space = width - (docked ? 151 : 88) // 浮動時は開閉ボタンと内外の余白
-        let slots = Int(space / 44) + (session.isWindows ? 1 : 0)
+        let slots = Int(space / 44) + (showsVoiceControl ? 0 : 1)
         let showPanel = slots >= 5
         let showEnter = slots >= (docked ? 10 : 6)
         let showSwitcher = slots >= (docked ? 11 : 7)
@@ -222,7 +223,7 @@ struct FloatingControls: View {
                     session.tapKey(usage: HIDUsage.returnKey)
                 }
             }
-            if !session.isWindows {
+            if showsVoiceControl {
                 TypelessButton(session: session)
                     .frame(width: 44, height: 44)
             }

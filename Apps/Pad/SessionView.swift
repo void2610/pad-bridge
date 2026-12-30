@@ -16,7 +16,12 @@ struct SessionView: View {
     // ロックや専用画面への切り替えでバー自体が一旦消えても、同じ接続では折り畳みを維持する。
     @State private var collapsed = false
     @AppStorage("showPinnedActions") private var showsPinned = false
+    @AppStorage("showMicrophoneControl") private var showMicrophone = true
     @Environment(\.scenePhase) private var scenePhase
+
+    private var showsVoiceControl: Bool {
+        !session.isWindows && (showMicrophone || session.isVoiceInputActive)
+    }
 
     // SE と iPad では、ステータスバーを隠した後も最初の回転まで上の余白だけが残る。
     // 切り欠きのある iPhone とウィンドウ表示の iPad では安全領域をそのまま使う。
@@ -47,7 +52,7 @@ struct SessionView: View {
                     if session.showsDock {
                         if session.phoneReady {
                             FloatingControls(model: model, session: session, isTyping: $isTyping, collapsed: $collapsed,
-                                             present: present, docked: true)
+                                             present: present, showsVoiceControl: showsVoiceControl, docked: true)
                                 .frame(height: BridgeStyle.dockHeight)
                         } else {
                             // 画面生成中にはアプリ一覧を要求しない。高さは Dock と同じに保つ。
@@ -75,7 +80,8 @@ struct SessionView: View {
             .ignoresSafeArea((session.phoneMode && session.supportsWorkspace) || showsPinned ? .keyboard : .all)
             statusOverlay
             if session.phase == .connected, !session.isMacScreenLocked, !session.showsDock || !session.phoneReady {
-                FloatingControls(model: model, session: session, isTyping: $isTyping, collapsed: $collapsed, present: present)
+                FloatingControls(model: model, session: session, isTyping: $isTyping, collapsed: $collapsed,
+                                 present: present, showsVoiceControl: showsVoiceControl)
                     .padding(.bottom, isTyping ? 0 : (session.showsDock ? BridgeStyle.dockHeight : 0) + (showsPinned ? 48 : 0))
             }
             DirectTypingField(session: session, isActive: $isTyping, present: present)
@@ -187,7 +193,8 @@ struct SessionView: View {
                 .environment(\.colorScheme, .dark)
             } else {
                 VStack {
-                    ForEach([permissionNotice, relayNotice, session.isWindows ? nil : session.microphoneNotice].compactMap(\.self), id: \.self) { notice in
+                    let voiceWarnings = showsVoiceControl ? [relayNotice, session.microphoneNotice] : []
+                    ForEach(([permissionNotice] + voiceWarnings).compactMap(\.self), id: \.self) { notice in
                         banner(notice, symbol: "exclamationmark.triangle.fill", warning: true)
                     }
                     ForEach(session.notices) { notice in

@@ -1042,6 +1042,48 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertTrue(mode.isHittable)
     }
 
+    func testHidingMicrophoneExpandsDockAndKeepsVoiceStop() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        enterPhoneMode()
+        let mic = app.buttons["Typeless"]
+        let apps = app.scrollViews["running-apps"]
+        func setMicrophone(_ visible: Bool) {
+            openPanel()
+            app.segmentedControls.buttons["設定"].tap()
+            reveal(app.switches["show-microphone"].firstMatch)
+            setSwitch("show-microphone", on: visible)
+            tap("panel-done")
+            XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 4))
+        }
+        if !mic.exists { setMicrophone(true) }
+        XCTAssertTrue(mic.isHittable)
+        let initialWidth = apps.frame.width
+        host.clear()
+        setMicrophone(false)
+        XCTAssertFalse(mic.exists)
+        XCTAssertGreaterThanOrEqual(apps.frame.width, initialWidth + 43)
+        let third = app.buttons["Notes"]
+        XCTAssertTrue(third.isHittable)
+        XCTAssertTrue(apps.frame.insetBy(dx: -1, dy: -1).contains(third.frame))
+        photo("wide-dock")
+        third.tap()
+        XCTAssertTrue(third.wait(for: \.isSelected, toEqual: true, timeout: 4))
+        host.notify(.voiceInputState(isActive: true))
+        XCTAssertTrue(mic.waitForExistence(timeout: 4))
+        XCTAssertTrue(mic.isHittable)
+        host.notify(.voiceInputState(isActive: false))
+        XCTAssertTrue(mic.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(third.isHittable)
+        setMicrophone(true)
+        XCTAssertTrue(mic.isHittable)
+        XCTAssertEqual(apps.frame.width, initialWidth, accuracy: 1)
+        XCTAssertTrue(third.isHittable)
+        XCTAssertFalse(host.events.contains { if case .voiceInput = $0 { return true }; return false })
+        XCTAssertTrue(host.canvases.isEmpty)
+    }
+
     func testMoveCollapsedBarWithoutDraggingOnMac() throws {
         let host = try LoopbackHost()
         defer { app.terminate(); host.stop() }

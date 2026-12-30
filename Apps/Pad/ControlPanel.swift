@@ -22,6 +22,7 @@ struct ControlPanel: View {
     @AppStorage("autoConnect") private var autoConnect = true
     @AppStorage("startInPhoneMode") private var startInPhoneMode = false
     @AppStorage("showModeHint") private var showHint = true
+    @AppStorage("showMicrophoneControl") private var showMicrophone = true
 
     private enum SectionID: String, CaseIterable {
         case actions = "操作"
@@ -204,6 +205,16 @@ struct ControlPanel: View {
     }
 
     @ViewBuilder private var displaySettings: some View {
+        if session?.isWindows != true {
+            Section {
+                Toggle("マイクを表示", isOn: $showMicrophone)
+                    .accessibilityIdentifier("show-microphone")
+            } header: {
+                Text("操作バー")
+            } footer: {
+                Text("Typeless を使わないときは、マイクを隠すと Dock にアプリを多く表示できます。音声入力中は停止ボタンが表示されます。")
+            }
+        }
         Section {
             if let session, session.supportsWorkspace && session.phoneMode {
                 Toggle("作業領域を広げる", isOn: Binding(get: { session.moreSpace }, set: { session.setMoreSpace($0) }))
