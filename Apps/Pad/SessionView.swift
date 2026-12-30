@@ -11,6 +11,16 @@ struct SessionView: View {
     @AppStorage("showPinnedActions") private var showsPinned = false
     @Environment(\.scenePhase) private var scenePhase
 
+    // SE と iPad では、ステータスバーを隠した後も最初の回転まで上の余白だけが残る。
+    // 切り欠きのある iPhone とウィンドウ表示の iPad では安全領域をそのまま使う。
+    private var canIgnoreStatusBarInset: Bool {
+        let scenes = UIApplication.shared.connectedScenes
+        guard let scene = scenes.first(where: { $0.session.role == .windowApplication }) as? UIWindowScene,
+              let window = scene.keyWindow, window.bounds.size == scene.screen.bounds.size,
+              scene.statusBarManager?.isStatusBarHidden == true else { return false }
+        return UIDevice.current.userInterfaceIdiom == .pad || window.safeAreaInsets.bottom == 0
+    }
+
     var body: some View {
         ZStack {
             Color.black
@@ -44,6 +54,7 @@ struct SessionView: View {
                         }
                     }
                 }
+                .ignoresSafeArea(.container, edges: top > 0 && canIgnoreStatusBarInset ? .top : [])
                 // 上端の余白に 44pt のボタンが左右とも収まる端末だけ。横画面では Dock に戻す。
                 if hasSpace, session.showsDock, session.phoneReady {
                     HStack {
