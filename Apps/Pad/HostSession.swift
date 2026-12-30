@@ -420,6 +420,9 @@ final class HostSession {
 
     /// 画面のタッチによるクリックやドラッグに、バーの修飾キーを適用して送る。
     func sendPointer(_ messages: [ControlMessage]) {
+        // ロック・非アクティブ時の解放は releaseHeldInput に任せる。
+        // あとから UIKit のキャンセルが届いても、ボタンを二度離さない。
+        guard phase == .connected, isInteractionActive, !isMacScreenLocked else { return }
         // 手動キーボードでも、読み込み中のペーストを次のクリック先へ送らない。
         if messages.contains(where: {
             switch $0 {
@@ -958,6 +961,8 @@ final class HostSession {
             isMacScreenLocked = isLocked
             if isLocked {
                 commitAppSwitch()
+                // 修飾キーを押している途中のドラッグも、Mac 側でキーとボタンを一緒に離す。
+                send(.releaseHeldInput)
                 resetModifiers()
                 resetWorkspace()
             } else {
