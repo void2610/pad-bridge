@@ -24,7 +24,7 @@ struct RemoteScreenView: UIViewRepresentable {
 
     func updateUIView(_ view: RemoteScreenUIView, context _: Context) {
         view.videoSize = session.videoSize
-        view.isVideoShown = session.isVideoShown
+        view.isVideoShown = session.acceptsScreenTouches
         view.shownRegion = session.videoRegion
         view.displayID = session.shownDisplayID
         view.canvas = session.requestedCanvas

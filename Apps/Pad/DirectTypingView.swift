@@ -13,6 +13,7 @@ struct DirectTypingField: UIViewRepresentable {
         let view = DirectTypingUIView()
         view.onText = { [weak session] text in session?.typeText(text) }
         view.onDeleteBackward = { [weak session] in session?.tapKey(usage: HIDUsage.backspace) }
+        view.inputGeneration = { [weak session] in session?.activeInputGeneration }
         view.onPaste = { [weak session] text in session?.send(.insertText(text)) }
         view.send = { [weak session] message in session?.sendHardwareKey(message) }
         let bar = KeyAccessoryBar(session: session)
@@ -64,6 +65,7 @@ final class DirectTypingUIView: UIView, UITextInput {
 
     var onText: ((String) -> Void)?
     var onDeleteBackward: (() -> Void)?
+    var inputGeneration: (() -> UInt64?)?
     var onPaste: ((String) -> Void)?
     var onResign: (() -> Void)?
     var send: ((ControlMessage) -> Void)?
@@ -148,10 +150,15 @@ final class DirectTypingUIView: UIView, UITextInput {
     }
 
     override func paste(itemProviders: [NSItemProvider]) {
-        guard !isCovered, let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return }
+        guard !isCovered, let generation = inputGeneration?(),
+              let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return }
         _ = provider.loadObject(ofClass: NSString.self) { [weak self] object, _ in
             guard let text = object as? String, !text.isEmpty else { return }
-            DispatchQueue.main.async { self?.onPaste?(text) }
+            DispatchQueue.main.async {
+                guard let self, self.isFirstResponder, self.requested, !self.isCovered,
+                      self.inputGeneration?() == generation else { return }
+                self.onPaste?(text)
+            }
         }
     }
 
@@ -159,9 +166,11 @@ final class DirectTypingUIView: UIView, UITextInput {
         let didResign = super.resignFirstResponder()
         if didResign {
             requested = false
+            markedText = ""
             Self.isTyping = false
             let onResign = onResign
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard self?.isFirstResponder != true else { return }
                 onResign?()
                 NotificationCenter.default.post(name: Self.didEndTyping, object: nil)
             }

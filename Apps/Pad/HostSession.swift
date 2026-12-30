@@ -44,6 +44,7 @@ final class HostSession {
     private(set) var videoSize = CGSize.zero
     /// 映像を表示しているか。映像の接続を再確立している間は、前のサイズが残っていても表示していない。
     private(set) var isVideoShown = false
+    private(set) var isRecoveringVideo = false
     /// Mac が 2 秒ごとに送る映像の状態と、その間に iPad に届いた映像のフレーム数とデータ量。「接続の状態」に表示する。
     private(set) var videoStats: VideoStats?
     private(set) var receivedRate: (framesPerSecond: Double, megabitsPerSecond: Double)?
@@ -97,9 +98,12 @@ final class HostSession {
     // iPad から開始した音声入力か。バックグラウンドに移るときに、Mac で直接開始した音声入力まで止めないために保持する
     private var isVoiceInputStartedHere = false
     private let microphone = MicrophoneStreamer()
+    private var microphoneRequest = 0
     private var microphoneStopTask: Task<Void, Never>?
     private var retryDelay: Duration = .milliseconds(500)
     private var retryTask: Task<Void, Never>?
+    private var welcomeTimeout: Task<Void, Never>?
+    private var firstFrameTimeout: Task<Void, Never>?
     private var videoRetryTask: Task<Void, Never>?
     // 映像の再接続の間隔。Mac がキャプチャを開始できないときに、0.5 秒おきに再接続し続けないよう延ばしていく
     private var videoRetryDelay: Duration = .milliseconds(500)
@@ -114,6 +118,19 @@ final class HostSession {
     let transfer = PadTransfer()
     private var viewport = CGSize.zero
     private(set) var requestedCanvas: PhoneCanvas?
+    private var canvasTask: Task<Void, Never>?
+    var acceptsScreenTouches: Bool {
+        isInteractionActive && isVideoShown && !isMacScreenLocked &&
+            (!supportsWorkspace || !phoneMode || (phoneReady && canvasTask == nil))
+    }
+
+    // 操作と映像は別の接続。画面の作成完了が、回転後の映像より先に届くことがある。
+    // 拡大中の切り出し映像は縦横が逆でも正しい。全体表示のときだけ向きを照合する。
+    private var hasPreviousOrientation: Bool {
+        guard phoneReady, canvasTask == nil, let canvas = requestedCanvas, videoRegion.isFull else { return false }
+        return (canvas.width > canvas.height && videoSize.width < videoSize.height) ||
+            (canvas.width < canvas.height && videoSize.width > videoSize.height)
+    }
     private(set) var fullScreenApp = false
     private(set) var phoneReady = false
     private(set) var phoneMode = false
@@ -124,6 +141,8 @@ final class HostSession {
     /// 同じ入力欄をタップし直しても、手動で閉じたキーボードをもう一度開ける。
     private(set) var keyboardRequest = 0
     /// 入力内容は扱わない。クリックした場所だけをキーボード表示中の目印にする。
+    @ObservationIgnored private var focusSequence: UInt64 = 0
+    @ObservationIgnored private var waitingForSequence: UInt64?
     @ObservationIgnored private var pendingTextPoint: NormalizedPoint?
     @ObservationIgnored private var pressedTextPoint: NormalizedPoint?
     private(set) var inputPoint: NormalizedPoint?
@@ -189,7 +208,24 @@ final class HostSession {
         UserDefaults.standard.set(enabled, forKey: "keepsInputVisible")
     }
 
+    // 長押しのリピートや非同期のペーストを、入力先が変わったあとまで持ち越さない。
+    @ObservationIgnored private var inputGeneration: UInt64 = 0
+    var activeInputGeneration: UInt64? {
+        guard phase == .connected, !isClosed, isInteractionActive, !isMacScreenLocked else { return nil }
+        return inputGeneration
+    }
+
+    private func beginClick() {
+        cancelPendingClick()
+        guard hostStatus?.supportsFocusSequence == true else { return }
+        focusSequence &+= 1
+        waitingForSequence = focusSequence
+        // 判定結果だけを待つ。押下と解放は応答を待たず、続けて送る。
+        send(.textFocusSequence(focusSequence))
+    }
+
     func cancelPendingClick() {
+        waitingForSequence = nil
         cursorPressed = false
         awaitingCursorFocus = false
         pressedTextPoint = nil
@@ -197,6 +233,7 @@ final class HostSession {
     }
 
     func resetInputPoint() {
+        inputGeneration &+= 1
         cancelPendingClick()
         inputPoint = nil
     }
@@ -224,15 +261,17 @@ final class HostSession {
 
     func setPhoneMode(_ enabled: Bool) {
         guard enabled != phoneMode else { return }
+        let leavingPhoneDisplay = phoneReady
         resetInputPoint()
         phoneMode = enabled
         phoneReady = false
         fullScreenApp = false
-        requestedCanvas = nil
+        cancelCanvasRequest()
         if enabled {
             updateCanvas()
         } else {
             dock.reset()
+            if leavingPhoneDisplay, let video { watchFirstFrame(on: video) }
             if supportsWorkspace { send(.phoneDisplay(nil)) }
         }
     }
@@ -258,10 +297,34 @@ final class HostSession {
     private func updateCanvas() {
         guard supportsWorkspace, phoneMode, isForeground,
               let canvas = PhoneCanvas(viewport: viewport, moreSpace: moreSpace), canvas != requestedCanvas else { return }
+        canvasTask?.cancel()
         requestedCanvas = canvas
         requestedRegion = .full
-        send(.videoRegion(.full))
-        send(.phoneDisplay(canvas))
+        // Dock やセーフエリアが反映される前の一時的なサイズで画面を作らせない。
+        canvasTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            self?.send(.videoRegion(.full))
+            // Host の登録待ちは通常最大約 3 秒。応答が来なければ一度だけ同じサイズを再要求する。
+            for _ in 0 ..< 2 {
+                guard let self, supportsWorkspace, isForeground, requestedCanvas == canvas else { return }
+                send(.phoneDisplay(canvas))
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { return }
+            }
+            self?.returnToMirroring()
+        }
+    }
+
+    private func cancelCanvasRequest() {
+        canvasTask?.cancel()
+        canvasTask = nil
+        requestedCanvas = nil
+    }
+
+    private func returnToMirroring() {
+        setPhoneMode(false)
+        showNotice(TransientNotice(kind: .workspace, text: "専用画面を作成できないため、ミラーリングに戻りました。", systemImage: "display.trianglebadge.exclamationmark"), for: .seconds(5))
     }
 
     private func resetWorkspace() {
@@ -269,7 +332,7 @@ final class HostSession {
         trackedDisplay = nil
         hostCursor = nil
         phoneReady = false
-        requestedCanvas = nil
+        cancelCanvasRequest()
         fullScreenApp = false
         transfer.reset()
         dock.reset()
@@ -299,20 +362,6 @@ final class HostSession {
                 MainActor.assumeIsolated { self?.requestFrameRateIfChanged() }
             }
         }
-        renderer.onNeedsKeyFrame = { [weak self] in
-            Task { @MainActor in self?.send(.requestKeyFrame) }
-        }
-        renderer.onVideoSizeChange = { [weak self] size in
-            Task { @MainActor in
-                self?.videoSize = size
-                self?.isVideoShown = true
-                // 映像が届いたので、再接続の間隔を戻す
-                self?.videoRetryDelay = .milliseconds(500)
-            }
-        }
-        renderer.onRegionChange = { [weak self] region in
-            Task { @MainActor in self?.videoRegion = region }
-        }
         connectControl()
     }
 
@@ -341,6 +390,12 @@ final class HostSession {
         hostStatus = status
     }
 
+    private func resetModifiers() {
+        modifierLatch = ModifierLatch()
+        pointerModifiers = PointerModifierHold()
+        commandControlRemapper.reset()
+    }
+
     func toggleModifier(_ modifier: KeyModifiers) {
         modifierLatch.tap(modifier, at: ProcessInfo.processInfo.systemUptime)
     }
@@ -365,13 +420,20 @@ final class HostSession {
 
     /// 画面のタッチによるクリックやドラッグに、バーの修飾キーを適用して送る。
     func sendPointer(_ messages: [ControlMessage]) {
+        // 手動キーボードでも、読み込み中のペーストを次のクリック先へ送らない。
+        if messages.contains(where: {
+            switch $0 {
+            case .mouseButton(_, true, _), .trackpad(_, .button(_, true, _)): true
+            default: false
+            }
+        }) { inputGeneration &+= 1 }
         if supportsWorkspace, automaticKeyboard {
             for message in messages {
                 // Host はボタンを離すたびに入力欄を調べる。ドラッグや中断で勝手に開かないよう、
                 // 同じ場所で押して離した場合だけ結果を受け取る。
                 switch message {
                 case .trackpad(_, .button(.left, true, _)):
-                    cancelPendingClick()
+                    beginClick()
                     cursorPressed = true
                 case .trackpad(_, .button(.left, false, _)):
                     awaitingCursorFocus = cursorPressed
@@ -379,7 +441,7 @@ final class HostSession {
                 case .trackpad(_, .motion), .trackpad(_, .button), .trackpad(_, .scroll):
                     cancelPendingClick()
                 case let .mouseButton(.left, true, point):
-                    cancelPendingClick()
+                    beginClick()
                     pressedTextPoint = point
                 case let .mouseButton(.left, false, point):
                     pendingTextPoint = pressedTextPoint == point ? point : nil
@@ -429,6 +491,12 @@ final class HostSession {
         // 前のディスプレイで拡大していた範囲は、別のディスプレイでは意味がない。切り替え前に要求した範囲が後から届いても、全体に戻させる
         requestedRegion = .full
         send(.videoRegion(.full))
+        // ミラーと専用画面が同じ向きでも、前の画面の座標で次の画面を押さない。
+        // 新しい映像が切替通知を追い越した場合にも、静止画のまま待ち続けない。
+        if let video {
+            watchFirstFrame(on: video)
+            send(.requestKeyFrame)
+        }
         if !phoneMode { announceDisplay(id) }
     }
 
@@ -559,26 +627,22 @@ final class HostSession {
 
     private func startMicrophone() {
         microphoneStopTask?.cancel()
+        microphoneRequest &+= 1
+        let request = microphoneRequest
         microphone.requestPermission { [weak self] permission in
-            // 権限を確認している間に離された場合は、開始しない
-            guard let self, isVoiceInputActive, isVoiceInputStartedHere else { return }
+            guard let self, microphoneRequest == request, isVoiceInputActive, isVoiceInputStartedHere else { return }
             switch permission {
             case .granted:
                 microphoneNotice = nil
                 if !microphone.isRunning, let channel = control {
-                    BackgroundAudio.shared.start()
-                    // Tailscale の中継などの細い回線でも、無圧縮の 768 kbps が映像の帯域を食わないように
-                    if hostStatus?.acceptsOpusMicrophone == true, let encoder = OpusEncoder.padMicrophone() {
-                        microphone.start { samples in encoder.encode(samples).forEach { channel.send(.audioOpus($0)) } }
-                    } else {
-                        microphone.start { samples in channel.send(.audio(samples)) }
+                    // デバイスの準備を待つ間に指を離したり接続先が変わったら開始しない。
+                    BackgroundAudio.shared.start { [weak self, weak channel] in
+                        guard let self, let channel, channel === control, microphoneRequest == request,
+                              isVoiceInputActive, isVoiceInputStartedHere else { return }
+                        captureMicrophone(on: channel)
+                        send(.voiceInput(isActive: true))
                     }
-                    // iPad のスピーカーで再生した Mac のオーディオを、マイクから Typeless に入れない
-                    BackgroundAudio.shared.macAudio.setSuppressed(microphone.isRunning)
-                    if !microphone.isRunning {
-                        // 電話のあとや、ほかのアプリがマイクを使っているときは開始できない。黙って Mac の無音を音声入力させない
-                        microphoneNotice = "iPad のマイクを開始できなかったため、Mac のマイクで音声入力します。"
-                    }
+                    return
                 }
             case .denied:
                 microphoneNotice = "iPad のマイクへのアクセスが許可されていないため、Mac のマイクで音声入力します。設定の「PadBridge」でマイクを許可してください。"
@@ -587,7 +651,25 @@ final class HostSession {
         }
     }
 
+    private func captureMicrophone(on channel: MessageChannel) {
+        // Tailscale の中継などの細い回線でも、無圧縮の 768 kbps が映像の帯域を食わないように
+        if hostStatus?.acceptsOpusMicrophone == true, let encoder = OpusEncoder.padMicrophone() {
+            microphone.start { samples in encoder.encode(samples).forEach { channel.send(.audioOpus($0)) } }
+        } else {
+            microphone.start { samples in channel.send(.audio(samples)) }
+        }
+        // iPad のスピーカーで再生した Mac のオーディオを、マイクから Typeless に入れない
+        BackgroundAudio.shared.macAudio.setSuppressed(microphone.isRunning)
+        if !microphone.isRunning {
+            // 電話のあとや、ほかのアプリがマイクを使っているときは開始できない。黙って Mac の無音を音声入力させない
+            microphoneNotice = "iPad のマイクを開始できなかったため、Mac のマイクで音声入力します。"
+        }
+    }
+
     private func stopMicrophone() {
+        microphoneStopTask?.cancel()
+        microphoneStopTask = nil
+        microphoneRequest &+= 1
         microphone.stop()
         BackgroundAudio.shared.macAudio.setSuppressed(false)
         if isForeground, !playsMacAudio || isWindows { BackgroundAudio.shared.stop() }
@@ -628,8 +710,11 @@ final class HostSession {
     func resignActive() {
         // ホームへ戻る途中やコントロールセンターを開いた時点でカーソルの通知を止める。
         isInteractionActive = false
+        inputGeneration &+= 1
         cancelPendingClick()
         updateCursorTracking()
+        commitAppSwitch()
+        resetModifiers()
         send(.releaseHeldInput)
         if phase == .connected, !isClosed { BackgroundAudio.shared.start() }
     }
@@ -639,7 +724,10 @@ final class HostSession {
         self.isForeground = isForeground
         isInteractionActive = isForeground
         updateCursorTracking()
-        if !isForeground { resetInputPoint() }
+        if !isForeground {
+            resetInputPoint()
+            if canvasTask != nil { cancelCanvasRequest() }
+        }
         if !isForeground, transfer.isBusy { transfer.cancel() }
         if playsMacAudio {
             updateMacAudio()
@@ -660,7 +748,7 @@ final class HostSession {
         } else {
             // iPadOS に奪われて離した通知が届かなかったキーやボタンを、接続先に押したまま残さない
             send(.releaseHeldInput)
-            commandControlRemapper.reset()
+            resetModifiers()
             // 押しっぱなしのままバックグラウンドに移ると、Mac の Typeless が音声入力し続けてしまう
             stopVoiceInputStartedHere()
             stopMicrophone()
@@ -680,6 +768,12 @@ final class HostSession {
     private func connectControl(takingOver: Bool = false) {
         let channel = MessageChannel(connection: NWConnection(to: host.endpoint, using: .padBridge()), queue: .main)
         replaceControl(with: channel)
+        // TCP が開いたまま Host が応答しないと、keepalive だけでは検知できない。
+        welcomeTimeout = Task { [weak self, weak channel] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self, let channel, control === channel else { return }
+            connectionLost()
+        }
         channel.start(
             onStateChange: { [weak self, weak channel] state in
                 MainActor.assumeIsolated {
@@ -698,6 +792,8 @@ final class HostSession {
     }
 
     private func replaceControl(with channel: MessageChannel?) {
+        welcomeTimeout?.cancel()
+        welcomeTimeout = nil
         let old = control
         control = channel
         old?.cancel()
@@ -749,9 +845,17 @@ final class HostSession {
         isVoiceInputStartedHere = false
         // 再接続するまで Mac の文字入力の状態は分からない。再接続すると Mac から届く
         macInputMode = nil
-        // 切断時に接続先は押したままのものを解除するので、iPad も修飾キーを押したままの扱いで残さない
-        pointerModifiers = PointerModifierHold()
-        commandControlRemapper.reset()
+        // 接続先が押していたキーを解除する。次の接続に遅延した ⌘Tab のキーアップを送らない。
+        appSwitchCommit?.cancel()
+        appSwitchCommit = nil
+        appSwitcher = AppSwitcher()
+        resetModifiers()
+        // 再接続先の displays を待つ。以前の仮想画面に対する observe を先送りしない。
+        shownDisplayID = nil
+        displays = []
+        hostCommit = nil
+        hostStatus = nil
+        isMacScreenLocked = false
         stopMicrophone()
         replaceControl(with: nil)
         stopVideo()
@@ -802,6 +906,8 @@ final class HostSession {
                 waitForForeground()
             }
         case let .welcome(_, status):
+            welcomeTimeout?.cancel()
+            welcomeTimeout = nil
             isHostBusy = false
             busyDeviceName = nil
             busyNoticeExpiry?.cancel()
@@ -843,19 +949,32 @@ final class HostSession {
             macInputMode = mode
         case let .macScreenLocked(isLocked):
             isMacScreenLocked = isLocked
-            if isLocked { resetWorkspace() } else { resumeWorkspace() }
+            if isLocked {
+                commitAppSwitch()
+                resetModifiers()
+                resetWorkspace()
+            } else {
+                resumeWorkspace()
+                if let video, !isVideoShown { watchFirstFrame(on: video) }
+            }
         case let .phoneDisplayResult(canvas, available):
             guard requestedCanvas == canvas else { return }
+            canvasTask?.cancel()
+            canvasTask = nil
             if available {
                 phoneReady = true
-                return
+                if hasPreviousOrientation, let video { watchFirstFrame(on: video) }
+            } else {
+                returnToMirroring()
             }
-            setPhoneMode(false)
-            showNotice(TransientNotice(kind: .workspace, text: "専用画面を作成できないため、ミラーリングに戻りました。", systemImage: "display.trianglebadge.exclamationmark"), for: .seconds(5))
         case let .phoneFullScreen(full):
             if phoneMode { fullScreenApp = full }
         case let .phoneDock(event):
-            if supportsWorkspace, phoneMode { dock.receive(event) }
+            guard supportsWorkspace, phoneMode else { return }
+            let previous = dock.frontmost
+            dock.receive(event)
+            // Mac 側で切り替わったときも、前のアプリのクリック判定を受け取らない。
+            if previous != dock.frontmost { resetInputPoint() }
         case let .transfer(event):
             if supportsWorkspace { transfer.receive(event) }
         case let .trackpad(display, event):
@@ -866,14 +985,16 @@ final class HostSession {
             case .outsideView:
                 showNotice(TransientNotice(kind: .touchMode, text: "カーソルが画面外です。指を滑らせると戻ります。", systemImage: "cursorarrow.motionlines"))
             case let .focus(point):
-                guard awaitingCursorFocus, automaticKeyboard, isForeground, supportsWorkspace else { return }
+                guard waitingForSequence == nil, awaitingCursorFocus, automaticKeyboard, isInteractionActive, supportsWorkspace else { return }
                 awaitingCursorFocus = false
                 inputPoint = point
                 if point != nil { keyboardRequest &+= 1 }
             default: break
             }
+        case let .textFocusSequence(number):
+            if number == waitingForSequence { waitingForSequence = nil }
         case let .editableFocus(editable):
-            guard supportsWorkspace, isForeground, automaticKeyboard, let point = pendingTextPoint else { return }
+            guard waitingForSequence == nil, supportsWorkspace, isInteractionActive, automaticKeyboard, let point = pendingTextPoint else { return }
             pendingTextPoint = nil
             if editable {
                 inputPoint = point
@@ -912,10 +1033,12 @@ final class HostSession {
         guard phase == .connected, isForeground, video == nil, !isClosed else { return }
         videoRetryTask?.cancel()
         let renderer = renderer
-        isVideoShown = false
-        videoQueue.async { renderer.reset() }
+        videoRegion = .full
         let channel = MessageChannel(connection: NWConnection(to: host.endpoint, using: .padBridge()), queue: videoQueue)
         video = channel
+        let stream = ObjectIdentifier(channel)
+        videoQueue.async { renderer.reset(stream: stream) }
+        watchFirstFrame(on: channel)
         let size = Self.maxVideoSize()
         let acknowledger = VideoAcknowledger()
         let receiveMeter = receiveMeter
@@ -924,7 +1047,7 @@ final class HostSession {
                 switch state {
                 case .ready:
                     channel?.send(.control(.hello(role: .video, deviceName: "", maxVideoWidth: size.width, maxVideoHeight: size.height)))
-                case .failed, .cancelled:
+                case .waiting, .failed, .cancelled:
                     Task { @MainActor in
                         guard let self, let channel, channel === self.video else { return }
                         self.videoLost()
@@ -933,7 +1056,7 @@ final class HostSession {
                     break
                 }
             },
-            onMessage: { [weak channel] message in
+            onMessage: { [weak self, weak channel] message in
                 // 描画前に応答を返し、描画時間で Mac の送信を待たせない
                 if let reply = acknowledger.reply(to: message) {
                     channel?.send(reply)
@@ -941,23 +1064,67 @@ final class HostSession {
                 if case let .videoFrame(frame) = message {
                     receiveMeter.record(bytes: frame.data.count, at: ProcessInfo.processInfo.systemUptime)
                 }
-                renderer.handle(message)
+                guard let update = renderer.handle(message, stream: stream) else { return }
+                Task { @MainActor in
+                    guard let self, let channel, channel === self.video else { return }
+                    switch update {
+                    case .needsKeyFrame:
+                        self.watchFirstFrame(on: channel)
+                        self.send(.requestKeyFrame)
+                    case let .showing(size, region, isKeyFrame):
+                        guard self.isVideoShown || isKeyFrame else { return }
+                        self.videoSize = size
+                        self.videoRegion = region
+                        if self.hasPreviousOrientation {
+                            if self.isVideoShown { self.watchFirstFrame(on: channel) }
+                            return
+                        }
+                        self.firstFrameTimeout?.cancel()
+                        self.firstFrameTimeout = nil
+                        self.isRecoveringVideo = false
+                        self.isVideoShown = true
+                        self.videoRetryDelay = .milliseconds(500)
+                    }
+                }
             }
         )
     }
 
+    /// 操作の接続を保ったまま、映像だけが開いたまま止まる場合に備える。
+    /// 接続・画面の切り替え・回転・デコード再開時だけ待ち、通常の静止画のフレーム間隔は制限しない。
+    private func watchFirstFrame(on channel: MessageChannel) {
+        isVideoShown = false
+        firstFrameTimeout?.cancel()
+        firstFrameTimeout = Task { [weak self, weak channel] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self, let channel, video === channel, !isMacScreenLocked else { return }
+            isRecoveringVideo = true
+            send(.requestKeyFrame)
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, video === channel, !isMacScreenLocked else { return }
+            videoLost()
+        }
+    }
+
     private func stopVideo() {
+        firstFrameTimeout?.cancel()
+        firstFrameTimeout = nil
+        videoRetryTask?.cancel()
+        videoRetryTask = nil
         let old = video
         video = nil
         isVideoShown = false
+        isRecoveringVideo = false
         clearVideoStats()
         old?.cancel()
+        if old != nil {
+            videoQueue.async { [renderer] in renderer.reset(stream: nil) }
+        }
     }
 
     private func videoLost() {
-        video = nil
-        isVideoShown = false
-        clearVideoStats()
+        stopVideo()
+        isRecoveringVideo = true
         let delay = videoRetryDelay
         videoRetryDelay = min(videoRetryDelay * 2, .seconds(5))
         videoRetryTask = Task { [weak self] in

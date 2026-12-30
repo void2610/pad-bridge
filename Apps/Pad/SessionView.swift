@@ -160,7 +160,12 @@ struct SessionView: View {
         case .reconnecting:
             connectingView("\(session.host.name) に再接続中…")
         case .connected:
-            EmptyView()
+            if session.isRecoveringVideo, !session.isMacScreenLocked, session.hostStatus?.canCaptureScreen == true {
+                ProgressView("映像を再取得中…")
+                    .padding()
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .allowsHitTesting(false)
+            }
         }
     }
 

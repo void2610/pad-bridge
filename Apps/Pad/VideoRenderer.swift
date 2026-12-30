@@ -2,63 +2,67 @@ import AVFoundation
 import CoreMedia
 import PadBridgeKit
 
-/// 受信した H.264 を表示レイヤに流す。`handle` は映像用キュー上でのみ呼ぶ。
+/// 受信した H.264 を表示レイヤに流す。状態の変更は映像用キュー上に限る。
 nonisolated final class VideoRenderer: @unchecked Sendable {
-    let displayLayer = AVSampleBufferDisplayLayer()
-    /// 映像の開始前に設定しておく。
-    var onNeedsKeyFrame: (@Sendable () -> Void)?
-    var onVideoSizeChange: (@Sendable (CGSize) -> Void)?
-    /// 受信したフレームに写っている Mac のディスプレイの範囲が変わったときに呼ぶ。
-    var onRegionChange: (@Sendable (VideoRegion) -> Void)?
+    enum Update: Sendable {
+        case needsKeyFrame
+        case showing(CGSize, VideoRegion, isKeyFrame: Bool)
+    }
 
+    let displayLayer = AVSampleBufferDisplayLayer()
+    private var stream: ObjectIdentifier?
     private var formatDescription: CMVideoFormatDescription?
     private var waitingForKeyFrame = true
-    private var region = VideoRegion.full
+    private var size = CGSize.zero
+    private var region: VideoRegion?
 
-    /// 映像の接続を再確立するとき、前の接続の残りを破棄してキーフレームから描き直す。
-    func reset() {
+    /// 前の接続から遅れて届く映像を混ぜない。新しいキーフレームから描き直す。
+    func reset(stream: ObjectIdentifier?) {
+        self.stream = stream
         displayLayer.sampleBufferRenderer.flush()
         formatDescription = nil
         waitingForKeyFrame = true
-        region = .full
-        onRegionChange?(.full)
+        size = .zero
+        region = nil
     }
 
-    func handle(_ message: WireMessage) {
+    func handle(_ message: WireMessage, stream: ObjectIdentifier) -> Update? {
+        guard self.stream == stream else { return nil }
         switch message {
         case let .videoFormat(format):
+            // サイズだけ届いた段階では前の画面が残っている。タップを有効にするのは映像が届いてから。
             formatDescription = try? format.makeFormatDescription()
-            onVideoSizeChange?(CGSize(width: format.width, height: format.height))
+            size = CGSize(width: format.width, height: format.height)
+            region = nil
+            return nil
         case let .videoFrame(frame):
-            enqueue(frame)
+            return enqueue(frame)
         case .control, .audio, .audioOpus, .macAudio, .macAudioOpus:
-            break
+            return nil
         }
     }
 
-    private func enqueue(_ frame: VideoFrame) {
+    private func enqueue(_ frame: VideoFrame) -> Update? {
         let renderer = displayLayer.sampleBufferRenderer
-        // バックグラウンドに移ると表示レイヤが壊れる。フォアグラウンドに戻ったら破棄して、キーフレームから描き直す
         if renderer.status == .failed {
             renderer.flush()
-            restartFromKeyFrame()
+            if !frame.isKeyFrame { return restartFromKeyFrame() }
         }
-        if waitingForKeyFrame, !frame.isKeyFrame { return }
+        if waitingForKeyFrame, !frame.isKeyFrame { return nil }
         guard let formatDescription, let sampleBuffer = try? frame.makeSampleBuffer(formatDescription: formatDescription) else {
-            restartFromKeyFrame()
-            return
+            return restartFromKeyFrame()
         }
         waitingForKeyFrame = false
-        if frame.region != region {
-            region = frame.region
-            onRegionChange?(frame.region)
-        }
         renderer.enqueue(sampleBuffer)
+        guard frame.isKeyFrame || frame.region != region else { return nil }
+        region = frame.region
+        return .showing(size, frame.region, isKeyFrame: frame.isKeyFrame)
     }
 
-    private func restartFromKeyFrame() {
-        guard !waitingForKeyFrame else { return }
+    private func restartFromKeyFrame() -> Update? {
+        guard !waitingForKeyFrame else { return nil }
         waitingForKeyFrame = true
-        onNeedsKeyFrame?()
+        region = nil
+        return .needsKeyFrame
     }
 }

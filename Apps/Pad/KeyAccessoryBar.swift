@@ -93,7 +93,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
             case let .tap(title, usage, repeats):
                 // 1 回だけ有効な修飾キーは最初の 1 回で解除されるので、押し始めに有効だった修飾キーを保持してリピートにも使う (⇧ のあと ← を押し続けて選択を広げ続けられるように)
                 var heldModifiers: KeyModifiers = []
-                let button = RepeatingButton(title: title, repeats: repeats) { [weak self] isFirst in
+                let button = RepeatingButton(title: title, repeats: repeats, session: session) { [weak self] isFirst in
                     guard let session = self?.session else { return }
                     if isFirst {
                         heldModifiers = session.modifierLatch.active
@@ -329,8 +329,11 @@ private final class RepeatingButton: KeyCapButton {
     private let repeats: Bool
     private var timer: Timer?
     private var didRepeat = false
+    private weak var session: HostSession?
+    private var inputGeneration: UInt64?
 
-    init(title: String, repeats: Bool, fire: @escaping (_ isFirst: Bool) -> Void) {
+    init(title: String, repeats: Bool, session: HostSession?, fire: @escaping (_ isFirst: Bool) -> Void) {
+        self.session = session
         self.fire = fire
         self.repeats = repeats
         super.init(title: title)
@@ -341,30 +344,40 @@ private final class RepeatingButton: KeyCapButton {
         }
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { stopRepeating() }
+    }
+
     private func press() {
+        stopRepeating()
+        inputGeneration = session?.activeInputGeneration
         didRepeat = false
-        guard repeats else { return }
-        timer?.invalidate()
+        guard repeats, inputGeneration != nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, self.fireIfCurrent() else { return }
                 self.didRepeat = true
-                self.fire(true)
-                self.timer = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.fire(false) }
+                self.timer = Timer.scheduledTimer(withTimeInterval: 0.07, repeats: true) { [weak self] timer in
+                    if MainActor.assumeIsolated({ self?.fireIfCurrent() }) != true { timer.invalidate() }
                 }
             }
         }
     }
 
+    private func fireIfCurrent() -> Bool {
+        guard let inputGeneration, inputGeneration == session?.activeInputGeneration else { return false }
+        fire(!didRepeat)
+        return true
+    }
+
     private func release() {
+        if !didRepeat { _ = fireIfCurrent() }
         stopRepeating()
-        if !didRepeat {
-            fire(true)
-        }
     }
 
     private func stopRepeating() {
+        inputGeneration = nil
         timer?.invalidate()
         timer = nil
     }
