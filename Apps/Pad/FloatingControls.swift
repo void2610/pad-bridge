@@ -22,10 +22,10 @@ struct FloatingControls: View {
     let model: AppModel
     let session: HostSession
     @Binding var isTyping: Bool
+    @Binding var collapsed: Bool
     let present: (SessionSheet) -> Void
     var docked = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var collapsed = false
     @AppStorage("floatingControlsCorner") private var cornerName = Corner.bottomTrailing.rawValue
     @State private var dragOffset = CGSize.zero
     @GestureState private var isDragging = false
@@ -65,9 +65,12 @@ struct FloatingControls: View {
             .buttonStyle(.plain)
             .accessibilityLabel(collapsed ? "操作バーを表示" : "操作バーを畳む")
             .accessibilityIdentifier(collapsed ? "expand-controls" : "collapse-controls")
-            .disabled(session.isVoiceInputActive)
-            if !collapsed || session.isVoiceInputActive {
+            if !collapsed {
                 controls(width: proxy.size.width)
+            } else if session.isVoiceInputActive {
+                // 操作バーを畳んでも、音声入力だけはその場で停止できる。
+                TypelessButton(session: session)
+                    .frame(width: 44, height: 44)
             }
         }
         .fixedSize()

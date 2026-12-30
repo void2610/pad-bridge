@@ -39,6 +39,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     var composeText: (() -> Void)?
     var openPanel: (() -> Void)?
     private let editButton = KeyCapButton(title: "編集")
+    private let stopVoice = UIButton(type: .system)
     private var modifierButtons: [(KeyModifiers, KeyCapButton)] = []
     // 英数・かなのキー。Mac の文字入力で有効な方を示す
     private var inputModeButtons: [(MacInputMode, KeyCapButton)] = []
@@ -154,7 +155,14 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         dismiss.accessibilityLabel = "キーボードを閉じる"
         dismiss.accessibilityIdentifier = "keyboard-dismiss"
         dismiss.addAction(UIAction { [weak self] _ in self?.dismissKeyboard?() }, for: .touchUpInside)
-        let fixed = UIStackView(arrangedSubviews: [editButton, dismiss])
+        // スマホモードではキーボードに Dock が隠れる。音声入力中だけ停止ボタンを残す。
+        stopVoice.setImage(UIImage(systemName: "stop.circle.fill"), for: .normal)
+        stopVoice.setPreferredSymbolConfiguration(.init(pointSize: 24, weight: .medium), forImageIn: .normal)
+        stopVoice.tintColor = .systemRed
+        stopVoice.accessibilityLabel = "音声入力を停止"
+        stopVoice.accessibilityIdentifier = "keyboard-stop-voice"
+        stopVoice.addAction(UIAction { [weak self] _ in self?.session?.setVoiceInput(false) }, for: .touchUpInside)
+        let fixed = UIStackView(arrangedSubviews: [stopVoice, editButton, dismiss])
         fixed.alignment = .center
         fixed.spacing = 2
         fixed.translatesAutoresizingMaskIntoConstraints = false
@@ -167,6 +175,8 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
             scroll.trailingAnchor.constraint(equalTo: fixed.leadingAnchor, constant: -2),
             fixed.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -4),
             fixed.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stopVoice.widthAnchor.constraint(equalToConstant: 44).withPriority(.defaultHigh),
+            stopVoice.heightAnchor.constraint(equalToConstant: 44),
             editButton.heightAnchor.constraint(equalToConstant: 44),
             editButton.widthAnchor.constraint(equalToConstant: 44),
             dismiss.widthAnchor.constraint(equalToConstant: 44),
@@ -220,6 +230,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
 
     private func refreshModifiers() {
         guard let session else { return }
+        stopVoice.isHidden = session.isWindows || !session.isVoiceInputActive
         editButton.menu = editMenu(isWindows: session.isWindows)
         for (modifier, button) in modifierButtons {
             button.showLatchState(session.modifierLatch.state(of: modifier))

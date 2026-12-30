@@ -12,6 +12,8 @@ struct SessionView: View {
     let session: HostSession
     @State private var isTyping = false
     @State private var sheet: SessionSheet?
+    // ロックや専用画面への切り替えでバー自体が一旦消えても、同じ接続では折り畳みを維持する。
+    @State private var collapsed = false
     @AppStorage("showPinnedActions") private var showsPinned = false
     @Environment(\.scenePhase) private var scenePhase
 
@@ -43,7 +45,8 @@ struct SessionView: View {
                     }
                     if session.showsDock {
                         if session.phoneReady {
-                            FloatingControls(model: model, session: session, isTyping: $isTyping, present: present, docked: true)
+                            FloatingControls(model: model, session: session, isTyping: $isTyping, collapsed: $collapsed,
+                                             present: present, docked: true)
                                 .frame(height: BridgeStyle.dockHeight)
                         } else {
                             // 画面生成中にはアプリ一覧を要求しない。高さは Dock と同じに保つ。
@@ -71,7 +74,7 @@ struct SessionView: View {
             .ignoresSafeArea((session.phoneMode && session.supportsWorkspace) || showsPinned ? .keyboard : .all)
             statusOverlay
             if session.phase == .connected, !session.isMacScreenLocked, !session.showsDock || !session.phoneReady {
-                FloatingControls(model: model, session: session, isTyping: $isTyping, present: present)
+                FloatingControls(model: model, session: session, isTyping: $isTyping, collapsed: $collapsed, present: present)
                     .padding(.bottom, isTyping ? 0 : (session.showsDock ? BridgeStyle.dockHeight : 0) + (showsPinned ? 48 : 0))
             }
             DirectTypingField(session: session, isActive: $isTyping, present: present)

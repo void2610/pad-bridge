@@ -962,6 +962,8 @@ final class HostSession {
             if isLocked {
                 // 操作バーが消える前に、この端末で開始した音声入力だけを終了する。
                 stopVoiceInputStartedHere()
+                // ロック中は接続先の停止通知を待たずに録音を止める。
+                if microphone.isRunning { stopMicrophone() }
                 commitAppSwitch()
                 // 修飾キーを押している途中のドラッグも、Mac 側でキーとボタンを一緒に離す。
                 send(.releaseHeldInput)

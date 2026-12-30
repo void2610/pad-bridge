@@ -116,6 +116,13 @@ final class PushToTalkButton: UIButton {
         return super.beginTracking(touch, with: event)
     }
 
+    // VoiceOver のダブルタップはタッチの追跡を通らないので、短いタップと同じ切り替えにする。
+    override func accessibilityActivate() -> Bool {
+        guard isEnabled, let onActiveChange else { return false }
+        onActiveChange(!isVoiceInputActive)
+        return true
+    }
+
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
         super.endTracking(touch, with: event)
         defer { pressStartedAt = nil }

@@ -89,7 +89,7 @@ struct GestureGuideView: View {
         ]),
         ("画面の隅のボタン", [
             Item(gesture: "Enter", action: "Mac の Return キー"),
-            Item(gesture: "マイク", action: "Mac の Typeless で音声入力を開始・終了"),
+            Item(gesture: "マイク", action: "タップで Mac の Typeless を開始・終了。長押し中だけ話すこともできます。キーボードの赤いボタンでも停止できます"),
             Item(gesture: "アプリ切替", action: "⌘Tab。タップごとに次のアプリへ進み、1 秒で確定"),
             Item(gesture: "操作バーを畳む", action: "ミラーリング中は左端のボタンで開閉。畳んだまま好きな隅へドラッグできます"),
         ]),
