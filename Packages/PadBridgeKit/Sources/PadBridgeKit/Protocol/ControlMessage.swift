@@ -73,6 +73,8 @@ public struct HostStatus: Codable, Sendable, Equatable {
     public var supportsWorkspace: Bool?
     /// true の Host だけが、実際のマウス位置を基準にした相対操作を受け取る。
     public var supportsTrackpad: Bool?
+    /// クリックより前に送信済みのフォーカス通知を識別できるか。旧 Host には番号を送らない。
+    public var supportsFocusSequence: Bool?
 
     public var isWindows: Bool {
         platform == .windows
@@ -87,7 +89,8 @@ public struct HostStatus: Codable, Sendable, Equatable {
         acceptsOpusMicrophone: Bool? = nil,
         platform: HostPlatform? = nil,
         supportsWorkspace: Bool? = nil,
-        supportsTrackpad: Bool? = nil
+        supportsTrackpad: Bool? = nil,
+        supportsFocusSequence: Bool? = nil
     ) {
         self.canCaptureScreen = canCaptureScreen
         self.canControlInput = canControlInput
@@ -98,6 +101,7 @@ public struct HostStatus: Codable, Sendable, Equatable {
         self.platform = platform
         self.supportsWorkspace = supportsWorkspace
         self.supportsTrackpad = supportsTrackpad
+        self.supportsFocusSequence = supportsFocusSequence
     }
 }
 
@@ -160,6 +164,9 @@ public enum ControlMessage: Codable, Sendable, Equatable {
     case phoneFullScreen(Bool)
     case phoneDock(PhoneDockMessage)
     case observeTextFocus(Bool)
+    /// 端末が左ボタンの押下に先立って送る。Host は以前の判定を中止し、同じ操作用接続に
+    /// この番号を返す。それより先に届いた editableFocus と trackpad.focus は前の操作のもの。
+    case textFocusSequence(UInt64)
     case editableFocus(Bool)
     case transfer(TransferMessage)
     /// iPad から Mac へ。iPad がバックグラウンドに移るので、押したままのキーとボタンを離す。iPadOS に奪われて解放通知が届かなかったキーを Mac に残さない。

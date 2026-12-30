@@ -500,6 +500,7 @@ nonisolated final class HostServer: @unchecked Sendable {
             DispatchQueue.main.async { self.workspace?.configure(size) }
         case let .phoneDock(command):
             guard !isScreenLocked, phoneID != nil else { return }
+            if case .activate = command { focusCheck &+= 1 }
             DispatchQueue.main.async { self.workspace?.receiveDock(command) }
         case let .transfer(transfer):
             guard !isScreenLocked else { return }
@@ -507,6 +508,11 @@ nonisolated final class HostServer: @unchecked Sendable {
         case let .observeTextFocus(enabled):
             focusCheck &+= 1
             observingTextFocus = enabled && !isScreenLocked
+        case let .textFocusSequence(number):
+            guard observingTextFocus, !isScreenLocked else { return }
+            // 判定キューから戻った古い結果が、この応答を追い越さないよう無効にする。
+            focusCheck &+= 1
+            channel.send(.control(.textFocusSequence(number)))
         case .editableFocus, .phoneDisplayResult, .phoneFullScreen:
             break
         case .requestKeyFrame:
@@ -567,6 +573,7 @@ nonisolated final class HostServer: @unchecked Sendable {
         case .showDock:
             if phoneID == nil { showDock() }
         case .releaseHeldInput:
+            focusCheck &+= 1
             inputQueue.async { [injector] in injector.releaseHeldInput() }
         case let .desktopSwipe(direction):
             Self.logger.info("3 本指スワイプ: \(direction.rawValue, privacy: .public)")
@@ -774,17 +781,19 @@ nonisolated final class HostServer: @unchecked Sendable {
     }
 
     private func checkFocus(on channel: MessageChannel, location: CGPoint, sequence: Int, delays: ArraySlice<TimeInterval>,
-                            trackpad: (UInt32, NormalizedPoint)? = nil) {
+                            trackpad: (UInt32, NormalizedPoint)? = nil, previous: ClickFocus = ClickFocus()) {
         // Web 画面やアプリ切替ではクリック直後にフォーカスが確定しない。成功したら一度だけ通知する。
         guard let delay = delays.first else { return }
         queue.asyncAfter(deadline: .now() + delay) {
             guard self.shouldCheckFocus(on: channel, sequence: sequence) else { return }
             self.focusQueue.async {
-                let editable = TextFocus.isEditable(at: location)
-                self.queue.async {
+                let sample = TextFocus.sample(at: location)
+                var check = previous
+                let editable = check.shouldOpenKeyboard(target: sample.target, editorFocused: sample.editorFocused)
+                self.queue.async { [check] in
                     guard self.shouldCheckFocus(on: channel, sequence: sequence) else { return }
                     if !editable, delays.count > 1 {
-                        self.checkFocus(on: channel, location: location, sequence: sequence, delays: delays.dropFirst(), trackpad: trackpad)
+                        self.checkFocus(on: channel, location: location, sequence: sequence, delays: delays.dropFirst(), trackpad: trackpad, previous: check)
                     } else if let (display, point) = trackpad {
                         guard self.selection.shownID == display else { return }
                         channel.send(.control(.trackpad(displayID: display, event: .focus(editable ? point : nil))))
@@ -1242,7 +1251,8 @@ nonisolated final class HostServer: @unchecked Sendable {
             typelessUsesOtherMicrophone: typelessUsesOtherMicrophone,
             acceptsOpusMicrophone: OpusDecoder.padMicrophone() != nil,
             supportsWorkspace: true,
-            supportsTrackpad: true
+            supportsTrackpad: true,
+            supportsFocusSequence: true
         )
     }
 }

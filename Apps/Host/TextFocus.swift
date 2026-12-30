@@ -1,18 +1,33 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import PadBridgeKit
 
 /// リモートからのクリック後にフォーカスだけを調べる。入力内容や選択範囲は取得しない。
 nonisolated enum TextFocus {
-    static func isEditable(at point: CGPoint) -> Bool {
+    static func sample(at point: CGPoint) -> (target: ClickFocus.Target, editorFocused: Bool) {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.1)
-        if let element = focusedElement(in: system), acceptsText(element) { return true }
-        // パスワードの補完候補がフォーカスを取る場合などは、クリックした欄自体も確認する。
+        // フォーカスだけでは、直前の入力欄にカーソルが残ったボタン操作と区別できない。
+        // パスワード補完がフォーカスを取っても、直接押した編集可能な欄は優先する。
+        let target = hitTest(point, in: system)
+        let focused = target != .editor && focusedElement(in: system).map(acceptsText) == true
+        return (target, focused)
+    }
+
+    private static func hitTest(_ point: CGPoint, in system: AXUIElement) -> ClickFocus.Target {
         var target: AXUIElement?
         guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &target) == .success,
-              let target else { return false }
-        return acceptsText(target)
+              let target else { return .other }
+        if acceptsText(target) { return .editor }
+        switch attribute(target, kAXRoleAttribute) as? String {
+        case kAXButtonRole, kAXRadioButtonRole, kAXCheckBoxRole, kAXPopUpButtonRole, kAXMenuButtonRole,
+             kAXMenuItemRole, kAXTextFieldRole, kAXTextAreaRole, "AXLink":
+            return .nonEditingControl
+        default:
+            // WebKit などは、入力欄の子要素を返す。最終判断にはフォーカスも使う。
+            return .other
+        }
     }
 
     private static func acceptsText(_ element: AXUIElement) -> Bool {
