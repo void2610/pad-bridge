@@ -128,7 +128,7 @@ private struct ShortcutStrip: View {
                     .scrollTargetLayout()
                 }
                 .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
-                .scrollIndicators(.hidden)
+                .modifier(BarScrollPosition(color: editing ? .primary : .white))
                 .onChange(of: keys) { old, new in
                     if editing, new.count > old.count, let last = new.last { reader.scrollTo(last) }
                 }

@@ -27,3 +27,36 @@ struct BridgeMark: View {
             .accessibilityHidden(true)
     }
 }
+
+/// 操作バーはキーの長押しと競合しない、表示専用のスクロール位置を使う。
+extension BridgeStyle {
+    static func scrollMarker(visible: CGFloat, content: CGFloat, offset: CGFloat) -> CGRect {
+        guard visible > 0, content > visible + 1 else { return .zero }
+        let width = min(visible, max(14, visible * visible / content))
+        let progress = min(1, max(0, offset / (content - visible)))
+        return CGRect(x: (visible - width) * progress, y: 0, width: width, height: 2)
+    }
+}
+
+struct BarScrollPosition: ViewModifier {
+    var color: Color = .white
+    @State private var marker = CGRect.zero
+
+    func body(content: Content) -> some View {
+        content
+            .scrollIndicators(.hidden)
+            .onScrollGeometryChange(for: CGRect.self) {
+                BridgeStyle.scrollMarker(visible: $0.containerSize.width, content: $0.contentSize.width, offset: $0.contentOffset.x)
+            } action: { _, value in
+                marker = value
+            }
+            .overlay(alignment: .bottomLeading) {
+                Capsule()
+                    .fill(color.opacity(0.32))
+                    .frame(width: marker.width, height: marker.height)
+                    .offset(x: marker.minX, y: -1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+    }
+}

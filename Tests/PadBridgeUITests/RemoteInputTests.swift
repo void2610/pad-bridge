@@ -1326,7 +1326,8 @@ final class RemoteInputTests: XCTestCase {
         }
         XCTAssertTrue(key.isHittable)
         host.clear()
-        key.press(forDuration: 0.92)
+        // 横に払った直後、iOS が長押しをスクロールバーのドラッグとして奪っていた位置。
+        key.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.82)).press(forDuration: 0.92)
         let repeats = host.events.filter { if case .key = $0 { true } else { false } }
         XCTAssertGreaterThanOrEqual(repeats.count, 4)
         XCTAssertEqual(repeats, (0 ..< repeats.count / 2).flatMap { _ in RemoteKeys.tap(usage: 0x2D) })

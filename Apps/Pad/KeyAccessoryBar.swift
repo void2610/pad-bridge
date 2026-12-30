@@ -138,7 +138,8 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         // 縦向きなどで幅が足りなくても、全部のキーに横スクロールで届くようにする
         let scroll = KeyScrollView()
         scroll.accessibilityIdentifier = "keyboard-keys"
-        scroll.showsHorizontalScrollIndicator = true
+        // iOS のスクロールバーは横に払った直後の長押しをドラッグとして受け取る。
+        scroll.showsHorizontalScrollIndicator = false
         // 既定ではスクロールかどうかの判定中にキーの押下が遅れ、短く押すと押下表示がほとんど出ない
         scroll.delaysContentTouches = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -267,6 +268,20 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
 
 /// キーの上から触れ始めても横スクロールできるようにする。
 private final class KeyScrollView: UIScrollView {
+    private let marker = UIView()
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if marker.superview == nil {
+            marker.backgroundColor = .white.withAlphaComponent(0.32)
+            marker.layer.cornerRadius = 1
+            marker.isUserInteractionEnabled = false
+            addSubview(marker)
+        }
+        let frame = BridgeStyle.scrollMarker(visible: bounds.width, content: contentSize.width, offset: contentOffset.x)
+        marker.frame = frame.offsetBy(dx: bounds.minX, dy: bounds.maxY - frame.height - 1)
+    }
+
     override func touchesShouldCancel(in _: UIView) -> Bool {
         true
     }

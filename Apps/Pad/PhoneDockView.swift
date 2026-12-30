@@ -127,8 +127,9 @@ struct PhoneDockView: View {
                         .scrollTargetLayout()
                     }
                     .accessibilityIdentifier("running-apps")
-                    .scrollTargetBehavior(.viewAligned)
-                    .scrollIndicators(.hidden)
+                    // 狭い Dock でもフリックの速さに合わせて先へ進み、アイコン単位で止める。
+                    .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+                    .modifier(BarScrollPosition())
                     .onChange(of: dock.frontmost, initial: true) { _, id in
                         if let id { reader.scrollTo(id) }
                     }
