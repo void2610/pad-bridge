@@ -215,6 +215,8 @@ struct FloatingControls: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Circle())
             }
+            // Dock から開くとき、メニューのアニメーションを背後のマテリアルと分ける。
+            .compositingGroup()
             .accessibilityLabel("その他")
             .accessibilityIdentifier("session-menu")
             .sheet(isPresented: $isShowingTransfer) {
