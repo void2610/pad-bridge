@@ -654,7 +654,7 @@ final class HostSession {
                     return
                 }
             case .denied:
-                microphoneNotice = "iPad のマイクへのアクセスが許可されていないため、Mac のマイクで音声入力します。設定の「PadBridge」でマイクを許可してください。"
+                microphoneNotice = "Mac のマイクで音声入力します。この端末のマイクを使うには、設定の「PadBridge」でマイクを許可してください。"
             }
             send(.voiceInput(isActive: true))
         }
@@ -671,7 +671,7 @@ final class HostSession {
         BackgroundAudio.shared.macAudio.setSuppressed(microphone.isRunning)
         if !microphone.isRunning {
             // 電話のあとや、ほかのアプリがマイクを使っているときは開始できない。黙って Mac の無音を音声入力させない
-            microphoneNotice = "iPad のマイクを開始できなかったため、Mac のマイクで音声入力します。"
+            microphoneNotice = "この端末のマイクを開始できなかったため、Mac のマイクで音声入力します。"
         }
     }
 
@@ -710,9 +710,9 @@ final class HostSession {
         BackgroundAudio.shared.stop()
     }
 
-    /// 「この端末に切り替える」を押した。Mac は接続中の端末を切断し、この端末とつなぐ。
-    func takeOver() {
-        guard !isClosed else { return }
+    /// 確認中に接続先が空いたり、使用中の端末名が変わったりしたら古い確認は使わない。
+    func takeOver(from deviceName: String) {
+        guard !isClosed, isForeground, isHostBusy, busyDeviceName == deviceName else { return }
         retryTask?.cancel()
         retryTask = nil
         connectControl(takingOver: true)

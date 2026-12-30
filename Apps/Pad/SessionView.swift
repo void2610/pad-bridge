@@ -12,6 +12,7 @@ struct SessionView: View {
     let session: HostSession
     @State private var isTyping = false
     @State private var sheet: SessionSheet?
+    @State private var switchingFrom: String?
     // ロックや専用画面への切り替えでバー自体が一旦消えても、同じ接続では折り畳みを維持する。
     @State private var collapsed = false
     @AppStorage("showPinnedActions") private var showsPinned = false
@@ -100,8 +101,12 @@ struct SessionView: View {
             if !active { session.resetInputPoint() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background, sheet != .transfer { sheet = nil }
+            if phase == .background {
+                switchingFrom = nil
+                if sheet != .transfer { sheet = nil }
+            }
         }
+        .onChange(of: session.busyDeviceName) { _, _ in switchingFrom = nil }
         .onChange(of: session.shownDisplayID) { _, _ in
             if sheet == .composer { sheet = nil }
         }
@@ -247,9 +252,11 @@ struct SessionView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                    if session.isHostBusy, session.busyDeviceName != nil {
-                        Button("この端末に切り替える") { session.takeOver() }
+                    if session.isHostBusy, let name = session.busyDeviceName {
+                        Button("この端末に切り替える") { switchingFrom = name }
                             .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                            .accessibilityIdentifier("switch-device")
                     }
                 }
                 Button("接続先一覧に戻る", action: model.disconnect)
@@ -269,6 +276,14 @@ struct SessionView: View {
         .defaultScrollAnchor(.center, for: .alignment)
         .background(Color.black.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
+        .alert("この端末に切り替えますか？", isPresented: Binding(
+            get: { switchingFrom != nil }, set: { if !$0 { switchingFrom = nil } }
+        ), presenting: switchingFrom) { name in
+            Button("切り替える", role: .destructive) { session.takeOver(from: name) }
+            Button("キャンセル", role: .cancel) {}
+        } message: { name in
+            Text("「\(name)」の接続が切れます。")
+        }
     }
 
     private var busyMessage: String {

@@ -33,6 +33,7 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     private var holdNextStream = false
     private var skipWelcome = false
     private var delayDisplays = false
+    private var busyDevice: String?
     private let windows: Bool
     private let tracksCursor: Bool
     private let numbersClicks: Bool
@@ -114,6 +115,7 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     func delayNextFocus() { queue.sync { delayFocus = true } }
     func queueOldReply(_ reply: ControlMessage) { queue.sync { delayedFocusReply = reply } }
     func ignoreCanvases(_ count: Int) { queue.sync { ignoredCanvases = count } }
+    func markBusy(by name: String) { queue.sync { busyDevice = name } }
     func disconnectControl(skipNextWelcome: Bool = false, delayNextDisplays: Bool = false) {
         queue.sync {
             skipWelcome = skipNextWelcome
@@ -157,8 +159,14 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     private func receive(_ message: ControlMessage, on channel: MessageChannel) {
         messages.append(message)
         switch message {
-        case .hello(.control, _, _, _):
+        case .hello(.control, _, _, _), .takeOver:
             control = channel
+            if case .takeOver = message { busyDevice = nil }
+            if let busyDevice {
+                channel.send(.control(.hostBusyBy(deviceName: busyDevice)))
+                channel.send(.control(.hostBusy))
+                return
+            }
             if skipWelcome {
                 skipWelcome = false
                 return

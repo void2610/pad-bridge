@@ -83,6 +83,38 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertEqual(host.cursorClicks, [host.cursorPosition])
     }
 
+    func testSwitchDeviceRequiresCurrentConfirmation() throws {
+        // 127.0.0.1 のテスト用 Host だけに接続する。実機には切り替え要求を送らない。
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        host.clear()
+        host.markBusy(by: "Studio")
+        host.disconnectControl()
+        let change = app.buttons["switch-device"]
+        let alert = app.alerts.firstMatch
+        func requests() -> Int { host.events.filter { if case .takeOver = $0 { return true }; return false }.count }
+        XCTAssertTrue(change.waitForExistence(timeout: 5))
+        XCTAssertFalse(mode.exists)
+        change.tap()
+        XCTAssertTrue(alert.staticTexts["「Studio」の接続が切れます。"].waitForExistence(timeout: 4))
+        alert.buttons["キャンセル"].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 4))
+        XCTAssertEqual(requests(), 0)
+        change.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 4))
+        host.markBusy(by: "Office")
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 8))
+        XCTAssertEqual(requests(), 0)
+        change.tap()
+        XCTAssertTrue(alert.staticTexts["「Office」の接続が切れます。"].waitForExistence(timeout: 4))
+        photo("confirm-device")
+        alert.buttons["切り替える"].tap()
+        XCTAssertTrue(mode.waitForExistence(timeout: 5))
+        XCTAssertEqual(requests(), 1)
+        XCTAssertTrue(waitUntil { host.videoConnections == 1 })
+    }
+
     func testTrackpadWaitsForDisplayWhenVideoArrivesFirst() throws {
         let host = try LoopbackHost(tracksCursor: true)
         defer { app.terminate(); host.stop() }
