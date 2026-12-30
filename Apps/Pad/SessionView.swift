@@ -39,9 +39,9 @@ struct SessionView: View {
                     }
                     if session.showsDock {
                         if session.phoneReady {
-                            FloatingControls(model: model, session: session, isTyping: $isTyping, openPanel: openPanel,
-                                             docked: true, controlsAbove: hasSpace)
-                                .frame(height: 62)
+                            FloatingControls(model: model, session: session, isTyping: $isTyping, openPanel: openPanel, composeText: composeText,
+                                             docked: true)
+                                .frame(height: BridgeStyle.dockHeight)
                         } else {
                             // 画面生成中にはアプリ一覧を要求しない。高さは Dock と同じに保つ。
                             HStack {
@@ -49,33 +49,27 @@ struct SessionView: View {
                                 Text("Mac に専用画面を準備中…").font(.callout)
                             }
                             .frame(maxWidth: .infinity)
-                            .frame(height: 62)
-                            .background(.regularMaterial)
+                            .frame(height: BridgeStyle.dockHeight)
+                            .foregroundStyle(.white)
+                            .tint(.white)
+                            .background(BridgeStyle.chrome)
                         }
                     }
                 }
                 .ignoresSafeArea(.container, edges: top > 0 && canIgnoreStatusBarInset ? .top : [])
-                // 上端の余白に 44pt のボタンが左右とも収まる端末だけ。横画面では Dock に戻す。
+                // 切り欠きの左右は状態表示のみ。端末を持ち替えずに操作できるようにボタンは Dock に置く。
                 if hasSpace, session.showsDock, session.phoneReady {
-                    HStack {
-                        RemoteKeyboardButton(isTyping: $isTyping)
-                            .background(.white.opacity(0.15), in: Circle())
-                        Spacer()
-                        TouchModeButton(session: session, showTitle: true)
-                            .background(.white.opacity(0.15), in: Capsule())
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18)
-                    .frame(height: top)
+                    PhoneStatus(session: session)
+                        .frame(height: top)
                     .offset(y: -top)
                 }
             }
             // キーボードが出入りするたびに Mac のディスプレイを作り直さない。
             .ignoresSafeArea((session.phoneMode && session.supportsWorkspace) || showsPinned ? .keyboard : .all)
             statusOverlay
-            if !session.showsDock || !session.phoneReady {
-                FloatingControls(model: model, session: session, isTyping: $isTyping, openPanel: openPanel)
-                    .padding(.bottom, isTyping ? 0 : (session.showsDock ? 62 : 0) + (showsPinned ? 48 : 0))
+            if session.phase == .connected, !session.isMacScreenLocked, !session.showsDock || !session.phoneReady {
+                FloatingControls(model: model, session: session, isTyping: $isTyping, openPanel: openPanel, composeText: composeText)
+                    .padding(.bottom, isTyping ? 0 : (session.showsDock ? BridgeStyle.dockHeight : 0) + (showsPinned ? 48 : 0))
             }
             DirectTypingField(session: session, isActive: $isTyping, isComposing: $isComposing, openPanel: openPanel)
                 .frame(width: 1, height: 1)
@@ -102,10 +96,12 @@ struct SessionView: View {
         }
         .onChange(of: session.shownDisplayID) { _, _ in isComposing = false }
         .onChange(of: session.isMacScreenLocked) { _, locked in
-            if locked { isComposing = false; showsPanel = false }
+            if locked { isTyping = false; isComposing = false; showsPanel = false }
         }
         .onChange(of: session.keyboardRequest) { _, _ in
-            if !session.transfer.isBusy, !isComposing, !showsPanel { isTyping = true }
+            if session.phase == .connected, !session.isMacScreenLocked, !session.transfer.isBusy, !isComposing, !showsPanel {
+                isTyping = true
+            }
         }
         .onChange(of: session.supportsWorkspace) { _, available in
             if !available { isTyping = false }
@@ -129,76 +125,132 @@ struct SessionView: View {
         .statusBarHidden()
     }
 
+    private func composeText() {
+        guard session.activeInputGeneration != nil, !session.transfer.isBusy else { return }
+        session.resetInputPoint()
+        isTyping = false
+        isComposing = true
+    }
+
     private func openPanel() {
         session.resetInputPoint()
         isTyping = false
         showsPanel = true
     }
 
-    // ロック中は macOS が画面キャプチャとロック画面への合成を制限するので、黒いまま止まっている理由を表示する
-    private var lockNotice: String? {
-        session.isMacScreenLocked
-            ? (session.isWindows
-                ? "PC の画面がロックされています。ロック中は映像が止まり、iPad からの入力が反映されないことがあります。"
-                : "Mac の画面がロックされています。ロック中は映像が止まり、iPad からの入力が反映されないことがあります。")
-            : nil
-    }
-
     @ViewBuilder
     private var statusOverlay: some View {
-        VStack {
-            ForEach([permissionNotice, relayNotice, session.isWindows ? nil : session.microphoneNotice, lockNotice].compactMap(\.self), id: \.self) { notice in
-                Label(notice, systemImage: "exclamationmark.triangle.fill")
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
-            }
-            ForEach(session.notices) { notice in
-                Label(notice.text, systemImage: notice.systemImage)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
-                    .transition(.opacity)
-            }
-            Spacer()
-        }
-        .padding()
-        .animation(.easeInOut(duration: 0.2), value: session.notices)
-        .allowsHitTesting(false)
         switch session.phase {
         case .connecting:
-            connectingView("\(session.host.name) に接続中…")
+            connectingView("接続中…")
         case .reconnecting:
-            connectingView("\(session.host.name) に再接続中…")
+            connectingView("再接続中…")
         case .connected:
-            if session.isRecoveringVideo, !session.isMacScreenLocked, session.hostStatus?.canCaptureScreen == true {
-                ProgressView("映像を再取得中…")
-                    .padding()
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-                    .allowsHitTesting(false)
-            }
-        }
-    }
-
-    private func connectingView(_ title: String) -> some View {
-        VStack(spacing: 10) {
-            ProgressView(title)
-            if session.isHostBusy || session.isUnreachable {
-                Text(session.isHostBusy
-                    ? busyMessage
-                    : "接続先に接続できません。接続先がスリープしていないか、接続先で PadBridge Host が起動しているかを確認してください。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            if session.isMacScreenLocked {
+                Color.black.ignoresSafeArea()
+                ScrollView {
+                    VStack(spacing: 12) {
+                        Image(systemName: "lock.fill").font(.largeTitle)
+                        Text(session.isWindows ? "PC がロックされています" : "Mac がロックされています")
+                            .font(.headline)
+                        Text("接続先でロックを解除すると再開します。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button("切断", action: model.disconnect)
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            .tint(BridgeStyle.highlight)
+                    }
+                    .frame(maxWidth: .infinity)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 360)
-                if session.isHostBusy, session.busyDeviceName != nil {
-                    Button("この端末に切り替える") { session.takeOver() }
-                        .buttonStyle(.borderedProminent)
+                    .padding()
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .defaultScrollAnchor(.center, for: .alignment)
+                .environment(\.colorScheme, .dark)
+            } else {
+                VStack {
+                    ForEach([permissionNotice, relayNotice, session.isWindows ? nil : session.microphoneNotice].compactMap(\.self), id: \.self) { notice in
+                        banner(notice, symbol: "exclamationmark.triangle.fill", warning: true)
+                    }
+                    ForEach(session.notices) { notice in
+                        banner(notice.text, symbol: notice.systemImage)
+                    }
+                    Spacer()
+                }
+                .padding()
+                .animation(.easeInOut(duration: 0.2), value: session.notices)
+                .allowsHitTesting(false)
+                if session.isRecoveringVideo, session.hostStatus?.canCaptureScreen == true {
+                    ProgressView("映像を再取得中…")
+                        .padding()
+                        .background(.regularMaterial, in: .rect(cornerRadius: 16))
+                        .allowsHitTesting(false)
                 }
             }
         }
-        .padding()
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func banner(_ text: String, symbol: String, warning: Bool = false) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .foregroundStyle(warning ? .yellow : BridgeStyle.highlight)
+                .accessibilityHidden(true)
+            Text(text).font(.subheadline.weight(.medium))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .foregroundStyle(.white)
+        .background(BridgeStyle.chrome.opacity(0.96), in: .rect(cornerRadius: 18))
+        .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.15)) }
+        .frame(maxWidth: 540)
+        .transition(.opacity)
+    }
+
+    private func connectingView(_ title: String) -> some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                BridgeMark()
+                Text(session.host.displayName)
+                    .font(.title3.bold())
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                HStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text(session.isHostBusy ? "ほかの端末が使用中です" : title)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                if session.isHostBusy || session.isUnreachable {
+                    Text(session.isHostBusy
+                        ? busyMessage
+                        : "接続先の電源とネットワーク、PadBridge Host が起動しているかを確認してください。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if session.isHostBusy, session.busyDeviceName != nil {
+                        Button("この端末に切り替える") { session.takeOver() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+                Button("接続先一覧に戻る", action: model.disconnect)
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .tint(BridgeStyle.highlight)
+                    .accessibilityIdentifier("cancel-connection")
+            }
+            .padding(24)
+            .frame(maxWidth: 380)
+            .background(BridgeStyle.chrome, in: .rect(cornerRadius: 28))
+            .overlay { RoundedRectangle(cornerRadius: 28).strokeBorder(.white.opacity(0.14)) }
+            .frame(maxWidth: .infinity)
+            .padding()
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .defaultScrollAnchor(.center, for: .alignment)
+        .background(Color.black.ignoresSafeArea())
+        .environment(\.colorScheme, .dark)
     }
 
     private var busyMessage: String {
@@ -222,14 +274,48 @@ struct SessionView: View {
         // マイクと Typeless の案内は Windows では出さない
         guard let status = session.hostStatus, !session.isWindows else { return nil }
         if !status.canRelayMicrophone {
-            return "iPad のマイクを Mac で使うには、Mac で「PadBridge Host」に「システムオーディオの録音」を許可してください。"
+            return "この端末のマイクを Mac で使うには、Mac で「PadBridge Host」に「システムオーディオの録音」を許可してください。"
         }
         if status.typelessUsesOtherMicrophone {
-            return "Typeless が iPad 以外のマイクで音声入力していました。Typeless のマイク設定が「自動検出」の場合は、この音声入力のあと Mac が「PadBridge iPad マイク」に切り替えます (Typeless で選択したマイクは変更しません)。"
+            return "Typeless が別のマイクで音声入力していました。Typeless のマイク設定が「自動検出」の場合は、この音声入力のあと Mac が「PadBridge iPad マイク」に切り替えます (Typeless で選択したマイクは変更しません)。"
         }
         if status.typelessCannotReadPadMicrophone {
-            return "Typeless が iPad のマイクを使用できません。Mac で「画面とシステムオーディオの録音」の設定を開いたので、下の「システムオーディオ録音のみ」の「＋」から Typeless を追加してください。"
+            return "Typeless がこの端末のマイクを使用できません。Mac で「画面とシステムオーディオの録音」の設定を開いたので、下の「システムオーディオ録音のみ」の「＋」から Typeless を追加してください。"
         }
         return nil
+    }
+}
+
+private struct PhoneStatus: View {
+    let session: HostSession
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Group {
+                if let app = session.dock.running.first(where: { $0.id == session.dock.frontmost }) {
+                    Text(app.name).fontWeight(.semibold).truncationMode(.tail)
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Color.clear.frame(width: 156)
+            Group {
+                if let delay = session.videoStats?.roundTripMillis {
+                    Label("\(delay) ms", systemImage: "waveform.path.ecg")
+                        .monospacedDigit()
+                        .accessibilityLabel("往復遅延 \(delay) ミリ秒")
+                } else {
+                    Label("専用画面", systemImage: "iphone")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .font(.caption)
+        .foregroundStyle(.white.opacity(0.86))
+        .lineLimit(1)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+        .padding(.horizontal, 24)
+        .allowsHitTesting(false)
     }
 }

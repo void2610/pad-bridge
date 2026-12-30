@@ -960,6 +960,8 @@ final class HostSession {
         case let .macScreenLocked(isLocked):
             isMacScreenLocked = isLocked
             if isLocked {
+                // 操作バーが消える前に、この端末で開始した音声入力だけを終了する。
+                stopVoiceInputStartedHere()
                 commitAppSwitch()
                 // 修飾キーを押している途中のドラッグも、Mac 側でキーとボタンを一緒に離す。
                 send(.releaseHeldInput)

@@ -53,6 +53,7 @@ final class PushToTalkButton: UIButton {
     init() {
         super.init(frame: .zero)
         accessibilityLabel = "Typeless"
+        accessibilityHint = "タップで音声入力を開始または終了します。長押しすると押している間だけ入力します。"
         levelRing.fillColor = nil
         levelRing.strokeColor = UIColor.systemRed.withAlphaComponent(0.45).cgColor
         levelRing.opacity = 0
@@ -140,7 +141,8 @@ final class PushToTalkButton: UIButton {
         configuration.cornerStyle = .capsule
         configuration.image = UIImage(systemName: isVoiceInputActive ? "waveform" : "mic.fill")
         configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(weight: .semibold)
-        configuration.baseBackgroundColor = isVoiceInputActive ? .systemRed : .tintColor
+        configuration.baseBackgroundColor = isVoiceInputActive ? .systemRed : UIColor(red: 0.14, green: 0.19, blue: 0.29, alpha: 1)
+        configuration.baseForegroundColor = isVoiceInputActive ? .white : UIColor(red: 0.64, green: 0.82, blue: 1, alpha: 1)
         configuration.contentInsets = .zero
         self.configuration = configuration
         accessibilityValue = isVoiceInputActive ? "音声入力中" : nil

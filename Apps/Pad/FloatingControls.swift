@@ -23,8 +23,10 @@ struct FloatingControls: View {
     let session: HostSession
     @Binding var isTyping: Bool
     let openPanel: () -> Void
+    let composeText: () -> Void
     var docked = false
-    var controlsAbove = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var collapsed = false
     @AppStorage("floatingControlsCorner") private var cornerName = Corner.bottomTrailing.rawValue
     @State private var dragOffset = CGSize.zero
     @GestureState private var isDragging = false
@@ -35,15 +37,18 @@ struct FloatingControls: View {
     var body: some View {
         GeometryReader { proxy in
             if docked {
-                HStack(spacing: 4) {
+                HStack(spacing: 0) {
                     PhoneDockView(dock: session.dock)
-                    Divider().frame(height: 30)
-                    controls(compact: proxy.size.width < 620, width: proxy.size.width)
+                    Rectangle().fill(.white.opacity(0.18))
+                        .frame(width: 1, height: 30)
+                        .padding(.horizontal, 4)
+                    controls(width: proxy.size.width)
                         .fixedSize()
                 }
-                .padding(.trailing, 6)
-                .frame(height: 62)
-                .background(.regularMaterial)
+                .padding(.horizontal, 5)
+                .frame(height: BridgeStyle.dockHeight)
+                .background(BridgeStyle.chrome.ignoresSafeArea(.container, edges: [.horizontal, .bottom]))
+                .overlay(alignment: .top) { Divider().overlay(.white.opacity(0.12)) }
             } else {
                 floatingPanel(in: proxy)
             }
@@ -51,33 +56,52 @@ struct FloatingControls: View {
     }
 
     private func floatingPanel(in proxy: GeometryProxy) -> some View {
-        controls(compact: proxy.size.width < 360 || proxy.size.height < 180, width: proxy.size.width)
-            .padding(4)
-            .background(.regularMaterial, in: Capsule())
-            .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
-            .padding(.horizontal, min(Self.margin, max(0, (proxy.size.width - 292) / 2)))
-            .padding(.vertical, verticalMargin(in: proxy))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner.alignment)
-            .offset(dragOffset)
-            .gesture(
-                DragGesture(minimumDistance: 12, coordinateSpace: .local)
-                    .updating($isDragging) { _, state, _ in state = true }
-                    .onChanged { dragOffset = $0.translation }
-                    .onEnded { value in
-                        // 指を離した位置に近い隅へ吸い付かせる
-                        let isLeading = value.location.x < proxy.size.width / 2
-                        let isTop = value.location.y < proxy.size.height / 2
-                        withAnimation(.spring(duration: 0.3)) {
-                            cornerName = (isTop ? (isLeading ? Corner.topLeading : .topTrailing) : (isLeading ? .bottomLeading : .bottomTrailing)).rawValue
-                            dragOffset = .zero
-                        }
-                    }
-            )
-            // コントロールセンターを引き出すなどでシステムにドラッグを奪われると onEnded が呼ばれず、ずらしたまま残るので元の隅へ戻す
-            .onChange(of: isDragging) { _, isDragging in
-                guard !isDragging, dragOffset != .zero else { return }
-                withAnimation(.spring(duration: 0.3)) { dragOffset = .zero }
+        HStack(spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { collapsed.toggle() }
+            } label: {
+                Image(systemName: collapsed ? "slider.horizontal.3" : "chevron.compact.backward")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.white.opacity(collapsed ? 1 : 0.7))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(collapsed ? "操作バーを表示" : "操作バーを畳む")
+            .accessibilityIdentifier(collapsed ? "expand-controls" : "collapse-controls")
+            .disabled(session.isVoiceInputActive)
+            if !collapsed || session.isVoiceInputActive {
+                controls(width: proxy.size.width)
+            }
+        }
+        .fixedSize()
+        .padding(6)
+        .background(BridgeStyle.chrome.opacity(0.96), in: .rect(cornerRadius: 23))
+        .overlay { RoundedRectangle(cornerRadius: 23).strokeBorder(.white.opacity(0.18)) }
+        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+        .padding(.horizontal, min(Self.margin, max(0, (proxy.size.width - 276) / 2)))
+        .padding(.vertical, verticalMargin(in: proxy))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: corner.alignment)
+        .offset(dragOffset)
+        .gesture(
+            DragGesture(minimumDistance: 12, coordinateSpace: .local)
+                .updating($isDragging) { _, state, _ in state = true }
+                .onChanged { dragOffset = $0.translation }
+                .onEnded { value in
+                    // 指を離した位置に近い隅へ吸い付かせる
+                    let isLeading = value.location.x < proxy.size.width / 2
+                    let isTop = value.location.y < proxy.size.height / 2
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.3)) {
+                        cornerName = (isTop ? (isLeading ? Corner.topLeading : .topTrailing) : (isLeading ? .bottomLeading : .bottomTrailing)).rawValue
+                        dragOffset = .zero
+                    }
+                }
+        )
+        // コントロールセンターを引き出すなどでシステムにドラッグを奪われると onEnded が呼ばれず、ずらしたまま残るので元の隅へ戻す
+        .onChange(of: isDragging) { _, isDragging in
+            guard !isDragging, dragOffset != .zero else { return }
+            withAnimation(reduceMotion ? nil : .spring(duration: 0.3)) { dragOffset = .zero }
+        }
     }
 
     private static let reservedShortcuts: [(title: String, usage: Int)] = [
@@ -104,8 +128,8 @@ struct FloatingControls: View {
     }
 
     private static let margin: CGFloat = 16
-    // ボタン 44pt と上下の余白 4pt ずつ
-    private static let panelHeight: CGFloat = 52
+    // ボタン 44pt と上下の余白 6pt ずつ
+    private static let panelHeight: CGFloat = 56
 
     /// Mac の画面が iPad より横長だと、上下に黒い帯ができる (16:9 の外部ディスプレイなら横向きで 78pt)。
     /// パネルが帯に収まるなら、Mac の画面の端に重ならないよう帯の中に置く。
@@ -121,68 +145,39 @@ struct FloatingControls: View {
         return min(Self.margin + edgeInset, (band - Self.panelHeight) / 2) - edgeInset
     }
 
-    private func controls(compact: Bool, width: CGFloat) -> some View {
-        // 検索ボタンの左に少なくとも 2 個のアプリアイコンを残す。
-        let showPanel = docked ? (controlsAbove || width >= 420) : width >= 280
-        // 7 個のボタンとモード名、ボタン間の余白、カプセル両端の余白まで確保する。
-        let showSwitcher = !compact && (docked || width >= 410)
-        return HStack(spacing: 4) {
-            // Typeless で話したあとにそのまま送れるよう、キーボードを出さなくても押せる場所に置く
-            if !compact {
-                PanelButton(title: "Enter", systemImage: "return", isActive: false) {
-                    session.tapKey(usage: HIDUsage.returnKey)
+    @ViewBuilder private var keyboardSettings: some View {
+        Toggle("入力欄でキーボードを開く", systemImage: "keyboard", isOn: Binding(
+            get: { session.automaticKeyboard }, set: { session.setAutomaticKeyboard($0) }
+        ))
+        Toggle("入力中も文字の大きさを保つ", systemImage: "text.magnifyingglass", isOn: Binding(
+            get: { session.keepsInputVisible }, set: { session.setKeepsInputVisible($0) }
+        ))
+    }
+
+    @ViewBuilder private var displayMenu: some View {
+        let multiple = session.displays.count > 1 && !(session.supportsWorkspace && session.phoneMode)
+        if !session.isWindows || multiple {
+            Menu(session.isWindows ? "画面" : "画面と音声", systemImage: "display") {
+                if session.supportsWorkspace && session.phoneMode {
+                    Toggle("作業領域を広げる", systemImage: "arrow.up.left.and.arrow.down.right", isOn: Binding(
+                        get: { session.moreSpace }, set: { session.setMoreSpace($0) }
+                    ))
                 }
-            }
-            // マイクと Typeless は Windows の Host が対応していないので出さない
-            if !session.isWindows {
-                TypelessButton(session: session)
-                    .frame(width: 44, height: 44)
-            }
-            if !controlsAbove {
-                RemoteKeyboardButton(isTyping: $isTyping)
-                TouchModeButton(session: session, showTitle: docked ? width >= 680 : width >= 360)
-            }
-            if showSwitcher {
-                PanelButton(title: "アプリ切替", systemImage: "rectangle.2.swap", isActive: false, action: session.switchApp)
-            }
-            if showPanel {
-                PanelButton(title: "操作パネル", systemImage: "slider.horizontal.3", isActive: false, action: openPanel)
-                    .accessibilityIdentifier("control-panel")
-            }
-            Menu {
-                if !showPanel {
-                    Button("操作パネル", systemImage: "slider.horizontal.3", action: openPanel)
+                if !session.isWindows {
+                    Toggle("Mac の音をこの端末で再生", systemImage: "speaker.wave.2", isOn: Binding(
+                        get: { session.playsMacAudio }, set: { session.setPlaysMacAudio($0) }
+                    ))
                 }
-                if compact {
-                    Button("Enter", systemImage: "return") { session.tapKey(usage: HIDUsage.returnKey) }
-                }
-                if !showSwitcher {
-                    Button("アプリ切替", systemImage: "rectangle.2.swap", action: session.switchApp)
-                }
-                Menu("指の操作", systemImage: session.touchMode.symbol) { TouchModePicker(session: session) }
-                if session.supportsWorkspace {
-                    Section {
-                        Toggle("スマホモード", systemImage: "iphone", isOn: Binding(get: { session.phoneMode }, set: { session.setPhoneMode($0) }))
-                        if session.phoneMode {
-                            Toggle("作業領域を広げる", systemImage: "arrow.up.left.and.arrow.down.right", isOn: Binding(get: { session.moreSpace }, set: { session.setMoreSpace($0) }))
-                        }
-                        Toggle("入力欄でキーボードを開く", systemImage: "keyboard", isOn: Binding(get: { session.automaticKeyboard }, set: { session.setAutomaticKeyboard($0) }))
-                        Toggle("入力中も文字の大きさを保つ", systemImage: "text.magnifyingglass", isOn: Binding(get: { session.keepsInputVisible }, set: { session.setKeepsInputVisible($0) }))
-                        Button("クリップボードとファイル", systemImage: "arrow.left.arrow.right") {
-                            isTyping = false
-                            isShowingTransfer = true
-                        }
-                    }
-                }
-                if session.displays.count > 1 && !(session.supportsWorkspace && session.phoneMode) {
+                if multiple {
                     Section("表示するディスプレイ") {
-                        Picker("表示するディスプレイ", selection: Binding(get: { session.shownDisplayID ?? 0 }, set: { session.selectDisplay($0) })) {
+                        Picker("表示するディスプレイ", selection: Binding(
+                            get: { session.shownDisplayID ?? 0 }, set: { session.selectDisplay($0) }
+                        )) {
                             ForEach(session.displays) { display in
                                 Text(display.label).tag(display.id)
                             }
                         }
                         .pickerStyle(.inline)
-                        // ディスプレイをまたいでドラッグできない代わりに、最前面のウィンドウを選んだディスプレイへ移す
                         Menu("最前面のウィンドウを移動", systemImage: "macwindow") {
                             ForEach(session.displays) { display in
                                 Button(display.label) { session.moveFrontWindow(to: display.id) }
@@ -190,31 +185,93 @@ struct FloatingControls: View {
                         }
                     }
                 }
-                if session.isWindows {
-                    Menu("Windows のショートカット", systemImage: "command") {
-                        Button("スタート") { session.showDock() }
-                        ForEach(Self.windowsShortcuts, id: \.title) { shortcut in
-                            Button(shortcut.title) { session.sendShortcut(usage: shortcut.usage, modifiers: shortcut.modifiers) }
-                        }
-                    }
-                } else {
-                    Toggle("Mac の音をこの端末で再生", systemImage: "speaker.wave.2", isOn: Binding(get: { session.playsMacAudio }, set: { session.setPlaysMacAudio($0) }))
-                    // ハードウェアキーボードで押しても iPadOS が受け取ってしまい、Mac に届かないもの
-                    Menu("Mac のショートカット", systemImage: "command") {
-                        ForEach(Self.reservedShortcuts, id: \.title) { shortcut in
-                            Button(shortcut.title) { session.sendShortcut(usage: shortcut.usage, modifiers: .command) }
-                        }
+            }
+        }
+    }
+
+    private var keyMenu: some View {
+        Menu("ショートカット", systemImage: "keyboard") {
+            Menu("指の操作", systemImage: session.touchMode.symbol) { TouchModePicker(session: session) }
+            if session.isWindows {
+                Section("Windows のショートカット") {
+                    Button("スタート") { session.showDock() }
+                    ForEach(Self.windowsShortcuts, id: \.title) { shortcut in
+                        Button(shortcut.title) { session.sendShortcut(usage: shortcut.usage, modifiers: shortcut.modifiers) }
                     }
                 }
+            } else {
+                // ハードウェアキーボードでは iPadOS が受け取ってしまうキーを送る。
+                Section("Mac のショートカット") {
+                    ForEach(Self.reservedShortcuts, id: \.title) { shortcut in
+                        Button(shortcut.title) { session.sendShortcut(usage: shortcut.usage, modifiers: .command) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func controls(width: CGFloat) -> some View {
+        // Dock ではアプリ二つと検索の 132pt、区切りと外側の 19pt を先に確保する。
+        let space = width - (docked ? 151 : 88) // 浮動時は開閉ボタンと内外の余白
+        let slots = Int(space / 44) + (session.isWindows ? 1 : 0)
+        let showPanel = slots >= 5
+        let showEnter = slots >= (docked ? 10 : 6)
+        let showSwitcher = slots >= (docked ? 11 : 7)
+        return HStack(spacing: 0) {
+            if showEnter {
+                PanelButton(title: "Enter", caption: "Enter", systemImage: "return") {
+                    session.tapKey(usage: HIDUsage.returnKey)
+                }
+            }
+            if !session.isWindows {
+                TypelessButton(session: session)
+                    .frame(width: 44, height: 44)
+            }
+            RemoteKeyboardButton(isTyping: $isTyping)
+                .contextMenu {
+                    Button("端末で入力", systemImage: "square.and.pencil", action: composeText)
+                    if session.supportsWorkspace { keyboardSettings }
+                }
+                .accessibilityHint("長押しでこの端末の日本語入力や絵文字が使えます。")
+            TouchModeButton(session: session)
+            if showSwitcher {
+                PanelButton(title: "アプリ切替", caption: "切替", systemImage: "rectangle.2.swap", action: session.switchApp)
+            }
+            if showPanel {
+                PanelButton(title: "操作パネル", caption: "操作", systemImage: "slider.horizontal.3", action: openPanel)
+                    .accessibilityIdentifier("control-panel")
+            }
+            Menu {
+                if !showPanel {
+                    Button("操作パネル", systemImage: "slider.horizontal.3", action: openPanel)
+                }
+                if !showSwitcher {
+                    ControlGroup {
+                        Button("Enter", systemImage: "return") { session.tapKey(usage: HIDUsage.returnKey) }
+                        Button("アプリ切替", systemImage: "rectangle.2.swap", action: session.switchApp)
+                        Button("全体を表示", systemImage: WorkShortcut.fit.label.image) { session.performShortcut(.fit) }
+                    }
+                    .controlGroupStyle(.compactMenu)
+                }
+                if session.supportsWorkspace {
+                    Toggle("スマホモード", systemImage: "iphone", isOn: Binding(
+                        get: { session.phoneMode }, set: { session.setPhoneMode($0) }
+                    ))
+                    Button("クリップボードとファイル", systemImage: "arrow.left.arrow.right") {
+                        isTyping = false
+                        isShowingTransfer = true
+                    }
+                }
+                displayMenu
+                keyMenu
+                Divider()
                 Button("操作一覧", systemImage: "hand.tap") { isShowingGuide = true }
                 Button("接続状況", systemImage: "gauge.with.dots.needle.33percent") { isShowingStats = true }
                 Button("切断", systemImage: "xmark.circle", role: .destructive, action: model.disconnect)
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
+                RemoteControlLabel(title: "その他", symbol: "ellipsis")
             }
+            .menuOrder(.fixed)
             // Dock から開くとき、メニューのアニメーションを背後のマテリアルと分ける。
             .compositingGroup()
             .accessibilityLabel("その他")
@@ -232,26 +289,47 @@ struct FloatingControls: View {
                 ConnectionStatsView(session: session)
             }
         }
-        .foregroundStyle(.primary)
+    }
+}
+
+/// 同じ並びとキャプションをミラーリングとスマホモードの両方で使う。
+struct RemoteControlLabel: View {
+    let title: String
+    let symbol: String
+    var highlighted = false
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: .medium))
+                .frame(height: 20)
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .frame(width: 44, height: 44)
+        .foregroundStyle(highlighted ? BridgeStyle.highlight : .white)
+        .background(highlighted ? BridgeStyle.highlight.opacity(0.16) : .clear, in: .rect(cornerRadius: 12))
+        .contentShape(Rectangle())
     }
 }
 
 private struct PanelButton: View {
     let title: String
+    let caption: String
     let systemImage: String
-    let isActive: Bool
+    var isActive = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.body.weight(.semibold))
-                .frame(width: 44, height: 44)
-                .background(isActive ? Color.accentColor.opacity(0.3) : .clear, in: Circle())
-                .contentShape(Circle())
+            RemoteControlLabel(title: caption, symbol: systemImage, highlighted: isActive)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
+        .accessibilityShowsLargeContentViewer { Label(title, systemImage: systemImage) }
     }
 }
 
@@ -270,22 +348,19 @@ private struct TouchModePicker: View {
 
 struct TouchModeButton: View {
     let session: HostSession
-    var showTitle = false
+    private var title: String {
+        switch session.touchMode {
+        case .scroll: "直接"
+        case .drag: "ドラッグ"
+        case .trackpad: "パッド"
+        }
+    }
 
     var body: some View {
         Menu {
             TouchModePicker(session: session)
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: session.touchMode.symbol).font(.body.weight(.semibold))
-                if showTitle {
-                    Text(session.touchMode == .trackpad ? "パッド" : "直接")
-                        .font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.7)
-                }
-            }
-            .frame(width: showTitle ? 78 : 44, height: 44)
-            .background(session.touchMode == .trackpad ? Color.accentColor.opacity(0.28) : .clear, in: Capsule())
-            .contentShape(Capsule())
+            RemoteControlLabel(title: title, symbol: session.touchMode.symbol, highlighted: true)
         } primaryAction: {
             session.toggleTrackpad()
         }
@@ -303,7 +378,7 @@ struct RemoteKeyboardButton: View {
 
     var body: some View {
         PanelButton(title: isTyping ? "キーボードを閉じる" : "キーボード",
-                    systemImage: isTyping ? "keyboard.chevron.compact.down" : "keyboard", isActive: isTyping) {
+                    caption: isTyping ? "閉じる" : "入力", systemImage: isTyping ? "keyboard.chevron.compact.down" : "keyboard", isActive: isTyping) {
             isTyping.toggle()
         }
         .accessibilityIdentifier("remote-keyboard")
