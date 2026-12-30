@@ -81,6 +81,33 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertEqual(host.cursorClicks, [host.cursorPosition])
     }
 
+    func testShortAndLongAppSwitchesKeepOneControlConnection() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        enterPhoneMode()
+        let center = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        // 戻ってからもしばらく経って音声出力の起動が失敗する場合がある。
+        // 長く離れた後も同じプロセス・接続で短い往復と入力を続ける。
+        for seconds: TimeInterval in [0.3, 0.3, 6, 0.3, 0.3] {
+            host.clear()
+            XCUIDevice.shared.press(.home)
+            XCTAssertTrue(app.wait(for: .runningBackground, timeout: 6))
+            XCTAssertTrue(waitUntil { host.events.contains(.releaseHeldInput) })
+            XCTAssertFalse(waitUntil(timeout: seconds) { host.videoConnections > 0 })
+            app.activate()
+            XCTAssertTrue(waitUntil { host.videoConnections == 1 })
+            XCTAssertTrue(mode.wait(for: \.isHittable, toEqual: true, timeout: 4))
+            XCTAssertTrue(app.buttons["Safari"].isHittable)
+            center.tap()
+            XCTAssertEqual(host.controlConnections, 0)
+            XCTAssertEqual(host.events.compactMap { event -> Bool? in
+                if case let .mouseButton(.left, down, _) = event { return down }
+                return nil
+            }, [true, false])
+        }
+    }
+
     func testBackgroundNetworkLossResumesVideoOnlyInForeground() throws {
         let host = try LoopbackHost(tracksCursor: true)
         defer { app.terminate(); host.stop() }
