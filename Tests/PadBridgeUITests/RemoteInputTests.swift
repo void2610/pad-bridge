@@ -540,8 +540,11 @@ final class RemoteInputTests: XCTestCase {
     }
 
     private func reveal(_ element: XCUIElement) {
+        // iPad の接続前は、設定シートの背後にある接続先一覧も検索結果に含まれる。
+        guard let list = app.collectionViews.allElementsBoundByIndex.first(where: \.isHittable) else {
+            return XCTFail("操作パネルの一覧が見つかりません")
+        }
         // 勢いを付けてスクロールすると、小さな画面では目的の行を飛び越してしまう。
-        let list = app.collectionViews.firstMatch
         let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
         let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
         for _ in 0 ..< 8 {
