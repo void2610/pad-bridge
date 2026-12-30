@@ -108,7 +108,7 @@ final class PadPhoneDock {
 
 struct PhoneDockView: View {
     let dock: PadPhoneDock
-    @State private var isShowingApps = false
+    let openApps: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
@@ -137,19 +137,13 @@ struct PhoneDockView: View {
                     }
                 }
             }
-            Button {
-                dock.loadCatalog()
-                isShowingApps = true
-            } label: {
+            Button(action: openApps) {
                 RemoteControlLabel(title: "アプリ", symbol: "magnifyingglass")
             }
             .accessibilityLabel("Mac のアプリを検索")
         }
         .buttonStyle(.plain)
         .frame(height: BridgeStyle.dockHeight)
-        .sheet(isPresented: $isShowingApps) {
-            PhoneAppSearch(dock: dock)
-        }
         .alert("アプリを開けません", isPresented: Binding(get: { dock.launchError != nil }, set: { if !$0 { dock.launchError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -199,7 +193,7 @@ private struct PhoneDockIcon: View {
     }
 }
 
-private struct PhoneAppSearch: View {
+struct PhoneAppSearch: View {
     let dock: PadPhoneDock
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize

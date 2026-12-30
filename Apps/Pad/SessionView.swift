@@ -1,13 +1,17 @@
 import PadBridgeKit
 import SwiftUI
 
-/// Mac のディスプレイを全面に表示し、操作は隅に浮かぶパネルとキーボード上部のバーにまとめる。
+enum SessionSheet: Identifiable {
+    case controls, composer, apps, guide, stats, transfer
+    var id: Self { self }
+}
+
+/// Mac の映像と操作バーを表示し、端末のシートとリモート入力のフォーカスを切り替える。
 struct SessionView: View {
     let model: AppModel
     let session: HostSession
     @State private var isTyping = false
-    @State private var isComposing = false
-    @State private var showsPanel = false
+    @State private var sheet: SessionSheet?
     @AppStorage("showPinnedActions") private var showsPinned = false
     @Environment(\.scenePhase) private var scenePhase
 
@@ -39,8 +43,7 @@ struct SessionView: View {
                     }
                     if session.showsDock {
                         if session.phoneReady {
-                            FloatingControls(model: model, session: session, isTyping: $isTyping, openPanel: openPanel, composeText: composeText,
-                                             docked: true)
+                            FloatingControls(model: model, session: session, isTyping: $isTyping, present: present, docked: true)
                                 .frame(height: BridgeStyle.dockHeight)
                         } else {
                             // 画面生成中にはアプリ一覧を要求しない。高さは Dock と同じに保つ。
@@ -61,62 +64,71 @@ struct SessionView: View {
                 if hasSpace, session.showsDock, session.phoneReady {
                     PhoneStatus(session: session)
                         .frame(height: top)
-                    .offset(y: -top)
+                        .offset(y: -top)
                 }
             }
             // キーボードが出入りするたびに Mac のディスプレイを作り直さない。
             .ignoresSafeArea((session.phoneMode && session.supportsWorkspace) || showsPinned ? .keyboard : .all)
             statusOverlay
             if session.phase == .connected, !session.isMacScreenLocked, !session.showsDock || !session.phoneReady {
-                FloatingControls(model: model, session: session, isTyping: $isTyping, openPanel: openPanel, composeText: composeText)
+                FloatingControls(model: model, session: session, isTyping: $isTyping, present: present)
                     .padding(.bottom, isTyping ? 0 : (session.showsDock ? BridgeStyle.dockHeight : 0) + (showsPinned ? 48 : 0))
             }
-            DirectTypingField(session: session, isActive: $isTyping, isComposing: $isComposing, openPanel: openPanel)
+            DirectTypingField(session: session, isActive: $isTyping, present: present)
                 .frame(width: 1, height: 1)
                 .opacity(0)
                 .allowsHitTesting(false)
         }
-        .sheet(isPresented: $showsPanel, onDismiss: {
+        .sheet(item: $sheet, onDismiss: {
+            // シートの検索欄などで外れたハードウェアキーの受け取り先を戻す。
             NotificationCenter.default.post(name: DirectTypingUIView.didEndTyping, object: nil)
-        }) {
-            ControlPanel(session: session)
-        }
-        .sheet(isPresented: $isComposing, onDismiss: {
-            // 下書きシートで外れたハードウェアキーの受け取り先も戻す。
-            NotificationCenter.default.post(name: DirectTypingUIView.didEndTyping, object: nil)
-        }) {
-            LocalTextComposer(session: session)
+        }) { sheet in
+            switch sheet {
+            case .controls: ControlPanel(session: session)
+            case .composer: LocalTextComposer(session: session)
+            case .apps: PhoneAppSearch(dock: session.dock)
+            case .guide: GestureGuideView(isWindows: session.isWindows)
+            case .stats: ConnectionStatsView(session: session)
+            case .transfer: TransferView(transfer: session.transfer)
+            }
         }
         .onChange(of: isTyping) { _, active in
             // すでに手で閉じていたら、その前のクリックの判定が遅れて返っても開き直さない。
             if !active { session.resetInputPoint() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { isComposing = false; showsPanel = false }
+            if phase == .background, sheet != .transfer { sheet = nil }
         }
-        .onChange(of: session.shownDisplayID) { _, _ in isComposing = false }
+        .onChange(of: session.shownDisplayID) { _, _ in
+            if sheet == .composer { sheet = nil }
+        }
+        .onChange(of: session.showsDock) { _, visible in
+            if !visible, sheet == .apps { sheet = nil }
+        }
         .onChange(of: session.isMacScreenLocked) { _, locked in
-            if locked { isTyping = false; isComposing = false; showsPanel = false }
+            if locked { isTyping = false; sheet = nil }
         }
         .onChange(of: session.keyboardRequest) { _, _ in
-            if session.phase == .connected, !session.isMacScreenLocked, !session.transfer.isBusy, !isComposing, !showsPanel {
+            if session.phase == .connected, !session.isMacScreenLocked, !session.transfer.isBusy, sheet == nil {
                 isTyping = true
             }
         }
         .onChange(of: session.supportsWorkspace) { _, available in
-            if !available { isTyping = false }
+            if !available {
+                isTyping = false
+                if sheet == .transfer { sheet = nil }
+            }
         }
         .onChange(of: session.phase) { _, phase in
             if phase != .connected {
-                showsPanel = false
                 isTyping = false
-                isComposing = false
+                sheet = nil
             }
         }
         .onChange(of: session.dock.frontmost) { previous, selected in
             if previous != nil, previous != selected {
                 isTyping = false
-                isComposing = false
+                if sheet == .composer { sheet = nil }
             }
         }
         .persistentSystemOverlays(.hidden)
@@ -125,17 +137,14 @@ struct SessionView: View {
         .statusBarHidden()
     }
 
-    private func composeText() {
-        guard session.activeInputGeneration != nil, !session.transfer.isBusy else { return }
+    private func present(_ destination: SessionSheet) {
+        guard sheet == nil, session.phase == .connected, !session.isMacScreenLocked else { return }
+        if destination == .composer, session.activeInputGeneration == nil || session.transfer.isBusy { return }
+        // タップ直後に検索などを開いたとき、遅れて届く Mac の入力欄判定でフォーカスを奪わない。
         session.resetInputPoint()
         isTyping = false
-        isComposing = true
-    }
-
-    private func openPanel() {
-        session.resetInputPoint()
-        isTyping = false
-        showsPanel = true
+        if destination == .apps { session.dock.loadCatalog() }
+        sheet = destination
     }
 
     @ViewBuilder

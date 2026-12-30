@@ -22,23 +22,19 @@ struct FloatingControls: View {
     let model: AppModel
     let session: HostSession
     @Binding var isTyping: Bool
-    let openPanel: () -> Void
-    let composeText: () -> Void
+    let present: (SessionSheet) -> Void
     var docked = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var collapsed = false
     @AppStorage("floatingControlsCorner") private var cornerName = Corner.bottomTrailing.rawValue
     @State private var dragOffset = CGSize.zero
     @GestureState private var isDragging = false
-    @State private var isShowingGuide = false
-    @State private var isShowingStats = false
-    @State private var isShowingTransfer = false
 
     var body: some View {
         GeometryReader { proxy in
             if docked {
                 HStack(spacing: 0) {
-                    PhoneDockView(dock: session.dock)
+                    PhoneDockView(dock: session.dock) { present(.apps) }
                     Rectangle().fill(.white.opacity(0.18))
                         .frame(width: 1, height: 30)
                         .padding(.horizontal, 4)
@@ -229,7 +225,7 @@ struct FloatingControls: View {
             }
             RemoteKeyboardButton(isTyping: $isTyping)
                 .contextMenu {
-                    Button("端末で入力", systemImage: "square.and.pencil", action: composeText)
+                    Button("端末で入力", systemImage: "square.and.pencil") { present(.composer) }
                     if session.supportsWorkspace { keyboardSettings }
                 }
                 .accessibilityHint("長押しでこの端末の日本語入力や絵文字が使えます。")
@@ -238,12 +234,12 @@ struct FloatingControls: View {
                 PanelButton(title: "アプリ切替", caption: "切替", systemImage: "rectangle.2.swap", action: session.switchApp)
             }
             if showPanel {
-                PanelButton(title: "操作パネル", caption: "操作", systemImage: "slider.horizontal.3", action: openPanel)
+                PanelButton(title: "操作パネル", caption: "操作", systemImage: "slider.horizontal.3") { present(.controls) }
                     .accessibilityIdentifier("control-panel")
             }
             Menu {
                 if !showPanel {
-                    Button("操作パネル", systemImage: "slider.horizontal.3", action: openPanel)
+                    Button("操作パネル", systemImage: "slider.horizontal.3") { present(.controls) }
                 }
                 if !showSwitcher {
                     ControlGroup {
@@ -258,15 +254,14 @@ struct FloatingControls: View {
                         get: { session.phoneMode }, set: { session.setPhoneMode($0) }
                     ))
                     Button("クリップボードとファイル", systemImage: "arrow.left.arrow.right") {
-                        isTyping = false
-                        isShowingTransfer = true
+                        present(.transfer)
                     }
                 }
                 displayMenu
                 keyMenu
                 Divider()
-                Button("操作一覧", systemImage: "hand.tap") { isShowingGuide = true }
-                Button("接続状況", systemImage: "gauge.with.dots.needle.33percent") { isShowingStats = true }
+                Button("操作一覧", systemImage: "hand.tap") { present(.guide) }
+                Button("接続状況", systemImage: "gauge.with.dots.needle.33percent") { present(.stats) }
                 Button("切断", systemImage: "xmark.circle", role: .destructive, action: model.disconnect)
             } label: {
                 RemoteControlLabel(title: "その他", symbol: "ellipsis")
@@ -276,18 +271,6 @@ struct FloatingControls: View {
             .compositingGroup()
             .accessibilityLabel("その他")
             .accessibilityIdentifier("session-menu")
-            .sheet(isPresented: $isShowingTransfer) {
-                TransferView(transfer: session.transfer)
-            }
-            .onChange(of: session.supportsWorkspace) { _, available in
-                if !available { isShowingTransfer = false }
-            }
-            .sheet(isPresented: $isShowingGuide) {
-                GestureGuideView(isWindows: session.isWindows)
-            }
-            .sheet(isPresented: $isShowingStats) {
-                ConnectionStatsView(session: session)
-            }
         }
     }
 }
