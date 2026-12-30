@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>PadBridge キーボード表示テスト</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui }
+  body { max-width: 32rem; margin: 1rem auto; padding: 0 1rem }
+  h1 { font-size: 1.125rem }
+  input, textarea, button, [contenteditable] {
+    display: block; box-sizing: border-box; width: 100%; margin: .5rem 0; padding: .5rem;
+    border: 1px solid #888; border-radius: .4rem; font: inherit
+  }
+</style>
+<h1>入力欄をタップすると開く</h1>
+<input id="editor" aria-label="1行" placeholder="1行" autocomplete="off">
+<textarea aria-label="複数行">編集できます</textarea>
+<div contenteditable="true">リッチテキスト</div>
+<button id="later">約0.4秒後に1行目へ移動</button>
+<h1>タップしても開かない</h1>
+<button id="keep">元の入力欄にフォーカスを残す</button>
+<input readonly aria-label="読み取り専用の1行" value="読み取り専用">
+<textarea readonly aria-label="読み取り専用の複数行">読み取り専用</textarea>
+<textarea readonly aria-label="読み取り専用の空欄"></textarea>
+<script>
+  document.querySelector('#keep').addEventListener('mousedown', event => event.preventDefault())
+  document.querySelector('#later').addEventListener('click', () => {
+    document.activeElement.blur()
+    setTimeout(() => document.querySelector('#editor').focus(), 420)
+  })
+</script>
+</html>
