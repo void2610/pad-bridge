@@ -502,10 +502,15 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertFalse(app.buttons["keyboard-dismiss"].exists)
     }
 
-    private func changeSwitch(_ name: String) {
+    private func setSwitch(_ name: String, on: Bool) {
         let toggle = app.switches[name].firstMatch
         XCTAssertTrue(toggle.waitForExistence(timeout: 4), name)
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        let expected = on ? "1" : "0"
+        // 前の試行で設定が残った場合も、意図した値になってから次の操作へ進む。
+        if toggle.value as? String != expected {
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        }
+        XCTAssertTrue(waitUntil { toggle.value as? String == expected }, name)
     }
 
     func testControlPanelAndPinnedShortcuts() throws {
@@ -516,7 +521,7 @@ final class RemoteInputTests: XCTestCase {
         openPanel()
         tap("choose-trackpad")
         photo("controls")
-        changeSwitch("toggle-pinned")
+        setSwitch("toggle-pinned", on: true)
         tap("panel-done")
         let undo = app.buttons["pinned-undo"]
         XCTAssertTrue(undo.waitForExistence(timeout: 4))
@@ -547,11 +552,13 @@ final class RemoteInputTests: XCTestCase {
         // 勢いを付けてスクロールすると、小さな画面では目的の行を飛び越してしまう。
         let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
         let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+        // 行の端だけが見えていると、isHittable でもスイッチの中央はまだ画面外にある。
+        let visible = list.frame.intersection(app.frame)
         for _ in 0 ..< 8 {
-            if element.exists, element.isHittable { return }
+            if element.exists, element.isHittable, visible.contains(element.frame) { return }
             start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.2)
         }
-        XCTAssertTrue(element.isHittable)
+        XCTAssertTrue(element.isHittable && visible.contains(element.frame))
     }
 
     func testSavedSettingsBeforeConnecting() throws {
@@ -561,8 +568,8 @@ final class RemoteInputTests: XCTestCase {
             self.tap("connection-settings")
             self.tap("choose-trackpad")
             self.reveal(self.app.switches["start-in-phone-mode"].firstMatch)
-            self.changeSwitch("start-in-phone-mode")
-            self.changeSwitch("limit-fps")
+            self.setSwitch("start-in-phone-mode", on: true)
+            self.setSwitch("limit-fps", on: true)
             self.photo("preferences")
             self.tap("panel-done")
         })
@@ -576,8 +583,8 @@ final class RemoteInputTests: XCTestCase {
         tap("choose-direct")
         app.segmentedControls.buttons["設定"].tap()
         reveal(app.switches["start-in-phone-mode"].firstMatch)
-        changeSwitch("start-in-phone-mode")
-        changeSwitch("limit-fps")
+        setSwitch("start-in-phone-mode", on: false)
+        setSwitch("limit-fps", on: false)
         tap("panel-done")
         XCTAssertEqual(mode.value as? String, "直接タップ・スクロール")
         XCTAssertTrue(host.events.contains(.trackpad(displayID: 2, event: .observe(false))))
@@ -675,7 +682,7 @@ final class RemoteInputTests: XCTestCase {
         let original = slider.value as? String
         slider.adjust(toNormalizedSliderPosition: 0.8)
         XCTAssertNotEqual(slider.value as? String, original)
-        changeSwitch("flip-scroll")
+        setSwitch("flip-scroll", on: true)
         photo("settings")
         tap("panel-done")
         XCTAssertLessThan(try scroll() * normal, 0)
