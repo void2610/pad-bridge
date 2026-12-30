@@ -159,7 +159,9 @@ struct TransferView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("閉じる") { dismiss() }.disabled(transfer.isBusy)
+                    Button("閉じる") { dismiss() }
+                        .disabled(transfer.isBusy)
+                        .accessibilityIdentifier("transfer-close")
                 }
             }
             .interactiveDismissDisabled(transfer.isBusy)
