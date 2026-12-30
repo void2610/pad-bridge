@@ -50,8 +50,9 @@ nonisolated enum TextFocus {
         }
         if role == kAXTextAreaRole || role == kAXComboBoxRole {
             if isWritable(kAXValueAttribute) || editable == true { return true }
-            // 端末の表示内容は読み取り専用でもキー入力を受け取れる。
-            if role == kAXTextAreaRole, isTerminal(element) { return true }
+            // WebKit の readonly な textarea でも AXSelectedText は書き込み可能になる。
+            // 端末だけは、表示内容が読み取り専用でもキー入力を受け取れる。
+            if role == kAXTextAreaRole { return isTerminal(element) }
         }
         return isWritable(kAXSelectedTextAttribute)
     }
