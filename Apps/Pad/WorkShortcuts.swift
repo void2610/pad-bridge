@@ -201,14 +201,14 @@ struct WorkShortcutGrid: View {
     @AppStorage("pinnedActions") private var saved = ""
     @AppStorage("showPinnedActions") private var visible = false
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.horizontalSizeClass) private var widthClass
     @State private var group: ShortcutGroup = .keys
     private var pinned: [WorkShortcut] { WorkShortcut.pinned(saved) }
 
-    private func columns(for count: Int) -> [GridItem] {
-        // iPad のシートは 5 列だと「よく使うキー」の 6 個目が 1 つだけ次の段に残る。
-        let width: CGFloat = widthClass == .regular ? (count.isMultiple(of: 3) ? 148 : 120) : 94
-        return [GridItem(.adaptive(minimum: typeSize.isAccessibilitySize ? max(width, 150) : width), spacing: 8)]
+    private var columns: [GridItem] {
+        if typeSize.isAccessibilitySize { return [GridItem(.adaptive(minimum: 240), spacing: 8)] }
+        if group == .browser { return [GridItem(.adaptive(minimum: 108), spacing: 8)] }
+        // iPad のシートでも 6 キーを 3 個ずつ並べ、方向キーは「上へ」の真下に「下へ」を置く。
+        return Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
     }
 
     var body: some View {
@@ -218,7 +218,7 @@ struct WorkShortcutGrid: View {
         Section {
             VStack(spacing: 12) {
                 categories
-                LazyVGrid(columns: columns(for: group.actions.count), spacing: 8) {
+                LazyVGrid(columns: columns, spacing: 8) {
                     ForEach(group.actions, id: \.self) { key in
                         tile(key)
                     }
@@ -287,7 +287,7 @@ struct WorkShortcutGrid: View {
                 .environment(\.editMode, .constant(.active))
                 .navigationTitle("並べ替え")
             } label: {
-                Label("並べ替え", systemImage: "arrow.up.arrow.down")
+                SettingsLabel(title: "並べ替え", symbol: "arrow.up.arrow.down")
             }
             .accessibilityIdentifier("reorder-pinned")
             Button("初期の並びに戻す") { saved = "" }
@@ -308,7 +308,8 @@ struct WorkShortcutGrid: View {
             VStack(spacing: 7) {
                 Image(systemName: key.label.image).font(.title3.weight(.medium))
                     .foregroundStyle(selected ? .white : BridgeStyle.tint)
-                    .frame(height: 24)
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                    .frame(minHeight: 24)
                 Text(key.title(for: session)).font(.subheadline.weight(.medium))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -325,7 +326,11 @@ struct WorkShortcutGrid: View {
                 }
             }
             .overlay(alignment: .topTrailing) {
-                if selected { Image(systemName: "checkmark").font(.caption2.bold()).foregroundStyle(.white).padding(7) }
+                if selected {
+                    Image(systemName: "checkmark").font(.caption2.bold())
+                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                        .foregroundStyle(.white).padding(7)
+                }
             }
             .contentShape(Rectangle())
         }

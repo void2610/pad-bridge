@@ -182,6 +182,7 @@ private struct PhoneDockIcon: View {
             } else {
                 Text(String(app.name.prefix(1)))
                     .font(.headline)
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
                     .frame(width: 36, height: 36)
                     .foregroundStyle(.white)
                     .background(BridgeStyle.accent, in: .rect(cornerRadius: 10))
@@ -248,7 +249,8 @@ struct PhoneAppSearch: View {
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "アプリ名を検索")
             .searchPresentationToolbarBehavior(.avoidHidingContent)
             .searchFocused($focused)
-            .onAppear { focused = true }
+            // 文字を大きくした端末では、最初からキーボードを出すと起動中のアプリを選べない。
+            .onAppear { focused = !typeSize.isAccessibilitySize }
             .onSubmit(of: .search) {
                 if let app = running.first ?? available.first { open(app) }
             }
@@ -295,17 +297,29 @@ struct PhoneAppSearch: View {
                 HStack {
                     PhoneDockIcon(dock: dock, app: app)
                     Text(app.name).font(.body.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     if app.id == dock.frontmost {
-                        Label("表示中", systemImage: "checkmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tint)
-                            .fixedSize()
+                        if typeSize.isAccessibilitySize {
+                            Image(systemName: "checkmark")
+                                .font(.title3.weight(.semibold))
+                                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                                .foregroundStyle(.tint)
+                                .accessibilityHidden(true)
+                        } else {
+                            Label("表示中", systemImage: "checkmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tint)
+                                .fixedSize()
+                        }
                     }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(app.name)
+            .accessibilityIdentifier("app-row-\(app.id)")
+            .accessibilityAddTraits(app.id == dock.frontmost ? .isSelected : [])
         }
     }
 

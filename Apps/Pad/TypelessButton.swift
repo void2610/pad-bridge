@@ -147,7 +147,8 @@ final class PushToTalkButton: UIButton {
         var configuration = UIButton.Configuration.filled()
         configuration.cornerStyle = .capsule
         configuration.image = UIImage(systemName: isVoiceInputActive ? "waveform" : "mic.fill")
-        configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(weight: .semibold)
+        // 44pt の丸いボタンから、文字サイズの設定でマイクや波形がはみ出さないようにする。
+        configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
         configuration.baseBackgroundColor = isVoiceInputActive ? .systemRed : UIColor(red: 0.14, green: 0.19, blue: 0.29, alpha: 1)
         configuration.baseForegroundColor = isVoiceInputActive ? .white : UIColor(red: 0.64, green: 0.82, blue: 1, alpha: 1)
         configuration.contentInsets = .zero

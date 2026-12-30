@@ -70,11 +70,11 @@ struct ControlPanel: View {
                     case .actions:
                         if let session {
                             Section {
-                                Toggle(isOn: $pinned) { Label("固定バーを表示", systemImage: "pin") }
+                                Toggle(isOn: $pinned) { SettingsLabel(title: "固定バーを表示", symbol: "pin") }
                                     .accessibilityIdentifier("toggle-pinned")
                                 if session.supportsWorkspace {
                                     Toggle(isOn: Binding(get: { session.phoneMode }, set: { session.setPhoneMode($0) })) {
-                                        Label("スマホモード", systemImage: "iphone")
+                                        SettingsLabel(title: "スマホモード", symbol: "iphone")
                                     }
                                     .accessibilityIdentifier("panel-phone")
                                 }
@@ -246,10 +246,12 @@ struct ControlPanel: View {
     }
 
     private func speed(_ name: String, symbol: String, value: Binding<Double>, id: String) -> some View {
-        VStack(spacing: 6) {
-            HStack {
-                Label(name, systemImage: symbol)
-                Spacer()
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3)) : AnyLayout(HStackLayout())
+        return VStack(alignment: .leading, spacing: 6) {
+            layout {
+                SettingsLabel(title: name, symbol: symbol)
+                if !typeSize.isAccessibilitySize { Spacer() }
                 Text(value.wrappedValue, format: .percent.precision(.fractionLength(0)))
                     .font(.callout.bold())
                     .foregroundStyle(BridgeStyle.tint).monospacedDigit()

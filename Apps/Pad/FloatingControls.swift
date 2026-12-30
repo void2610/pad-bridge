@@ -59,6 +59,7 @@ struct FloatingControls: View {
             } label: {
                 Image(systemName: collapsed ? "slider.horizontal.3" : "chevron.compact.backward")
                     .font(.title3.weight(.semibold))
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
                     .foregroundStyle(.white.opacity(collapsed ? 1 : 0.7))
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())

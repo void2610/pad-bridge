@@ -17,6 +17,21 @@ enum BridgeStyle {
     static let dockHeight: CGFloat = 62
 }
 
+/// 大きな文字では、設定名がアイコンの下に回り込まないよう、行の幅を名前に使う。
+struct SettingsLabel: View {
+    let title: String
+    let symbol: String
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        if typeSize.isAccessibilitySize {
+            Text(title).fixedSize(horizontal: false, vertical: true)
+        } else {
+            Label(title, systemImage: symbol)
+        }
+    }
+}
+
 struct BridgeMark: View {
     var body: some View {
         Image(systemName: "macbook.and.iphone")

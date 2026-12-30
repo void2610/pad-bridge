@@ -8,7 +8,8 @@ final class RemoteInputTests: XCTestCase {
     private var mode: XCUIElement { app.buttons["touch-mode"] }
     private var more: XCUIElement { app.buttons["session-menu"] }
 
-    private func start(_ host: LoopbackHost, automatic: Bool = true, beforeConnect: (() -> Void)? = nil) throws {
+    private func start(_ host: LoopbackHost, automatic: Bool = true, textSize: UIContentSizeCategory? = nil,
+                       beforeConnect: (() -> Void)? = nil) throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         let deadline = Date().addingTimeInterval(4)
@@ -27,6 +28,7 @@ final class RemoteInputTests: XCTestCase {
         } else {
             app.launchArguments += ["-directTouchMode", "scroll"]
         }
+        if let textSize { app.launchArguments += ["-UIPreferredContentSizeCategoryName", textSize.rawValue] }
         app.launch()
         let button = app.buttons[address]
         XCTAssertTrue(button.waitForExistence(timeout: 5))
@@ -619,6 +621,11 @@ final class RemoteInputTests: XCTestCase {
         openPanel()
         tap("choose-trackpad")
         photo("controls")
+        // 幅広のシートで最初の 5 個が横に並び、最後の 1 個だけが下段に残らないこと。
+        let tabKey = app.buttons["action-tab"]
+        let switcher = app.buttons["action-switchApp"]
+        XCTAssertEqual(tabKey.frame.midX, switcher.frame.midX, accuracy: 1)
+        XCTAssertGreaterThan(switcher.frame.minY, tabKey.frame.maxY)
         setSwitch("toggle-pinned", on: true)
         tap("panel-done")
         let undo = app.buttons["pinned-undo"]
@@ -654,14 +661,17 @@ final class RemoteInputTests: XCTestCase {
         guard let list = app.collectionViews.allElementsBoundByIndex.first(where: \.isHittable) else {
             return XCTFail("操作パネルの一覧が見つかりません")
         }
-        // 勢いを付けてスクロールすると、小さな画面では目的の行を飛び越してしまう。
-        let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
-        let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
-        // 行の端だけが見えていると、isHittable でもスイッチの中央はまだ画面外にある。
+        // 大きな文字では、行の端だけ見えている状態から勢いよく払うと行を飛び越す。
+        // 一部が見えたら小さくゆっくり動かし、上端を通り過ぎた場合には逆に戻す。
         let visible = list.frame.intersection(app.frame)
         for _ in 0 ..< 8 {
-            if element.exists, element.isHittable, visible.contains(element.frame) { return }
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.2)
+            let frame = element.exists ? element.frame : .null
+            if !frame.isEmpty, visible.contains(frame), element.isHittable { return }
+            let near = frame.intersects(visible)
+            let direction: CGFloat = !frame.isEmpty && frame.midY < visible.midY ? -1 : 1
+            let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5 + direction * (near ? 0.18 : 0.28)))
+            let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: near ? 0.5 : 0.5 - direction * 0.22))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: near ? .slow : .default, thenHoldForDuration: 0.2)
         }
         XCTAssertTrue(element.isHittable && visible.contains(element.frame))
     }
@@ -1556,6 +1566,42 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertTrue(field.waitForNonExistence(timeout: 4))
         XCTAssertTrue(app.buttons["remote-keyboard"].isHittable)
         XCTAssertFalse(host.events.contains { if case .transfer = $0 { return true }; return false })
+    }
+
+    func testLargestTextKeepsAppsReachableBeforeSearching() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host, textSize: .accessibilityExtraExtraExtraLarge)
+        enterPhoneMode()
+        photo("large-dock")
+        openPanel()
+        reveal(app.buttons["action-escape"])
+        photo("large-shortcuts")
+        app.segmentedControls.buttons["設定"].tap()
+        reveal(app.sliders["scroll-speed"])
+        photo("large-speed")
+        tap("panel-done")
+        host.clear()
+        tap("Mac のアプリを検索")
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        let safari = app.buttons["app-row-test.Safari"]
+        XCTAssertTrue(safari.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["app-row-test.Finder"].isSelected)
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        XCTAssertTrue(safari.isHittable)
+        photo("large-apps")
+        safari.tap()
+        XCTAssertTrue(search.waitForNonExistence(timeout: 4))
+        tap("Mac のアプリを検索")
+        XCTAssertTrue(search.waitForExistence(timeout: 4))
+        search.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        search.typeText("mail\n")
+        XCTAssertTrue(search.waitForNonExistence(timeout: 4))
+        let actions = host.events.filter { if case .phoneDock(.activate) = $0 { true } else { false } }
+        XCTAssertEqual(actions, [.phoneDock(.activate(id: "test.Safari")), .phoneDock(.activate(id: "test.Mail"))])
+        XCTAssertFalse(host.events.contains { if case .key = $0 { true } else { false } })
     }
 
     func testRunningAppsAndEmptySearch() throws {
