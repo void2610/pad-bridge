@@ -836,6 +836,48 @@ final class RemoteInputTests: XCTestCase {
         dismiss.tap()
     }
 
+    func testLockDuringModifiedDragReleasesInputOnce() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        func inputEvents() -> [String] {
+            host.events.compactMap { event -> String? in
+                switch event {
+                case .key(RemoteKeys.leftControl, let down, _): down ? "ctrl↓" : "ctrl↑"
+                case .key: "unexpectedKey"
+                case let .mouseButton(.left, down, _): down ? "direct↓" : "direct↑"
+                case let .trackpad(_, .button(.left, down, _)): down ? "pad↓" : "pad↑"
+                case .releaseHeldInput: "release"
+                default: nil
+                }
+            }
+        }
+        for trackpad in [false, true] {
+            let button = trackpad ? "pad" : "direct"
+            if trackpad { mode.tap() }
+            tap("remote-keyboard")
+            let dismiss = app.buttons["keyboard-dismiss"]
+            XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+            dismissQuickPathIfNeeded()
+            tap("⌃")
+            let y = (dismiss.frame.minY - screen.frame.minY) / (2 * screen.frame.height)
+            let a = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: y))
+            let b = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: y))
+            host.clear()
+            host.lockDuringNextDrag()
+            a.press(forDuration: 0.7, thenDragTo: b, withVelocity: .slow, thenHoldForDuration: 0.3)
+            XCTAssertTrue(dismiss.waitForNonExistence(timeout: 4))
+            // Host は releaseHeldInput でボタンとキーを両方離す。その後の指の解放では再送しない。
+            XCTAssertEqual(inputEvents(), ["ctrl↓", button + "↓", "release"])
+            host.clear()
+            host.notify(.macScreenLocked(false))
+            XCTAssertTrue(waitUntil { host.events.contains(.observeTextFocus(true)) })
+            screen.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.5)).tap()
+            XCTAssertTrue(waitUntil { inputEvents().count >= 2 })
+            XCTAssertEqual(inputEvents(), [button + "↓", button + "↑"])
+        }
+    }
+
     func testKeyRepeatStopsOnLockAndTabSurvivesUnlock() throws {
         let host = try LoopbackHost()
         defer { app.terminate(); host.stop() }

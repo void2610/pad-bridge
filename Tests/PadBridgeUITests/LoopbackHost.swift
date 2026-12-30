@@ -23,7 +23,7 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     private var frame = "mirror"
     private var messages: [ControlMessage] = []
     private var observing = false
-    private var interruptDrag = false
+    private var dragInterruption: ControlMessage?
     private var interruptRepeats = false
     private var delayFocus = false
     private var ignoredCanvases = 0
@@ -75,7 +75,11 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
         }
     }
     func clear() { queue.sync { messages.removeAll() } }
-    func switchDisplayDuringNextDrag() { queue.sync { interruptDrag = true } }
+    func switchDisplayDuringNextDrag() {
+        let second = RemoteDisplay(id: 3, name: "Second", placement: .main)
+        queue.sync { dragInterruption = .displays([second], shownID: second.id) }
+    }
+    func lockDuringNextDrag() { queue.sync { dragInterruption = .macScreenLocked(true) } }
     func lockAfterNextKey() { queue.sync { interruptRepeats = true } }
     func delayNextFocus() { queue.sync { delayFocus = true } }
     func queueOldReply(_ reply: ControlMessage) { queue.sync { delayedFocusReply = reply } }
@@ -154,12 +158,12 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
         case .key(_, false, _) where interruptRepeats:
             interruptRepeats = false
             channel.send(.control(.macScreenLocked(true)))
-        case .mouseButton(.left, true, _) where interruptDrag,
-             .trackpad(_, .button(.left, true, _)) where interruptDrag:
-            interruptDrag = false
-            let second = RemoteDisplay(id: 3, name: "Second", placement: .main)
-            channel.send(.control(.displays([second], shownID: second.id)))
-            sendFrame()
+        case .mouseButton(.left, true, _) where dragInterruption != nil,
+             .trackpad(_, .button(.left, true, _)) where dragInterruption != nil:
+            guard let dragInterruption else { return }
+            self.dragInterruption = nil
+            channel.send(.control(dragInterruption))
+            if case .displays = dragInterruption { sendFrame() }
         case let .mouseButton(.left, false, point) where observing:
             if delayFocus {
                 delayFocus = false
