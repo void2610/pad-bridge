@@ -24,17 +24,25 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     private var messages: [ControlMessage] = []
     private var observing = false
     private var interruptDrag = false
+    private var interruptRepeats = false
     private var delayFocus = false
+    private var ignoredCanvases = 0
+    private var holdFrames = false
+    private var holdNextStream = false
+    private var skipWelcome = false
     private let windows: Bool
     private let tracksCursor: Bool
+    private let numbersClicks: Bool
+    private var delayedFocusReply: ControlMessage?
     private var cursor = NormalizedPoint(x: 0.21, y: 0.37)
     private var clicks: [NormalizedPoint] = []
     private let apps = ["Finder", "Safari", "Notes", "Settings", "Preview", "Mail"].compactMap {
         PhoneDockApp(id: "test." + $0, name: $0)
     }
 
-    init(windows: Bool = false, tracksCursor: Bool = false) throws {
+    init(windows: Bool = false, tracksCursor: Bool = false, numbersClicks: Bool = false) throws {
         self.tracksCursor = tracksCursor
+        self.numbersClicks = numbersClicks
         self.windows = windows
         let bundle = Bundle(for: LoopbackHost.self)
         guard let url = bundle.url(forResource: "TestFrames", withExtension: "json") else {
@@ -48,8 +56,16 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
         listener.start(queue: queue)
     }
 
-    var address: String? { listener.port.map { "127.0.0.1:\($0.rawValue)" } }
+    var address: String? {
+        guard let port = listener.port, port.rawValue != 0 else { return nil }
+        return "127.0.0.1:\(port.rawValue)"
+    }
     var events: [ControlMessage] { queue.sync { messages } }
+    var controlConnections: Int { events.filter { if case .hello(.control, _, _, _) = $0 { true } else { false } }.count }
+    var videoConnections: Int { events.filter { if case .hello(.video, _, _, _) = $0 { true } else { false } }.count }
+    var canvases: [PhoneCanvas] {
+        events.compactMap { if case let .phoneDisplay(canvas) = $0 { canvas } else { nil } }
+    }
     var cursorPosition: NormalizedPoint { queue.sync { cursor } }
     var cursorClicks: [NormalizedPoint] { queue.sync { clicks } }
     func moveMouse(to position: NormalizedPoint, display: UInt32 = 1) {
@@ -60,7 +76,30 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     }
     func clear() { queue.sync { messages.removeAll() } }
     func switchDisplayDuringNextDrag() { queue.sync { interruptDrag = true } }
+    func lockAfterNextKey() { queue.sync { interruptRepeats = true } }
     func delayNextFocus() { queue.sync { delayFocus = true } }
+    func queueOldReply(_ reply: ControlMessage) { queue.sync { delayedFocusReply = reply } }
+    func ignoreCanvases(_ count: Int) { queue.sync { ignoredCanvases = count } }
+    func disconnectControl(skipNextWelcome: Bool = false) {
+        queue.sync {
+            skipWelcome = skipNextWelcome
+            control?.cancel()
+            video?.cancel()
+            control = nil
+            video = nil
+            observing = false
+        }
+    }
+    func disconnectVideo() {
+        queue.sync {
+            video?.cancel()
+            video = nil
+            holdNextStream = true
+        }
+    }
+    func stallVideoUntilReconnect() { queue.sync { holdFrames = true } }
+    func switchApp(to id: String) { notify(.phoneDock(.running(apps, frontmost: "test." + id))) }
+
     func notify(_ event: ControlMessage) { queue.sync { control?.send(.control(event)) } }
 
     func stop() {
@@ -85,18 +124,36 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
         switch message {
         case .hello(.control, _, _, _):
             control = channel
+            if skipWelcome {
+                skipWelcome = false
+                return
+            }
             let status = HostStatus(canCaptureScreen: true, canControlInput: true,
                                     platform: windows ? .windows : nil, supportsWorkspace: !windows,
-                                    supportsTrackpad: tracksCursor ? true : nil)
+                                    supportsTrackpad: tracksCursor ? true : nil,
+                                    supportsFocusSequence: numbersClicks ? true : nil)
             channel.send(.control(.welcome(hostName: "Test", status: status)))
             show(nil)
         case .hello(.video, _, _, _):
             video = channel
+            holdFrames = holdNextStream
+            holdNextStream = false
             sendFrame()
+            holdFrames = false
         case .requestKeyFrame:
             sendFrame()
         case let .observeTextFocus(value):
             observing = value
+        case let .textFocusSequence(number) where numbersClicks && observing:
+            // 直前のクリックの判定がすでにネットワークに載っていた場合。
+            if let delayedFocusReply {
+                channel.send(.control(delayedFocusReply))
+                self.delayedFocusReply = nil
+            }
+            channel.send(.control(.textFocusSequence(number)))
+        case .key(_, false, _) where interruptRepeats:
+            interruptRepeats = false
+            channel.send(.control(.macScreenLocked(true)))
         case .mouseButton(.left, true, _) where interruptDrag,
              .trackpad(_, .button(.left, true, _)) where interruptDrag:
             interruptDrag = false
@@ -126,6 +183,10 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
             }
             channel.send(.control(.trackpad(displayID: id, event: .position(cursor))))
         case let .phoneDisplay(canvas):
+            if canvas != nil, ignoredCanvases > 0 {
+                ignoredCanvases -= 1
+                return
+            }
             show(canvas)
         case let .phoneDock(.requestIcon(id)):
             channel.send(.control(.phoneDock(.icon(id: id, png: nil))))
@@ -156,6 +217,7 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
         guard let video, let image = frames[frame] else { return }
         let format = VideoFormat(codec: .h264, width: image.width, height: image.height, parameterSets: [image.sps, image.pps])
         video.send(.videoFormat(format))
+        if holdFrames { return }
         let time = Int64(ProcessInfo.processInfo.systemUptime * 1_000_000)
         video.send(.videoFrame(VideoFrame(isKeyFrame: true, presentationTimeMicros: time, data: image.frame)))
     }

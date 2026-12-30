@@ -53,6 +53,262 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertTrue(app.buttons["choose-direct"].waitForExistence(timeout: 4))
     }
 
+    @discardableResult
+    private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        return condition()
+    }
+
+    func testBackgroundIdleTimeoutWaitsForForeground() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        mode.tap()
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 6))
+        XCTAssertTrue(waitUntil { host.events.contains(.releaseHeldInput) })
+        host.clear()
+        host.notify(.sessionIdleTimeout)
+        XCTAssertFalse(waitUntil(timeout: 2) { host.controlConnections > 0 })
+        app.activate()
+        XCTAssertTrue(waitUntil { host.videoConnections == 1 })
+        XCTAssertEqual(host.controlConnections, 1)
+        XCTAssertTrue(host.events.contains(.trackpad(displayID: 1, event: .observe(true))))
+        screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertEqual(host.cursorClicks, [host.cursorPosition])
+    }
+
+    func testBackgroundNetworkLossResumesVideoOnlyInForeground() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        enterPhoneMode()
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 6))
+        XCTAssertTrue(waitUntil { host.events.contains(.releaseHeldInput) })
+        host.clear()
+        host.disconnectControl()
+        // 通常の回線断では操作用の接続だけ維持する。映像と画面生成は前面に戻ってから。
+        XCTAssertTrue(waitUntil { host.controlConnections == 1 })
+        XCTAssertFalse(waitUntil(timeout: 1) { host.videoConnections > 0 || !host.canvases.isEmpty })
+        app.activate()
+        XCTAssertTrue(waitUntil { host.videoConnections == 1 && !host.canvases.isEmpty })
+        XCTAssertTrue(app.buttons["Safari"].waitForExistence(timeout: 5))
+        XCTAssertEqual(host.controlConnections, 1)
+        screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertEqual(host.events.filter { if case .mouseButton = $0 { true } else { false } }.count, 2)
+    }
+
+    func testPhoneReconnectResetsInputAndRestoresDock() throws {
+        let host = try LoopbackHost(tracksCursor: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        enterPhoneMode()
+        mode.tap()
+        tap("remote-keyboard")
+        let dismiss = app.buttons["keyboard-dismiss"]
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        dismissQuickPathIfNeeded()
+        tap("⌃")
+        host.clear()
+        host.disconnectControl()
+        XCTAssertTrue(dismiss.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(waitUntil { host.videoConnections == 1 && !host.canvases.isEmpty })
+        XCTAssertTrue(app.buttons["Safari"].waitForExistence(timeout: 5))
+        XCTAssertEqual(host.controlConnections, 1)
+        XCTAssertTrue(host.events.contains(.observeTextFocus(true)))
+        XCTAssertEqual(host.events.filter { $0 == .trackpad(displayID: 2, event: .observe(true)) }.count, 1)
+        app.buttons["Safari"].tap()
+        XCTAssertTrue(host.events.contains(.phoneDock(.activate(id: "test.Safari"))))
+        host.moveMouse(to: NormalizedPoint(x: 0.45, y: 0.8), display: 2)
+        screen.coordinate(withNormalizedOffset: CGVector(dx: 0.22, dy: 0.45)).tap()
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        tap("⇥")
+        XCTAssertEqual(host.events.filter { if case .key = $0 { true } else { false } }, RemoteKeys.tap(usage: RemoteKeys.tab))
+    }
+
+    func testOldFocusReplyCannotConsumeTheNextClick() throws {
+        let host = try LoopbackHost(tracksCursor: true, numbersClicks: true)
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        enterPhoneMode()
+        let dismiss = app.buttons["keyboard-dismiss"]
+        let above = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+        let field = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+        host.delayNextFocus()
+        field.tap()
+        host.queueOldReply(.editableFocus(true))
+        above.tap()
+        XCTAssertFalse(dismiss.waitForExistence(timeout: 1))
+        host.delayNextFocus()
+        above.tap()
+        host.queueOldReply(.editableFocus(false))
+        field.tap()
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        dismissQuickPathIfNeeded()
+        dismiss.tap()
+        XCTAssertTrue(dismiss.waitForNonExistence(timeout: 4))
+
+        mode.tap()
+        let pos = NormalizedPoint(x: 0.45, y: 0.8)
+        host.moveMouse(to: NormalizedPoint(x: 0.5, y: 0.3), display: 2)
+        host.queueOldReply(.trackpad(displayID: 2, event: .focus(pos)))
+        field.tap()
+        XCTAssertFalse(dismiss.waitForExistence(timeout: 1))
+        host.moveMouse(to: pos, display: 2)
+        host.queueOldReply(.trackpad(displayID: 2, event: .focus(nil)))
+        above.tap()
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        let numbers = host.events.compactMap { if case let .textFocusSequence(n) = $0 { n } else { nil } }
+        XCTAssertEqual(numbers, [1, 2, 3, 4, 5, 6])
+    }
+
+    func testDockChangeCancelsDelayedKeyboard() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        enterPhoneMode()
+        let dismiss = app.buttons["keyboard-dismiss"]
+        host.delayNextFocus()
+        let field = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+        field.tap()
+        XCTAssertTrue(host.events.contains { if case .mouseButton(.left, false, _) = $0 { true } else { false } })
+        XCTAssertFalse(host.events.contains { if case .textFocusSequence = $0 { true } else { false } })
+        host.switchApp(to: "Safari")
+        XCTAssertTrue(app.buttons["Safari"].wait(for: \.isSelected, toEqual: true, timeout: 4))
+        host.notify(.editableFocus(true))
+        XCTAssertFalse(dismiss.waitForExistence(timeout: 1))
+        field.tap()
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        dismissQuickPathIfNeeded()
+        dismiss.tap()
+        XCTAssertTrue(dismiss.waitForNonExistence(timeout: 4))
+        field.tap()
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+    }
+
+    func testPhoneCanvasMatchesSettledLayoutAndRecovers() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop(); XCUIDevice.shared.orientation = .portrait }
+        try start(host)
+        enterPhoneMode()
+        XCTAssertEqual(host.canvases.count, 1, "\(host.canvases)")
+        let original = try XCTUnwrap(host.canvases.first)
+        XCTAssertEqual(original, PhoneCanvas(viewport: screen.frame.size, moreSpace: false))
+        host.clear()
+        host.ignoreCanvases(1)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        // orientation の通知時点では UIKit が回転前の frame を返すことがある。
+        XCTAssertTrue(waitUntil(timeout: 9) { host.canvases.count >= 2 })
+        let landscape = try XCTUnwrap(PhoneCanvas(viewport: screen.frame.size, moreSpace: false))
+        XCTAssertGreaterThan(landscape.width, landscape.height)
+        XCTAssertEqual(host.canvases, [landscape, landscape])
+        XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 4))
+        host.clear()
+        XCUIDevice.shared.orientation = .portrait
+        XCTAssertTrue(waitUntil { host.canvases == [original] }, "\(host.canvases)")
+        XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 4))
+        let area = try field(in: photo("restored-portrait"))
+        XCTAssertGreaterThan(area.width, screen.frame.width * 0.7)
+    }
+
+    func testUnansweredCanvasFallsBackAndAllowsRetry() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        host.ignoreCanvases(2)
+        more.tap()
+        tap("スマホモード")
+        XCTAssertTrue(waitUntil { !host.canvases.isEmpty })
+        screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertFalse(host.events.contains { if case .mouseButton = $0 { true } else { false } })
+        XCTAssertTrue(waitUntil(timeout: 12) { host.events.contains(.phoneDisplay(nil)) })
+        XCTAssertEqual(host.canvases.count, 2)
+        XCTAssertEqual(host.controlConnections, 1)
+        enterPhoneMode()
+        XCTAssertEqual(host.canvases.count, 3)
+    }
+
+    func testReconnectIfWelcomeNeverArrives() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        host.clear()
+        host.disconnectControl(skipNextWelcome: true)
+        XCTAssertTrue(waitUntil(timeout: 12) { host.videoConnections == 1 })
+        XCTAssertEqual(host.controlConnections, 2)
+        XCTAssertTrue(host.events.contains(.observeTextFocus(true)))
+    }
+
+    func testLandscapeSwitchWaitsForPhoneAndMirrorImages() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop(); XCUIDevice.shared.orientation = .portrait }
+        try start(host)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        // ミラーと専用画面が両方とも横長なら、向きだけでは新しい映像かどうか分からない。
+        for enter in [true, false] {
+            host.clear()
+            host.stallVideoUntilReconnect()
+            if enter {
+                enterPhoneMode()
+                XCTAssertTrue(host.canvases.contains { $0.width > $0.height })
+            } else {
+                more.tap()
+                tap("スマホモード")
+                XCTAssertTrue(waitUntil { host.events.contains(.phoneDisplay(nil)) })
+            }
+            let center = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            center.tap()
+            XCTAssertFalse(host.events.contains { if case .mouseButton = $0 { true } else { false } })
+            XCTAssertTrue(waitUntil(timeout: 9) { host.videoConnections == 1 })
+            XCTAssertEqual(host.controlConnections, 0)
+            center.tap()
+            XCTAssertEqual(host.events.filter { if case .mouseButton = $0 { true } else { false } }.count, 2)
+        }
+    }
+
+    func testRotationWaitsForLandscapeVideoAndRecovers() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop(); XCUIDevice.shared.orientation = .portrait }
+        try start(host)
+        enterPhoneMode()
+        host.clear()
+        host.stallVideoUntilReconnect()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(waitUntil { host.canvases.contains { $0.width > $0.height } })
+        let center = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        center.tap()
+        XCTAssertFalse(host.events.contains { if case .mouseButton = $0 { true } else { false } })
+        let recovering = app.staticTexts["映像を再取得中…"]
+        XCTAssertTrue(recovering.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitUntil(timeout: 9) { host.videoConnections == 1 })
+        XCTAssertTrue(recovering.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(host.events.contains(.requestKeyFrame))
+        XCTAssertEqual(host.controlConnections, 0)
+        center.tap()
+        XCTAssertEqual(host.events.filter { if case .mouseButton(.left, _, _) = $0 { true } else { false } }.count, 2)
+    }
+
+    func testVideoNeedsFrameBeforeAcceptingClicks() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        XCTAssertTrue(waitUntil { host.videoConnections == 1 })
+        host.clear()
+        host.disconnectVideo()
+        XCTAssertTrue(waitUntil { host.videoConnections == 1 })
+        let center = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        center.tap()
+        XCTAssertFalse(host.events.contains { if case .mouseButton = $0 { true } else { false } })
+        XCTAssertTrue(waitUntil(timeout: 9) { host.videoConnections == 2 || host.events.contains(.requestKeyFrame) })
+        XCTAssertEqual(host.controlConnections, 0)
+        center.tap()
+        XCTAssertEqual(host.events.filter { if case .mouseButton(.left, _, _) = $0 { true } else { false } }.count, 2)
+    }
+
     func testPointerAndDirectTouch() throws {
         let host = try LoopbackHost()
         defer { app.terminate(); host.stop() }
@@ -514,6 +770,43 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
         dismissQuickPathIfNeeded()
         dismiss.tap()
+    }
+
+    func testKeyRepeatStopsOnLockAndTabSurvivesUnlock() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        let dismiss = app.buttons["keyboard-dismiss"]
+        func openKeys() {
+            tap("remote-keyboard")
+            XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+            dismissQuickPathIfNeeded()
+        }
+        openKeys()
+        let key = app.descendants(matching: .any)["ー"].firstMatch
+        for _ in 0 ..< 3 where !key.isHittable {
+            app.scrollViews["keyboard-keys"].swipeLeft(velocity: .fast)
+        }
+        XCTAssertTrue(key.isHittable)
+        host.clear()
+        key.press(forDuration: 0.92)
+        let repeats = host.events.filter { if case .key = $0 { true } else { false } }
+        XCTAssertGreaterThanOrEqual(repeats.count, 4)
+        XCTAssertEqual(repeats, (0 ..< repeats.count / 2).flatMap { _ in RemoteKeys.tap(usage: 0x2D) })
+        host.clear()
+        host.lockAfterNextKey()
+        key.press(forDuration: 1.4)
+        XCTAssertTrue(dismiss.waitForNonExistence(timeout: 4))
+        XCTAssertEqual(host.events.filter { if case .key = $0 { true } else { false } }, RemoteKeys.tap(usage: 0x2D))
+        host.clear()
+        host.notify(.macScreenLocked(false))
+        XCTAssertTrue(waitUntil { host.events.contains(.observeTextFocus(true)) })
+        openKeys()
+        for _ in 0 ..< 3 where !app.buttons["⇥"].isHittable {
+            app.scrollViews["keyboard-keys"].swipeRight(velocity: .fast)
+        }
+        tap("⇥")
+        XCTAssertEqual(host.events.filter { if case .key = $0 { true } else { false } }, RemoteKeys.tap(usage: RemoteKeys.tab))
     }
 
     func testManualKeyboardAndJIS() throws {
