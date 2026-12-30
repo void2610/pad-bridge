@@ -153,8 +153,22 @@ final class RemoteInputTests: XCTestCase {
         host.moveMouse(to: NormalizedPoint(x: 0.45, y: 0.8), display: 2)
         screen.coordinate(withNormalizedOffset: CGVector(dx: 0.22, dy: 0.45)).tap()
         XCTAssertTrue(dismiss.waitForExistence(timeout: 4))
+        checkTypingAndTab(host)
+    }
+
+    /// 復帰後、バーのキーだけが届いて本文の先頭が欠ける場合も検出する。
+    private func checkTypingAndTab(_ host: LoopbackHost) {
+        dismissQuickPathIfNeeded()
+        let text = "nihongo pad bridge kana"
+        app.typeText(text)
         tap("⇥")
-        XCTAssertEqual(host.events.filter { if case .key = $0 { true } else { false } }, RemoteKeys.tap(usage: RemoteKeys.tab))
+        let input = host.events.filter { event in
+            switch event {
+            case .key, .insertText: true
+            default: false
+            }
+        }
+        XCTAssertEqual(input, RemoteKeys.typed(text) + RemoteKeys.tap(usage: RemoteKeys.tab))
     }
 
     func testOldFocusReplyCannotConsumeTheNextClick() throws {
@@ -836,8 +850,7 @@ final class RemoteInputTests: XCTestCase {
         for _ in 0 ..< 3 where !app.buttons["⇥"].isHittable {
             app.scrollViews["keyboard-keys"].swipeRight(velocity: .fast)
         }
-        tap("⇥")
-        XCTAssertEqual(host.events.filter { if case .key = $0 { true } else { false } }, RemoteKeys.tap(usage: RemoteKeys.tab))
+        checkTypingAndTab(host)
     }
 
     func testManualKeyboardAndJIS() throws {
