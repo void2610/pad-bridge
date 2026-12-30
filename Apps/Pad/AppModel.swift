@@ -9,6 +9,8 @@ struct DiscoveredHost: Identifiable, Hashable {
     let endpoint: NWEndpoint
     /// Bonjour で見つけたのではなく、アドレスを入力した接続先か。Tailscale など Bonjour の届かない経路で使う。
     var isAddressed = false
+    var nickname = ""
+    var displayName: String { nickname.isEmpty ? name : nickname }
 
     var id: String { isAddressed ? "address:\(name)" : name }
 
@@ -25,20 +27,27 @@ struct DiscoveredHost: Identifiable, Hashable {
 final class AppModel {
     private(set) var hosts: [DiscoveredHost] = []
     /// アドレスを入力して保存した接続先。
-    private(set) var addressedHosts: [DiscoveredHost] = (UserDefaults.standard.stringArray(forKey: AppModel.addressesKey) ?? []).map(DiscoveredHost.addressed)
+    private(set) var addressedHosts: [DiscoveredHost]
     private(set) var session: HostSession?
-    /// iPad の設定でこのアプリにローカルネットワークが許可されておらず、接続先を探索できない。
+    /// 端末の設定でこのアプリにローカルネットワークが許可されておらず、接続先を探索できない。
     private(set) var isLocalNetworkDenied = false
 
     private static let addressesKey = "hostAddresses"
+    private static let namesKey = "hostNicknames"
     private var browser: NWBrowser?
     // ユーザーが自分で切断したあとは、見つかった接続先に勝手に再接続しない
     private var isAutoConnectSuppressed = false
-    var editingPreferences = false
     // 起動直後は Bonjour の結果が出そろうまで待つ。先に見つかった 1 台へ、ほかの候補を見せる前に接続しない
     private var isGatheringCandidates = true
 
     init() {
+        let defaults = UserDefaults.standard
+        let names = defaults.dictionary(forKey: Self.namesKey) as? [String: String] ?? [:]
+        addressedHosts = (defaults.stringArray(forKey: Self.addressesKey) ?? []).map { address in
+            var host = DiscoveredHost.addressed(address)
+            host.nickname = names[address] ?? ""
+            return host
+        }
         startBrowsing()
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
@@ -51,15 +60,30 @@ final class AppModel {
         connect(to: host)
     }
 
-    func addAddress(_ text: String) {
-        let address = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard HostAddress.parse(address) != nil else { return }
-        let host = DiscoveredHost.addressed(address)
-        if !addressedHosts.contains(host) {
-            addressedHosts.append(host)
-            saveAddresses()
+    // 接続先を選び始めたあとは、探索結果が遅れて届いても入力や設定を中断しない。
+    func pauseAutoConnect() {
+        isAutoConnectSuppressed = true
+    }
+
+    /// ポートの省略や端末名の大文字小文字だけが違うときも、同じ接続先を二重に保存しない。
+    func containsAddress(_ parsed: HostAddress, excluding original: DiscoveredHost?) -> Bool {
+        addressedHosts.contains { host in
+            guard host.id != original?.id, let existing = HostAddress.parse(host.name) else { return false }
+            return existing.port == parsed.port && existing.host.caseInsensitiveCompare(parsed.host) == .orderedSame
         }
-        connect(to: host)
+    }
+
+    func saveAddress(_ address: String, nickname: String, replacing original: DiscoveredHost?, connectNow: Bool) {
+        guard let parsed = HostAddress.parse(address), !containsAddress(parsed, excluding: original) else { return }
+        var host = DiscoveredHost.addressed(address)
+        host.nickname = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let original, let index = addressedHosts.firstIndex(where: { $0.id == original.id }) {
+            addressedHosts[index] = host
+        } else {
+            addressedHosts.append(host)
+        }
+        saveAddresses()
+        if connectNow { connect(to: host) }
     }
 
     func removeAddressedHosts(at offsets: IndexSet) {
@@ -68,7 +92,12 @@ final class AppModel {
     }
 
     private func saveAddresses() {
-        UserDefaults.standard.set(addressedHosts.map(\.name), forKey: Self.addressesKey)
+        // 既存の保存形式を維持し、付けた名前だけをアドレスと対応させる。
+        let defaults = UserDefaults.standard
+        defaults.set(addressedHosts.map(\.name), forKey: Self.addressesKey)
+        var names: [String: String] = [:]
+        for host in addressedHosts where !host.nickname.isEmpty { names[host.name] = host.nickname }
+        defaults.set(names, forKey: Self.namesKey)
     }
 
     func disconnect() {
@@ -98,7 +127,7 @@ final class AppModel {
 
     /// 候補が 1 台だけなら接続する。2 台以上あれば毎回選んでもらい、選んでいる途中で 1 台に減っても勝手に接続しない。
     private func autoConnectIfPossible() {
-        guard !editingPreferences, UserDefaults.standard.object(forKey: "autoConnect") == nil ||
+        guard UserDefaults.standard.object(forKey: "autoConnect") == nil ||
                 UserDefaults.standard.bool(forKey: "autoConnect") else { return }
         let candidates = hosts + addressedHosts
         if candidates.count >= 2 {

@@ -27,13 +27,13 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Mac の Typeless で音声入力するとき、iPad のマイクの音を Mac に送るために使います。</string>
+	<string>Mac の Typeless で音声入力するとき、この端末のマイクの音を Mac に送るために使います。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_padbridge._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>同じネットワークにある Mac を見つけて接続するために使います。</string>
+	<string>同じネットワークにある Mac や Windows PC を見つけて接続するために使います。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

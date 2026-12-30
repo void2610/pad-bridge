@@ -16,6 +16,7 @@ struct PadBridgeApp: App {
                     HostListView(model: model)
                 }
             }
+            .tint(BridgeStyle.tint)
             .onChange(of: scenePhase) { _, phase in
                 switch phase {
                 case .active: model.setForeground(true)
