@@ -238,7 +238,8 @@ final class RemoteInputTests: XCTestCase {
         enterPhoneMode()
         XCTAssertEqual(host.canvases.count, 1, "\(host.canvases)")
         let original = try XCTUnwrap(host.canvases.first)
-        XCTAssertEqual(original, PhoneCanvas(viewport: screen.frame.size, moreSpace: false))
+        let initialFrame = screen.frame
+        XCTAssertEqual(original, PhoneCanvas(viewport: initialFrame.size, moreSpace: false))
         host.clear()
         host.ignoreCanvases(1)
         XCUIDevice.shared.orientation = .landscapeLeft
@@ -250,8 +251,9 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 4))
         host.clear()
         XCUIDevice.shared.orientation = .portrait
-        XCTAssertTrue(waitUntil { host.canvases == [original] }, "\(host.canvases)")
+        XCTAssertTrue(waitUntil { host.canvases == [original] }, "\(original) → \(host.canvases)")
         XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 4))
+        XCTAssertEqual(screen.frame, initialFrame)
         let area = try field(in: photo("restored-portrait"))
         XCTAssertGreaterThan(area.width, screen.frame.width * 0.7)
     }
@@ -538,8 +540,13 @@ final class RemoteInputTests: XCTestCase {
     }
 
     private func reveal(_ element: XCUIElement) {
-        for _ in 0 ..< 5 where !element.exists || !element.isHittable {
-            app.collectionViews.firstMatch.swipeUp()
+        // 勢いを付けてスクロールすると、小さな画面では目的の行を飛び越してしまう。
+        let list = app.collectionViews.firstMatch
+        let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
+        let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+        for _ in 0 ..< 8 {
+            if element.exists, element.isHittable { return }
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.2)
         }
         XCTAssertTrue(element.isHittable)
     }
@@ -558,6 +565,8 @@ final class RemoteInputTests: XCTestCase {
         })
         XCTAssertEqual(mode.value as? String, "トラックパッド")
         XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 5))
+        let initial = try XCTUnwrap(PhoneCanvas(viewport: screen.frame.size, moreSpace: false))
+        XCTAssertEqual(host.canvases, [initial])
         XCTAssertTrue(host.events.contains(.videoFrameRate(30)))
         XCTAssertTrue(host.events.contains(.trackpad(displayID: 2, event: .observe(true))))
         openPanel()
