@@ -1,15 +1,31 @@
 import PadBridgeKit
 import SwiftUI
 
-extension WorkShortcut {
-    static let groups: [(title: String, actions: [Self])] = [
-        ("よく使うキー", [.escape, .tab, .shiftTab, .enter, .switchApp, .fit]),
-        ("編集", [.undo, .redo, .save, .cut, .copy, .paste, .selectAll, .find, .newDocument]),
-        ("アプリとウインドウ", [.overview, .windows, .dock, .previousSpace, .nextSpace, .search]),
-        ("ブラウザ", [.back, .forward, .reload, .address, .newTab, .reopenTab, .previousTab, .nextTab]),
-        ("移動と表示", [.home, .up, .end, .left, .down, .right, .pageUp, .pageDown, .zoomIn, .zoomOut, .actualSize]),
-    ]
+private enum ShortcutGroup: String, CaseIterable {
+    case keys, edit, apps, browser, navigation
 
+    var label: (title: String, symbol: String) {
+        switch self {
+        case .keys: ("キー", "keyboard")
+        case .edit: ("編集", "scissors")
+        case .apps: ("アプリ", "macwindow")
+        case .browser: ("ブラウザ", "safari")
+        case .navigation: ("移動", "arrowkeys")
+        }
+    }
+
+    var actions: [WorkShortcut] {
+        switch self {
+        case .keys: [.escape, .tab, .shiftTab, .enter, .switchApp, .fit]
+        case .edit: [.undo, .redo, .save, .cut, .copy, .paste, .selectAll, .find, .newDocument]
+        case .apps: [.overview, .windows, .dock, .previousSpace, .nextSpace, .search]
+        case .browser: [.back, .forward, .reload, .address, .newTab, .reopenTab, .previousTab, .nextTab]
+        case .navigation: [.home, .up, .end, .left, .down, .right, .pageUp, .pageDown, .zoomIn, .zoomOut, .actualSize]
+        }
+    }
+}
+
+extension WorkShortcut {
     var label: (title: String, image: String) {
         switch self {
         case .escape: ("Esc", "escape")
@@ -88,7 +104,72 @@ extension HostSession {
     }
 }
 
-/// 元の映像には重ねず、タップのたびに閉じない。狭い画面では横にスクロールする。
+/// プレビューと実際のバーはどちらも端までボタン単位でスクロールする。
+private struct ShortcutStrip: View {
+    let session: HostSession?
+    let keys: [WorkShortcut]
+    let editing: Bool
+    let action: (WorkShortcut) -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        GeometryReader { geometry in
+            let minimum: CGFloat = typeSize >= .xxLarge ? 124 : (editing ? 96 : 78)
+            let slots = max(1, Int((geometry.size.width + 4) / (minimum + 4)))
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 4) {
+                        ForEach(keys, id: \.self) { key in
+                            chip(key)
+                                .containerRelativeFrame(.horizontal, count: slots, spacing: 4)
+                                .id(key)
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+                .scrollIndicators(.hidden)
+                .onChange(of: keys) { old, new in
+                    if editing, new.count > old.count, let last = new.last { reader.scrollTo(last) }
+                }
+            }
+        }
+        .frame(height: 44)
+    }
+
+    private func chip(_ key: WorkShortcut) -> some View {
+        let title = key.title(for: session)
+        return Button { action(key) } label: {
+            HStack(spacing: 4) {
+                if editing {
+                    Text(title)
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        Label(title, systemImage: key.label.image).fixedSize()
+                        Text(title)
+                    }
+                }
+            }
+            .font(.footnote.weight(.semibold))
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .background((editing ? Color.primary : .white).opacity(0.1), in: .rect(cornerRadius: 11))
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(editing && keys.count == 1)
+        .accessibilityLabel(editing ? "\(title) を外す" : title)
+        .accessibilityIdentifier((editing ? "unpin-" : "pinned-") + key.rawValue)
+        .accessibilityShowsLargeContentViewer { Label(title, systemImage: key.label.image) }
+    }
+}
+
+/// 元の映像には重ねず、タップのたびに閉じない。
 struct PinnedShortcuts: View {
     let session: HostSession
     @AppStorage("pinnedActions") private var saved = ""
@@ -96,25 +177,9 @@ struct PinnedShortcuts: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ScrollView(.horizontal) {
-                HStack(spacing: 4) {
-                    ForEach(WorkShortcut.pinned(saved), id: \.self) { key in
-                        Button { session.performShortcut(key) } label: {
-                            Label(key.title(for: session), systemImage: key.label.image)
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 10)
-                                .frame(minWidth: 44, minHeight: 34)
-                                .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityIdentifier("pinned-\(key.rawValue)")
-                    }
-                }
+            ShortcutStrip(session: session, keys: WorkShortcut.pinned(saved), editing: false, action: session.performShortcut)
                 .padding(.horizontal, 8)
-            }
-            .scrollIndicators(.hidden)
-            Divider().frame(height: 24)
+            Rectangle().fill(.white.opacity(0.18)).frame(width: 1, height: 24)
             Button { visible = false } label: {
                 Image(systemName: "xmark").font(.subheadline.weight(.semibold))
                     .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -123,8 +188,9 @@ struct PinnedShortcuts: View {
             .accessibilityIdentifier("hide-pinned")
         }
         .buttonStyle(.plain)
-        .background(.regularMaterial)
-        .fixedSize(horizontal: false, vertical: true)
+        .foregroundStyle(.white)
+        .background(BridgeStyle.chrome)
+        .frame(height: 44)
     }
 }
 
@@ -136,6 +202,7 @@ struct WorkShortcutGrid: View {
     @AppStorage("showPinnedActions") private var visible = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var widthClass
+    @State private var group: ShortcutGroup = .keys
     private var pinned: [WorkShortcut] { WorkShortcut.pinned(saved) }
 
     private func columns(for count: Int) -> [GridItem] {
@@ -146,22 +213,70 @@ struct WorkShortcutGrid: View {
 
     var body: some View {
         if customizing {
-            Section {
-                Toggle("固定バーを表示", isOn: $visible)
-                    .accessibilityIdentifier("show-pinned")
-                if !pinned.isEmpty {
-                    ForEach(pinned, id: \.self) { key in
-                        HStack {
-                            Label(key.title(for: session), systemImage: key.label.image)
-                            Spacer()
-                            Button { toggle(key) } label: {
-                                Image(systemName: "minus.circle.fill").foregroundStyle(.red)
-                                    .frame(width: 44, height: 40)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("\(key.title(for: session)) を外す")
-                            .disabled(pinned.count == 1)
+            pinEditor
+        }
+        Section {
+            VStack(spacing: 12) {
+                categories
+                LazyVGrid(columns: columns(for: group.actions.count), spacing: 8) {
+                    ForEach(group.actions, id: \.self) { key in
+                        tile(key)
+                    }
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+            .listRowBackground(Color.clear)
+        }
+    }
+
+    @ViewBuilder private var categories: some View {
+        if typeSize >= .xxLarge {
+            Picker("ショートカット", selection: $group) {
+                ForEach(ShortcutGroup.allCases, id: \.self) { item in
+                    Label(item.label.title, systemImage: item.label.symbol).tag(item)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(maxWidth: .infinity, minHeight: 44)
+        } else {
+            HStack(spacing: 2) {
+                ForEach(ShortcutGroup.allCases, id: \.self) { item in
+                    let selected = item == group
+                    Button {
+                        group = item
+                    } label: {
+                        VStack(spacing: 5) {
+                            Image(systemName: item.label.symbol)
+                                .font(.body.weight(.medium))
+                                .frame(height: 20)
+                            Text(item.label.title)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
+                        .frame(maxWidth: .infinity, minHeight: 56)
+                        .foregroundStyle(selected ? BridgeStyle.tint : .secondary)
+                        .background(selected ? Color.indigo.opacity(0.12) : .clear, in: .rect(cornerRadius: 14))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.label.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("shortcut-group-\(item.rawValue)")
+                }
+            }
+        }
+    }
+
+    private var pinEditor: some View {
+        Section {
+            Toggle("固定バーを表示", isOn: $visible)
+                .accessibilityIdentifier("show-pinned")
+            ShortcutStrip(session: session, keys: pinned, editing: true, action: toggle)
+            NavigationLink {
+                List {
+                    ForEach(pinned, id: \.self) { key in
+                        Label(key.title(for: session), systemImage: key.label.image)
                     }
                     .onMove { indices, index in
                         var updated = pinned
@@ -169,27 +284,18 @@ struct WorkShortcutGrid: View {
                         saved = WorkShortcut.stored(updated)
                     }
                 }
-                Button("初期の並びに戻す") { saved = "" }.accessibilityIdentifier("reset-pinned")
-            } header: {
-                HStack {
-                    Text("よく使う操作  \(pinned.count) / \(WorkShortcut.maxPinned)")
-                    Spacer()
-                    EditButton().font(.subheadline)
-                }
-            } footer: {
-                Text("下のボタンで追加・解除できます。「編集」で順番を変えられます。")
+                .environment(\.editMode, .constant(.active))
+                .navigationTitle("並べ替え")
+            } label: {
+                Label("並べ替え", systemImage: "arrow.up.arrow.down")
             }
-        }
-        ForEach(WorkShortcut.groups, id: \.title) { group in
-            Section(group.title) {
-                LazyVGrid(columns: columns(for: group.actions.count), spacing: 8) {
-                    ForEach(group.actions, id: \.self) { key in
-                        tile(key)
-                    }
-                }
-                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
-                .listRowBackground(Color.clear)
-            }
+            .accessibilityIdentifier("reorder-pinned")
+            Button("初期の並びに戻す") { saved = "" }
+                .accessibilityIdentifier("reset-pinned")
+        } header: {
+            Text("固定する操作  \(pinned.count) / \(WorkShortcut.maxPinned)")
+        } footer: {
+            Text("下のボタンで追加・解除できます。追加すると固定バーが表示されます。")
         }
     }
 
@@ -201,15 +307,23 @@ struct WorkShortcutGrid: View {
         } label: {
             VStack(spacing: 7) {
                 Image(systemName: key.label.image).font(.title3.weight(.medium))
-                    .foregroundStyle(selected ? .white : Color.accentColor)
+                    .foregroundStyle(selected ? .white : BridgeStyle.tint)
                     .frame(height: 24)
                 Text(key.title(for: session)).font(.subheadline.weight(.medium))
-                    .multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.82)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .minimumScaleFactor(0.82)
             }
-            .frame(maxWidth: .infinity, minHeight: 72)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 76)
             .foregroundStyle(selected ? .white : Color.primary)
-            .background(selected ? Color.accentColor : Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 15))
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 17).fill(BridgeStyle.accent)
+                } else {
+                    RoundedRectangle(cornerRadius: 17).fill(BridgeStyle.surface)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if selected { Image(systemName: "checkmark").font(.caption2.bold()).foregroundStyle(.white).padding(7) }
             }
