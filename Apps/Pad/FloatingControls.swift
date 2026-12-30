@@ -145,6 +145,27 @@ struct FloatingControls: View {
         return min(Self.margin + edgeInset, (band - Self.panelHeight) / 2) - edgeInset
     }
 
+    // 「指の操作」と同じくタップで実行、長押しでメニューを開く。
+    // 映像に重ねたボタンをプレビューのために別のビュー階層へ移さない。
+    private var keyboardButton: some View {
+        Menu {
+            Button("端末で入力", systemImage: "square.and.pencil") { present(.composer) }
+            if session.supportsWorkspace { keyboardSettings }
+        } label: {
+            RemoteControlLabel(title: isTyping ? "閉じる" : "入力",
+                               symbol: isTyping ? "keyboard.chevron.compact.down" : "keyboard",
+                               highlighted: isTyping)
+        } primaryAction: {
+            isTyping.toggle()
+        }
+        .menuIndicator(.hidden)
+        .menuOrder(.fixed)
+        .compositingGroup()
+        .accessibilityLabel(isTyping ? "キーボードを閉じる" : "キーボード")
+        .accessibilityHint("長押しでこの端末の日本語入力や絵文字が使えます。")
+        .accessibilityIdentifier("remote-keyboard")
+    }
+
     @ViewBuilder private var keyboardSettings: some View {
         Toggle("入力欄でキーボードを開く", systemImage: "keyboard", isOn: Binding(
             get: { session.automaticKeyboard }, set: { session.setAutomaticKeyboard($0) }
@@ -227,12 +248,7 @@ struct FloatingControls: View {
                 TypelessButton(session: session)
                     .frame(width: 44, height: 44)
             }
-            RemoteKeyboardButton(isTyping: $isTyping)
-                .contextMenu {
-                    Button("端末で入力", systemImage: "square.and.pencil") { present(.composer) }
-                    if session.supportsWorkspace { keyboardSettings }
-                }
-                .accessibilityHint("長押しでこの端末の日本語入力や絵文字が使えます。")
+            keyboardButton
             TouchModeButton(session: session)
             if showSwitcher {
                 PanelButton(title: "アプリ切替", caption: "切替", systemImage: "rectangle.2.swap", action: session.switchApp)
@@ -307,12 +323,11 @@ private struct PanelButton: View {
     let title: String
     let caption: String
     let systemImage: String
-    var isActive = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            RemoteControlLabel(title: caption, symbol: systemImage, highlighted: isActive)
+            RemoteControlLabel(title: caption, symbol: systemImage)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -357,17 +372,5 @@ struct TouchModeButton: View {
         .accessibilityHint("直接タップとトラックパッドを切り替えます。長押しで操作方法を選べます。")
         .accessibilityIdentifier("touch-mode")
         .sensoryFeedback(.selection, trigger: session.touchMode)
-    }
-}
-
-struct RemoteKeyboardButton: View {
-    @Binding var isTyping: Bool
-
-    var body: some View {
-        PanelButton(title: isTyping ? "キーボードを閉じる" : "キーボード",
-                    caption: isTyping ? "閉じる" : "入力", systemImage: isTyping ? "keyboard.chevron.compact.down" : "keyboard", isActive: isTyping) {
-            isTyping.toggle()
-        }
-        .accessibilityIdentifier("remote-keyboard")
     }
 }
