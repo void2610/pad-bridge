@@ -27,10 +27,11 @@ extension TouchInterpreter.Mode {
     }
 }
 
-/// iPad での操作と、それに対応する接続先での動作の一覧。「…」から開く。
+/// 端末での操作と、それに対応する接続先での動作の一覧。「…」から開く。
 struct GestureGuideView: View {
     @Environment(\.dismiss) private var dismiss
     var isWindows = false
+    @State private var query = ""
 
     private struct Item: Identifiable {
         let gesture: String
@@ -40,29 +41,35 @@ struct GestureGuideView: View {
 
     private var sections: [(title: String, items: [Item])] {
         [("指の操作", [
-            Item(gesture: "直接／パッド", action: "タップで切り替え。指や矢印のアイコンだけのときも同じです。長押しで操作方法を選択"),
+            Item(gesture: "直接／パッド", action: "タップで切り替え。長押しで直接タップ時のスクロールやドラッグを選択"),
             Item(gesture: "直接タップ・スクロール", action: "触れた位置をクリック。1 本指でスクロール"),
             Item(gesture: "直接タップ・ドラッグ", action: "触れた位置をクリック。1 本指でそのままドラッグ"),
             Item(gesture: "トラックパッド", action: "指を滑らせてポインタを移動。どこをタップしてもポインタの位置をクリック"),
         ]), ("操作パネル", [
-            Item(gesture: "スライダーのボタン", action: "コピー・検索・保存・タブやウインドウの切り替え。キーボードの「編集」からも開けます"),
+            Item(gesture: "操作", action: "キー・編集・アプリ・ブラウザ・移動の 5 種類から選択。キーボードの「編集」からも開けます"),
             Item(gesture: "設定", action: "指の速さやスクロールの向き、リングの表示を変更。接続前は歯車から開けます"),
-            Item(gesture: "固定バー", action: "よく使う操作を最大 12 個まで選択。「編集」で並べ替え。バーは横にスクロールできます"),
+            Item(gesture: "固定バー", action: "よく使う操作を最大 12 個まで選択。「並べ替え」で順番を変更。バーは横にスクロールできます"),
             Item(gesture: "全体を表示", action: "ピンチで拡大した画面を元の大きさに戻す"),
         ]), ("文字入力", [
-            Item(gesture: "キーボードの上のバー", action: "左右にスワイプして矢印・英数・かなを表示。⇥ は Tab。右端のボタンで閉じる"),
+            Item(gesture: "「入力」を長押し", action: "端末での日本語変換や絵文字を使うときは「端末で入力」を選択"),
+            Item(gesture: "キーボードの上のバー", action: "中央を左右にスワイプして矢印・英数・かなを表示。Esc と Tab は左に固定。右端のボタンで閉じる"),
             Item(gesture: "編集", action: "コピー・ペースト・検索・やり直しなどを接続先で実行"),
             Item(gesture: "編集 → 端末で入力", action: "日本語や絵文字を端末で入力し、「挿入」でまとめて送る。キャンセルすると送らない"),
         ])] + (isWindows ? Self.windowsSections : Self.macSections)
     }
 
     private static let macSections: [(title: String, items: [Item])] = [
+        ("スマホモード", [
+            Item(gesture: "その他 → スマホモード", action: "端末の縦横に合わせた専用画面を作成。もう一度選ぶとミラーリングに戻る"),
+            Item(gesture: "Dock", action: "アプリアイコンを左右にスワイプして探す。表示中のアプリには下線が付く"),
+            Item(gesture: "アプリ", action: "起動中のアプリから選ぶか、名前で検索。検索キーで先頭のアプリを開く"),
+        ]),
         ("指", [
             Item(gesture: "2 回続けてタップ", action: "ダブルクリック"),
             Item(gesture: "2 本指で動かす", action: "スクロール (指を離すと止まる)"),
             Item(gesture: "長押ししてから動かす", action: "ドラッグ"),
             Item(gesture: "長押しして離す・2 本指で短くタップ", action: "右クリック"),
-            Item(gesture: "2 本指で広げる・縮める", action: "iPad の上で拡大・縮小 (5 倍まで。縮めきると等倍)"),
+            Item(gesture: "2 本指で広げる・縮める", action: "この端末で拡大・縮小 (5 倍まで。縮めきると等倍)"),
             Item(gesture: "3 本指で左右にスワイプ", action: "操作スペースの切り替え (左へスワイプすると右の操作スペースへ)"),
             Item(gesture: "3 本指で上へスワイプ", action: "Mission Control"),
             Item(gesture: "3 本指で下へスワイプ", action: "アプリケーションウインドウ"),
@@ -75,22 +82,22 @@ struct GestureGuideView: View {
         ]),
         ("キーボード", [
             Item(gesture: "ハードウェアキーボード", action: "そのままキー入力 (長押しでキーリピート。⌘ を押しながらタップで ⌘クリック)"),
-            Item(gesture: "⌘Space・⌘N・⌘O・⌘R・⌘M・⌘H・⌘Q", action: "iPadOS が受け取ってしまうので、「…」の「Mac のショートカット」から送る"),
+            Item(gesture: "⌘Space・⌘N・⌘O・⌘R・⌘M・⌘H・⌘Q", action: "iPadOS が受け取ってしまうので、「その他 → ショートカット」から送る"),
             Item(gesture: "キーボード上部のバーの ⌃ ⌥ ⌘ ⇧", action: "次の 1 回だけ有効。2 回続けて押すとロック"),
             Item(gesture: "キーボード上部のバーの英数・かな", action: "Mac の入力モードを切り替える。現在の入力モードが青く表示される"),
-            Item(gesture: "キーボード上部のバーのペースト", action: "iPad でコピーしたテキストを Mac の入力欄に貼り付ける"),
+            Item(gesture: "キーボード上部のバーのペースト", action: "この端末でコピーしたテキストを Mac の入力欄に貼り付ける"),
         ]),
         ("画面の隅のボタン", [
             Item(gesture: "Enter", action: "Mac の Return キー"),
-            Item(gesture: "マイク", action: "Mac の Typeless で音声入力を開始・終了"),
+            Item(gesture: "マイク", action: "タップで Mac の Typeless を開始・終了。長押し中だけ話すこともできます。キーボードの赤いボタンでも停止できます"),
             Item(gesture: "アプリ切替", action: "⌘Tab。タップごとに次のアプリへ進み、1 秒で確定"),
-            Item(gesture: "パネルをドラッグ", action: "好きな隅へ移動"),
+            Item(gesture: "操作バーを畳む", action: "ミラーリング中は左端のボタンで開閉。畳んだまま好きな隅へドラッグできます"),
         ]),
         ("「…」メニュー", [
-            Item(gesture: "表示するディスプレイ", action: "Mac にディスプレイが 2 台以上あるとき、iPad に表示するディスプレイを選ぶ"),
+            Item(gesture: "画面の選択", action: "Mac にディスプレイが 2 台以上あるとき、「画面と音声」で選択"),
             Item(gesture: "最前面のウィンドウを移動", action: "最前面のウィンドウを選んだディスプレイへ移動し、そのディスプレイを表示"),
-            Item(gesture: "Mac のサウンドを iPad で再生", action: "Mac のサウンドを iPad で再生 (その間 Mac のスピーカーからは再生されない)"),
-            Item(gesture: "Mac のショートカット", action: "iPadOS が受け取ってしまうショートカットを Mac へ送る"),
+            Item(gesture: "Mac の音をこの端末で再生", action: "「画面と音声」で変更。その間 Mac のスピーカーからは再生されない"),
+            Item(gesture: "ショートカット", action: "iPadOS が受け取ってしまうショートカットを Mac へ送る"),
             Item(gesture: "接続状況", action: "映像の画質・フレームレート・遅延を確認 (動作が重いときに)"),
             Item(gesture: "切断", action: "Mac との接続を切断して、Mac の一覧に戻る"),
         ]),
@@ -102,7 +109,7 @@ struct GestureGuideView: View {
             Item(gesture: "2 本指で動かす", action: "スクロール (指を離すと止まる)"),
             Item(gesture: "長押ししてから動かす", action: "ドラッグ"),
             Item(gesture: "長押しして離す・2 本指で短くタップ", action: "右クリック"),
-            Item(gesture: "2 本指で広げる・縮める", action: "iPad の上で拡大・縮小 (5 倍まで。縮めきると等倍)"),
+            Item(gesture: "2 本指で広げる・縮める", action: "この端末で拡大・縮小 (5 倍まで。縮めきると等倍)"),
             Item(gesture: "3 本指で左右にスワイプ", action: "仮想デスクトップの切り替え (左へスワイプすると右のデスクトップへ)"),
             Item(gesture: "3 本指で上へスワイプ", action: "タスクビュー (Win+Tab)"),
             Item(gesture: "3 本指で下へスワイプ", action: "デスクトップの表示 (Win+D)"),
@@ -117,42 +124,61 @@ struct GestureGuideView: View {
             Item(gesture: "ハードウェアキーボード", action: "そのままキー入力 (長押しでキーリピート。⌘ は Ctrl として送るので、⌘C・⌘V・⌘Z がそのまま使える)"),
             Item(gesture: "キーボード上部のバーの Ctrl・Alt・Win・Shift", action: "次の 1 回だけ有効。2 回続けて押すとロック"),
             Item(gesture: "キーボード上部のバーの英数・かな", action: "IME の切・入を切り替える。現在の状態が青く表示される"),
-            Item(gesture: "キーボード上部のバーのペースト", action: "iPad でコピーしたテキストを PC の入力欄に貼り付ける"),
+            Item(gesture: "キーボード上部のバーのペースト", action: "この端末でコピーしたテキストを PC の入力欄に貼り付ける"),
         ]),
         ("画面の隅のボタン", [
             Item(gesture: "Enter", action: "PC の Enter キー"),
             Item(gesture: "アプリ切替", action: "Alt+Tab。タップごとに次のアプリへ進み、1 秒で確定"),
-            Item(gesture: "パネルをドラッグ", action: "好きな隅へ移動"),
+            Item(gesture: "操作バーを畳む", action: "ミラーリング中は左端のボタンで開閉。畳んだまま好きな隅へドラッグできます"),
         ]),
         ("「…」メニュー", [
-            Item(gesture: "表示するディスプレイ", action: "PC にディスプレイが 2 台以上あるとき、iPad に表示するディスプレイを選ぶ"),
+            Item(gesture: "画面の選択", action: "PC にディスプレイが 2 台以上あるとき、「画面」で選択"),
             Item(gesture: "最前面のウィンドウを移動", action: "最前面のウィンドウを選んだディスプレイへ移動し、そのディスプレイを表示"),
-            Item(gesture: "Windows のショートカット", action: "スタート・Win+E・Win+D・Win+Tab・スクリーンショットを送る"),
+            Item(gesture: "ショートカット", action: "スタート・Win+E・Win+D・Win+Tab・スクリーンショットを送る"),
             Item(gesture: "接続状況", action: "映像の画質・フレームレート・遅延を確認 (動作が重いときに)"),
             Item(gesture: "切断", action: "PC との接続を切断して、接続先の一覧に戻る"),
         ]),
     ]
 
+    private var matches: [(title: String, items: [Item])] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return sections }
+        return sections.compactMap { section in
+            if section.title.localizedStandardContains(term) { return section }
+            let items = section.items.filter {
+                $0.gesture.localizedStandardContains(term) || $0.action.localizedStandardContains(term)
+            }
+            return items.isEmpty ? nil : (section.title, items)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                ForEach(sections, id: \.title) { section in
+                ForEach(matches, id: \.title) { section in
                     Section(section.title) {
                         ForEach(section.items) { item in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.gesture).font(.headline)
-                                Text(item.action).foregroundStyle(.secondary)
+                                Text(item.action).font(.subheadline).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             .accessibilityElement(children: .combine)
                         }
                     }
                 }
             }
+            .overlay {
+                if matches.isEmpty { ContentUnavailableView.search(text: query) }
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "操作や機能を検索")
+            .searchPresentationToolbarBehavior(.avoidHidingContent)
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("操作一覧")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("閉じる") { dismiss() }
+                    Button("閉じる") { dismiss() }.accessibilityIdentifier("guide-close")
                 }
             }
         }

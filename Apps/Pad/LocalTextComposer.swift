@@ -17,10 +17,23 @@ struct LocalTextComposer: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 12) {
                 TextEditor(text: $draft)
                     .focused($focused)
                     .textInputAutocapitalization(.never)
+                    .scrollContentBackground(.hidden)
+                    .overlay(alignment: .topLeading) {
+                        if draft.isEmpty {
+                            Text("ここで変換した文字や絵文字を挿入")
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 8)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .padding(10)
+                    .background(BridgeStyle.surface, in: .rect(cornerRadius: 18))
                     .font(.body)
                     .accessibilityLabel("挿入するテキスト")
                     .accessibilityIdentifier("local-draft")
@@ -36,6 +49,8 @@ struct LocalTextComposer: View {
             .font(.footnote)
             .padding(.horizontal)
             .padding(.bottom, 8)
+            .padding(.top, 6)
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("端末で入力")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -56,6 +71,7 @@ struct LocalTextComposer: View {
             }
             .onAppear { focused = true }
         }
+        .tint(.indigo)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

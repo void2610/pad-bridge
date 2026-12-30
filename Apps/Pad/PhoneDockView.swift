@@ -108,63 +108,66 @@ final class PadPhoneDock {
 
 struct PhoneDockView: View {
     let dock: PadPhoneDock
-    @State private var isShowingApps = false
+    let openApps: () -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
-            ScrollViewReader { reader in
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: 4) {
-                        ForEach(dock.running) { app in
-                            let active = app.id == dock.frontmost
-                            Button {
-                                dock.send(.activate(id: app.id))
-                            } label: {
-                                PhoneDockIcon(dock: dock, app: app)
-                                    .frame(width: 48, height: 48)
-                                    .background(.primary.opacity(active ? 0.15 : 0), in: .rect(cornerRadius: 13))
-                                    .overlay(alignment: .bottom) {
-                                        if active {
-                                            Capsule().frame(width: 12, height: 3).offset(y: 3)
-                                        }
-                                    }
-                                    .contentShape(Rectangle())
+        HStack(spacing: 0) {
+            GeometryReader { geometry in
+                // 可視範囲を整数個に等分し、回転後もアプリアイコンの途中で切れないようにする。
+                let count = max(1, Int(geometry.size.width / 44))
+                let cell = geometry.size.width / CGFloat(count)
+                ScrollViewReader { reader in
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 0) {
+                            ForEach(dock.running) { app in
+                                appButton(app, width: cell)
+                                    .id(app.id)
                             }
-                            .accessibilityLabel(app.name)
-                            .accessibilityAddTraits(active ? .isSelected : [])
-                            .id(app.id)
                         }
+                        .scrollTargetLayout()
                     }
-                    .padding(.horizontal, 4)
-                }
-                .scrollIndicators(.hidden)
-                .onChange(of: dock.frontmost, initial: true) { _, id in
-                    if let id { reader.scrollTo(id) }
+                    .accessibilityIdentifier("running-apps")
+                    // 狭い Dock でもフリックの速さに合わせて先へ進み、アイコン単位で止める。
+                    .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+                    .modifier(BarScrollPosition())
+                    .onChange(of: dock.frontmost, initial: true) { _, id in
+                        if let id { reader.scrollTo(id) }
+                    }
+                    .onChange(of: geometry.size.width) { _, _ in
+                        if let id = dock.frontmost { reader.scrollTo(id) }
+                    }
                 }
             }
-            Divider().frame(height: 34)
-            Button {
-                dock.loadCatalog()
-                isShowingApps = true
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.title3.weight(.semibold))
-                    .frame(width: 44, height: 44)
-                    .background(.primary.opacity(0.09), in: Circle())
+            Button(action: openApps) {
+                RemoteControlLabel(title: "アプリ", symbol: "magnifyingglass")
             }
             .accessibilityLabel("Mac のアプリを検索")
         }
         .buttonStyle(.plain)
-        .padding(.leading, 6)
-        .frame(height: 62)
-        .sheet(isPresented: $isShowingApps) {
-            PhoneAppSearch(dock: dock)
-        }
+        .frame(height: BridgeStyle.dockHeight)
         .alert("アプリを開けません", isPresented: Binding(get: { dock.launchError != nil }, set: { if !$0 { dock.launchError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(dock.launchError ?? "")
         }
+    }
+
+    private func appButton(_ app: PhoneDockApp, width: CGFloat) -> some View {
+        let active = app.id == dock.frontmost
+        return Button { dock.send(.activate(id: app.id)) } label: {
+            PhoneDockIcon(dock: dock, app: app)
+                .background(active ? BridgeStyle.highlight.opacity(0.18) : .clear, in: .rect(cornerRadius: 13))
+                .overlay(alignment: .bottom) {
+                    if active {
+                        Capsule().fill(BridgeStyle.highlight).frame(width: 14, height: 3).offset(y: 5)
+                    }
+                }
+                .frame(width: width, height: 54)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(app.name)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityShowsLargeContentViewer { Text(app.name) }
     }
 }
 
@@ -179,8 +182,10 @@ private struct PhoneDockIcon: View {
             } else {
                 Text(String(app.name.prefix(1)))
                     .font(.headline)
+                    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
                     .frame(width: 36, height: 36)
-                    .background(.quaternary, in: .rect(cornerRadius: 10))
+                    .foregroundStyle(.white)
+                    .background(BridgeStyle.accent, in: .rect(cornerRadius: 10))
             }
         }
         .frame(width: 44, height: 44)
@@ -190,9 +195,10 @@ private struct PhoneDockIcon: View {
     }
 }
 
-private struct PhoneAppSearch: View {
+struct PhoneAppSearch: View {
     let dock: PadPhoneDock
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var query = ""
     @FocusState private var focused: Bool
 
@@ -205,7 +211,13 @@ private struct PhoneAppSearch: View {
         NavigationStack {
             List {
                 if !running.isEmpty {
-                    Section("起動中") { rows(running) }
+                    Section("起動中") {
+                        if search.isEmpty, !typeSize.isAccessibilitySize {
+                            runningGrid(running)
+                        } else {
+                            rows(running)
+                        }
+                    }
                 }
                 if !available.isEmpty {
                     Section("アプリケーション") { rows(available) }
@@ -216,23 +228,65 @@ private struct PhoneAppSearch: View {
             }
             .overlay {
                 if !dock.loading, running.isEmpty, available.isEmpty {
-                    ContentUnavailableView.search(text: query)
+                    ContentUnavailableView {
+                        Label("アプリが見つかりません", systemImage: "magnifyingglass")
+                    } description: {
+                        Text("別のアプリ名で検索してください。")
+                    } actions: {
+                        if !query.isEmpty { Button("検索をクリア") { query = ""; focused = true } }
+                    }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Mac のアプリ")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("閉じる", systemImage: "xmark") { dismiss() }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("閉じる") { dismiss() }
+                        .accessibilityIdentifier("app-search-close")
                 }
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "アプリ名を検索")
+            .searchPresentationToolbarBehavior(.avoidHidingContent)
             .searchFocused($focused)
-            .onAppear { focused = true }
+            // 文字を大きくした端末では、最初からキーボードを出すと起動中のアプリを選べない。
+            .onAppear { focused = !typeSize.isAccessibilitySize }
             .onSubmit(of: .search) {
                 if let app = running.first ?? available.first { open(app) }
             }
         }
+    }
+
+    private func runningGrid(_ apps: [PhoneDockApp]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 6)], spacing: 8) {
+            ForEach(apps) { app in
+                let active = app.id == dock.frontmost
+                Button { open(app) } label: {
+                    VStack(spacing: 3) {
+                        PhoneDockIcon(dock: dock, app: app)
+                        Text(app.name)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .font(.caption.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 82)
+                    .background(active ? Color.indigo.opacity(0.12) : BridgeStyle.surface, in: .rect(cornerRadius: 17))
+                    .overlay(alignment: .topTrailing) {
+                        if active {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.footnote).foregroundStyle(BridgeStyle.tint).padding(5)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(app.name)
+                .accessibilityIdentifier("running-\(app.id)")
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
     }
 
     private func rows(_ apps: [PhoneDockApp]) -> some View {
@@ -242,15 +296,30 @@ private struct PhoneAppSearch: View {
             } label: {
                 HStack {
                     PhoneDockIcon(dock: dock, app: app)
-                    Text(app.name)
+                    Text(app.name).font(.body.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     if app.id == dock.frontmost {
-                        Image(systemName: "checkmark").accessibilityLabel("最前面")
+                        if typeSize.isAccessibilitySize {
+                            Image(systemName: "checkmark")
+                                .font(.title3.weight(.semibold))
+                                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                                .foregroundStyle(.tint)
+                                .accessibilityHidden(true)
+                        } else {
+                            Label("表示中", systemImage: "checkmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tint)
+                                .fixedSize()
+                        }
                     }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(app.name)
+            .accessibilityIdentifier("app-row-\(app.id)")
+            .accessibilityAddTraits(app.id == dock.frontmost ? .isSelected : [])
         }
     }
 

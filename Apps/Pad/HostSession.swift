@@ -119,8 +119,14 @@ final class HostSession {
     private var viewport = CGSize.zero
     private(set) var requestedCanvas: PhoneCanvas?
     private var canvasTask: Task<Void, Never>?
+    // 接続先のカーソルを使う場合、映像用の接続が画面一覧の通知を追い越すことがある。
+    // 表示先が決まる前に端末の仮のカーソル位置へクリックを送らない。
+    var isWaitingForCursorDisplay: Bool {
+        isVideoShown && usesHostCursor && shownDisplayID == nil
+    }
+
     var acceptsScreenTouches: Bool {
-        isInteractionActive && isVideoShown && !isMacScreenLocked &&
+        isInteractionActive && isVideoShown && !isMacScreenLocked && !isWaitingForCursorDisplay &&
             (!supportsWorkspace || !phoneMode || (phoneReady && canvasTask == nil))
     }
 
@@ -648,7 +654,7 @@ final class HostSession {
                     return
                 }
             case .denied:
-                microphoneNotice = "iPad のマイクへのアクセスが許可されていないため、Mac のマイクで音声入力します。設定の「PadBridge」でマイクを許可してください。"
+                microphoneNotice = "Mac のマイクで音声入力します。この端末のマイクを使うには、設定の「PadBridge」でマイクを許可してください。"
             }
             send(.voiceInput(isActive: true))
         }
@@ -665,7 +671,7 @@ final class HostSession {
         BackgroundAudio.shared.macAudio.setSuppressed(microphone.isRunning)
         if !microphone.isRunning {
             // 電話のあとや、ほかのアプリがマイクを使っているときは開始できない。黙って Mac の無音を音声入力させない
-            microphoneNotice = "iPad のマイクを開始できなかったため、Mac のマイクで音声入力します。"
+            microphoneNotice = "この端末のマイクを開始できなかったため、Mac のマイクで音声入力します。"
         }
     }
 
@@ -704,9 +710,9 @@ final class HostSession {
         BackgroundAudio.shared.stop()
     }
 
-    /// 「この端末に切り替える」を押した。Mac は接続中の端末を切断し、この端末とつなぐ。
-    func takeOver() {
-        guard !isClosed else { return }
+    /// 確認中に接続先が空いたり、使用中の端末名が変わったりしたら古い確認は使わない。
+    func takeOver(from deviceName: String) {
+        guard !isClosed, isForeground, isHostBusy, busyDeviceName == deviceName else { return }
         retryTask?.cancel()
         retryTask = nil
         connectControl(takingOver: true)
@@ -960,6 +966,10 @@ final class HostSession {
         case let .macScreenLocked(isLocked):
             isMacScreenLocked = isLocked
             if isLocked {
+                // 操作バーが消える前に、この端末で開始した音声入力だけを終了する。
+                stopVoiceInputStartedHere()
+                // ロック中は接続先の停止通知を待たずに録音を止める。
+                if microphone.isRunning { stopMicrophone() }
                 commitAppSwitch()
                 // 修飾キーを押している途中のドラッグも、Mac 側でキーとボタンを一緒に離す。
                 send(.releaseHeldInput)

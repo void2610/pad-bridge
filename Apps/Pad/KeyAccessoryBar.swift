@@ -11,10 +11,10 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         case paste
     }
 
+    private static let escapeUsage = 0x29
     private static let keys: [Key] = [
-        .tap("esc", usage: 0x29, repeats: false),
-        .tap("⇥", usage: 0x2B, repeats: false),
-        .gap,
+        .tap("esc", usage: escapeUsage, repeats: false),
+        .tap("Tab", usage: RemoteKeys.tab, repeats: false),
         .modifier("⌃", .control),
         .modifier("⌥", .option),
         .modifier("⌘", .command),
@@ -25,13 +25,13 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         .tap("↑", usage: KeyboardMapping.ArrowUsage.up, repeats: true),
         .tap("→", usage: KeyboardMapping.ArrowUsage.right, repeats: true),
         .gap,
-        // iPad のソフトウェアキーボードには Mac の日本語入力を切り替えるキーがないので、JIS キーボードの英数・かなを置く
+        .paste,
+        .gap,
+        // 右端までスワイプすると英数・かな・長音が一度に見える並びにする。
         .tap("英数", usage: 0x91, repeats: false),
         .tap("かな", usage: 0x90, repeats: false),
         // 英字配列のキーボードでは - が記号面にしかないので、かなモードで「ー」になる - のキーを置く
         .tap("ー", usage: 0x2D, repeats: true),
-        .gap,
-        .paste,
     ]
 
     private weak var session: HostSession?
@@ -39,6 +39,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     var composeText: (() -> Void)?
     var openPanel: (() -> Void)?
     private let editButton = KeyCapButton(title: "編集")
+    private let stopVoice = UIButton(type: .system)
     private var modifierButtons: [(KeyModifiers, KeyCapButton)] = []
     // 英数・かなのキー。Mac の文字入力で有効な方を示す
     private var inputModeButtons: [(MacInputMode, KeyCapButton)] = []
@@ -84,6 +85,11 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
     }
 
     private func buildKeys() {
+        // 先頭の Esc / Tab は日本語入力や矢印までスクロールしても指の届く位置に固定する。
+        let leadingKeys = UIStackView()
+        leadingKeys.spacing = 2
+        leadingKeys.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(leadingKeys)
         let stack = UIStackView()
         stack.axis = .horizontal
         stack.spacing = 2
@@ -105,7 +111,14 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
                 if let mode = Self.inputMode(ofUsage: usage) {
                     inputModeButtons.append((mode, button))
                 }
-                stack.addArrangedSubview(button)
+                if usage == Self.escapeUsage || usage == RemoteKeys.tab {
+                    button.widthAnchor.constraint(equalToConstant: 44).isActive = true
+                    // 操作テストの識別子は従来のキー表記に保つ。
+                    if usage == RemoteKeys.tab { button.accessibilityIdentifier = "⇥" }
+                    leadingKeys.addArrangedSubview(button)
+                } else {
+                    stack.addArrangedSubview(button)
+                }
             case let .modifier(title, modifier):
                 let button = KeyCapButton(title: title)
                 button.addAction(UIAction { [weak self] _ in self?.session?.toggleModifier(modifier) }, for: .primaryActionTriggered)
@@ -117,7 +130,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
                 stack.addArrangedSubview(spacer)
             case .paste:
                 pasteControl.widthAnchor.constraint(equalToConstant: 52).isActive = true
-                pasteControl.heightAnchor.constraint(equalToConstant: 40).isActive = true
+                pasteControl.heightAnchor.constraint(equalToConstant: 44).isActive = true
                 stack.addArrangedSubview(pasteControl)
             }
         }
@@ -125,6 +138,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         // 縦向きなどで幅が足りなくても、全部のキーに横スクロールで届くようにする
         let scroll = KeyScrollView()
         scroll.accessibilityIdentifier = "keyboard-keys"
+        // iOS のスクロールバーは横に払った直後の長押しをドラッグとして受け取る。
         scroll.showsHorizontalScrollIndicator = false
         // 既定ではスクロールかどうかの判定中にキーの押下が遅れ、短く押すと押下表示がほとんど出ない
         scroll.delaysContentTouches = false
@@ -142,26 +156,38 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
         dismiss.accessibilityLabel = "キーボードを閉じる"
         dismiss.accessibilityIdentifier = "keyboard-dismiss"
         dismiss.addAction(UIAction { [weak self] _ in self?.dismissKeyboard?() }, for: .touchUpInside)
-        let fixed = UIStackView(arrangedSubviews: [editButton, dismiss])
+        // スマホモードではキーボードに Dock が隠れる。音声入力中だけ停止ボタンを残す。
+        stopVoice.setImage(UIImage(systemName: "stop.circle.fill"), for: .normal)
+        stopVoice.setPreferredSymbolConfiguration(.init(pointSize: 24, weight: .medium), forImageIn: .normal)
+        stopVoice.tintColor = .systemRed
+        stopVoice.accessibilityLabel = "音声入力を停止"
+        stopVoice.accessibilityIdentifier = "keyboard-stop-voice"
+        stopVoice.addAction(UIAction { [weak self] _ in self?.session?.setVoiceInput(false) }, for: .touchUpInside)
+        let fixed = UIStackView(arrangedSubviews: [stopVoice, editButton, dismiss])
         fixed.alignment = .center
         fixed.spacing = 2
         fixed.translatesAutoresizingMaskIntoConstraints = false
         addSubview(fixed)
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: fixed.leadingAnchor, constant: -4),
+            leadingKeys.leadingAnchor.constraint(equalTo: safeAreaLayoutGuide.leadingAnchor, constant: 4),
+            leadingKeys.centerYAnchor.constraint(equalTo: centerYAnchor),
+            leadingKeys.heightAnchor.constraint(equalToConstant: 44),
+            scroll.leadingAnchor.constraint(equalTo: leadingKeys.trailingAnchor, constant: 3),
+            scroll.trailingAnchor.constraint(equalTo: fixed.leadingAnchor, constant: -2),
             fixed.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -4),
             fixed.centerYAnchor.constraint(equalTo: centerYAnchor),
-            editButton.heightAnchor.constraint(equalToConstant: 40),
-            editButton.widthAnchor.constraint(equalToConstant: 52),
+            stopVoice.widthAnchor.constraint(equalToConstant: 44).withPriority(.defaultHigh),
+            stopVoice.heightAnchor.constraint(equalToConstant: 44),
+            editButton.heightAnchor.constraint(equalToConstant: 44),
+            editButton.widthAnchor.constraint(equalToConstant: 44),
             dismiss.widthAnchor.constraint(equalToConstant: 44),
             dismiss.heightAnchor.constraint(equalToConstant: 44),
             scroll.topAnchor.constraint(equalTo: topAnchor),
             scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 6),
-            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -4),
             stack.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
-            stack.heightAnchor.constraint(equalToConstant: 40),
+            stack.heightAnchor.constraint(equalToConstant: 44),
             // キーが少なく幅に余裕があるときは中央に寄せる
             stack.centerXAnchor.constraint(equalTo: scroll.centerXAnchor).withPriority(.defaultLow),
             scroll.contentLayoutGuide.widthAnchor.constraint(greaterThanOrEqualTo: scroll.frameLayoutGuide.widthAnchor),
@@ -205,6 +231,7 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
 
     private func refreshModifiers() {
         guard let session else { return }
+        stopVoice.isHidden = session.isWindows || !session.isVoiceInputActive
         editButton.menu = editMenu(isWindows: session.isWindows)
         for (modifier, button) in modifierButtons {
             button.showLatchState(session.modifierLatch.state(of: modifier))
@@ -241,6 +268,20 @@ final class KeyAccessoryBar: UIInputView, UIInputViewAudioFeedback {
 
 /// キーの上から触れ始めても横スクロールできるようにする。
 private final class KeyScrollView: UIScrollView {
+    private let marker = UIView()
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if marker.superview == nil {
+            marker.backgroundColor = .white.withAlphaComponent(0.32)
+            marker.layer.cornerRadius = 1
+            marker.isUserInteractionEnabled = false
+            addSubview(marker)
+        }
+        let frame = BridgeStyle.scrollMarker(visible: bounds.width, content: contentSize.width, offset: contentOffset.x)
+        marker.frame = frame.offsetBy(dx: bounds.minX, dy: bounds.maxY - frame.height - 1)
+    }
+
     override func touchesShouldCancel(in _: UIView) -> Bool {
         true
     }
@@ -256,7 +297,7 @@ fileprivate class KeyCapButton: UIButton {
         var configuration = UIButton.Configuration.gray()
         configuration.title = title
         configuration.cornerStyle = .medium
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 7, bottom: 8, trailing: 7)
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 4, bottom: 8, trailing: 4)
         configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
             var attributes = attributes
             attributes.font = .systemFont(ofSize: 17, weight: .medium)

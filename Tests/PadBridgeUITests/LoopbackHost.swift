@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import PadBridgeKit
+import UIKit
 
 /// UI テスト専用の接続先。実際の Mac には接続せず、127.0.0.1 で操作と映像の両チャネルを受ける。
 nonisolated final class LoopbackHost: @unchecked Sendable {
@@ -16,6 +17,7 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     // 受信と状態の変更はこのキューのみ。テストからの読み取りも同期する。
     private let queue = DispatchQueue(label: "padbridge.tests.loopback")
     private let frames: [String: Frame]
+    private let icons: [String: Data]
     private let listener: NWListener
     private var connections: [MessageChannel] = []
     private var control: MessageChannel?
@@ -30,6 +32,8 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     private var holdFrames = false
     private var holdNextStream = false
     private var skipWelcome = false
+    private var delayDisplays = false
+    private var busyDevice: String?
     private let windows: Bool
     private let tracksCursor: Bool
     private let numbersClicks: Bool
@@ -40,7 +44,34 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
         PhoneDockApp(id: "test." + $0, name: $0)
     }
 
-    init(windows: Bool = false, tracksCursor: Bool = false, numbersClicks: Bool = false) throws {
+    // 本物のアプリのアイコンを保存せず、Host と同じ寸法の透過 PNG を渡す。
+    // Mail は画像が届かない場合の表示も検証するため、意図的に含めない。
+    @MainActor private static func dockIcons() -> [String: Data] {
+        let samples: [(String, String, UIColor)] = [
+            ("Finder", "folder.fill", .systemBlue), ("Safari", "globe", .systemTeal),
+            ("Notes", "note.text", .systemOrange), ("Settings", "gearshape.fill", .systemGray),
+            ("Preview", "photo", .systemIndigo),
+        ]
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let size = CGFloat(PhoneDockMessage.iconPixels)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size), format: format)
+        var icons: [String: Data] = [:]
+        for (name, symbol, color) in samples {
+            icons["test." + name] = renderer.pngData { context in
+                color.setFill()
+                UIBezierPath(roundedRect: context.format.bounds.insetBy(dx: 7, dy: 7), cornerRadius: 19).fill()
+                let config = UIImage.SymbolConfiguration(pointSize: 37, weight: .medium)
+                if let image = UIImage(systemName: symbol, withConfiguration: config)?.withTintColor(.white) {
+                    image.draw(at: CGPoint(x: (size - image.size.width) / 2, y: (size - image.size.height) / 2))
+                }
+            }
+        }
+        return icons
+    }
+
+    @MainActor init(windows: Bool = false, tracksCursor: Bool = false, numbersClicks: Bool = false) throws {
+        icons = Self.dockIcons()
         self.tracksCursor = tracksCursor
         self.numbersClicks = numbersClicks
         self.windows = windows
@@ -84,9 +115,11 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     func delayNextFocus() { queue.sync { delayFocus = true } }
     func queueOldReply(_ reply: ControlMessage) { queue.sync { delayedFocusReply = reply } }
     func ignoreCanvases(_ count: Int) { queue.sync { ignoredCanvases = count } }
-    func disconnectControl(skipNextWelcome: Bool = false) {
+    func markBusy(by name: String) { queue.sync { busyDevice = name } }
+    func disconnectControl(skipNextWelcome: Bool = false, delayNextDisplays: Bool = false) {
         queue.sync {
             skipWelcome = skipNextWelcome
+            delayDisplays = delayNextDisplays
             control?.cancel()
             video?.cancel()
             control = nil
@@ -126,8 +159,14 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
     private func receive(_ message: ControlMessage, on channel: MessageChannel) {
         messages.append(message)
         switch message {
-        case .hello(.control, _, _, _):
+        case .hello(.control, _, _, _), .takeOver:
             control = channel
+            if case .takeOver = message { busyDevice = nil }
+            if let busyDevice {
+                channel.send(.control(.hostBusyBy(deviceName: busyDevice)))
+                channel.send(.control(.hostBusy))
+                return
+            }
             if skipWelcome {
                 skipWelcome = false
                 return
@@ -137,6 +176,11 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
                                     supportsTrackpad: tracksCursor ? true : nil,
                                     supportsFocusSequence: numbersClicks ? true : nil)
             channel.send(.control(.welcome(hostName: "Test", status: status)))
+            if delayDisplays {
+                delayDisplays = false
+                frame = "mirror"
+                return
+            }
             show(nil)
         case .hello(.video, _, _, _):
             video = channel
@@ -193,7 +237,7 @@ nonisolated final class LoopbackHost: @unchecked Sendable {
             }
             show(canvas)
         case let .phoneDock(.requestIcon(id)):
-            channel.send(.control(.phoneDock(.icon(id: id, png: nil))))
+            channel.send(.control(.phoneDock(.icon(id: id, png: icons[id]))))
         case .phoneDock(.requestCatalog):
             channel.send(.control(.phoneDock(.catalog(apps, offset: 0, hasMore: false))))
         case let .phoneDock(.activate(id)):

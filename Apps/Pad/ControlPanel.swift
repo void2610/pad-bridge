@@ -6,6 +6,7 @@ struct ControlPanel: View {
     let session: HostSession?
     @Environment(\.dismiss) private var dismiss
     @State private var section: SectionID = .actions
+    @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("showPinnedActions") private var pinned = false
     @AppStorage("touchMode") private var savedMode = TouchInterpreter.Mode.scroll.rawValue
     @AppStorage("directTouchMode") private var directMode = TouchInterpreter.Mode.scroll.rawValue
@@ -21,6 +22,7 @@ struct ControlPanel: View {
     @AppStorage("autoConnect") private var autoConnect = true
     @AppStorage("startInPhoneMode") private var startInPhoneMode = false
     @AppStorage("showModeHint") private var showHint = true
+    @AppStorage("showMicrophoneControl") private var showMicrophone = true
 
     private enum SectionID: String, CaseIterable {
         case actions = "操作"
@@ -63,16 +65,16 @@ struct ControlPanel: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
                 Form {
-                    if section != .bar { touchSelector }
+                    if section == .actions || (section == .settings && session == nil) { touchSelector }
                     switch section {
                     case .actions:
                         if let session {
                             Section {
-                                Toggle(isOn: $pinned) { Label("固定バーを表示", systemImage: "pin") }
+                                Toggle(isOn: $pinned) { SettingsLabel(title: "固定バーを表示", symbol: "pin") }
                                     .accessibilityIdentifier("toggle-pinned")
                                 if session.supportsWorkspace {
                                     Toggle(isOn: Binding(get: { session.phoneMode }, set: { session.setPhoneMode($0) })) {
-                                        Label("スマホモード", systemImage: "iphone")
+                                        SettingsLabel(title: "スマホモード", symbol: "iphone")
                                     }
                                     .accessibilityIdentifier("panel-phone")
                                 }
@@ -90,6 +92,7 @@ struct ControlPanel: View {
                     }
                 }
                 .id(section)
+                .listSectionSpacing(18)
                 .contentMargins(.top, 12, for: .scrollContent)
             }
             .background(Color(uiColor: .systemGroupedBackground))
@@ -106,7 +109,9 @@ struct ControlPanel: View {
 
     private var touchSelector: some View {
         Section {
-            HStack(spacing: 8) {
+            let layout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+            layout {
                 modeButton(trackpad: false)
                 modeButton(trackpad: true)
             }
@@ -114,8 +119,8 @@ struct ControlPanel: View {
             .listRowBackground(Color.clear)
         } footer: {
             Text(mode == .trackpad
-                 ? "1 本指で移動。どこをタップしてもカーソル位置でクリックします。2 本指でスクロールできます。"
-                 : (direct == .drag ? "触れた場所をクリック。指を滑らせるとドラッグします。" : "触れた場所をクリック。指を滑らせるとスクロールします。"))
+                 ? "指でポインタを動かし、どこをタップしてもその位置でクリック。2 本指でスクロール。"
+                 : (direct == .drag ? "タップした位置でクリック。1 本指でドラッグ、2 本指でスクロール。" : "タップした位置でクリック。1 本指でスクロール、長押しでドラッグ。"))
         }
     }
 
@@ -125,17 +130,31 @@ struct ControlPanel: View {
         return Button {
             select(trackpad ? .trackpad : direct)
         } label: {
-            VStack(spacing: 8) {
-                Image(systemName: trackpad ? "cursorarrow" : "hand.tap")
-                    .font(.title2.weight(.medium)).frame(height: 26)
-                Text(name).font(.subheadline.bold()).multilineTextAlignment(.center)
+            VStack(spacing: 7) {
+                Image(systemName: trackpad ? "cursorarrow" : direct.symbol)
+                    .font(.title2.weight(.medium))
+                Text(name)
+                    .font(.subheadline.bold())
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, minHeight: 82)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 80)
             .foregroundStyle(selected ? Color.white : .primary)
-            .background(selected ? Color.accentColor : Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 16))
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 20).fill(BridgeStyle.accent)
+                } else {
+                    RoundedRectangle(cornerRadius: 20).fill(BridgeStyle.surface)
+                }
+            }
             .overlay(alignment: .topTrailing) {
-                if selected { Image(systemName: "checkmark.circle.fill").foregroundStyle(.white).padding(9) }
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline).dynamicTypeSize(...DynamicTypeSize.xLarge)
+                        .foregroundStyle(.white).padding(10)
+                }
             }
             .contentShape(Rectangle())
         }
@@ -161,15 +180,17 @@ struct ControlPanel: View {
             speed("ポインタの速さ", symbol: "cursorarrow", value: $pointerSpeed, id: "trackpad-speed")
             speed("スクロールの速さ", symbol: "arrow.up.and.down", value: $scrollSpeed, id: "scroll-speed")
             Toggle("スクロール方向を反転", isOn: $reverseScroll).accessibilityIdentifier("flip-scroll")
-            Toggle("カーソルにリングを表示", isOn: $cursorRing)
-            if UIDevice.current.userInterfaceIdiom == .phone { Toggle("クリック時に振動", isOn: $tapFeedback) }
-            Toggle("切り替え時に操作方法を表示", isOn: $showHint)
             Button("速さと方向を標準に戻す") {
                 pointerSpeed = 1
                 scrollSpeed = 1
                 reverseScroll = false
             }
             .accessibilityIdentifier("reset-speeds")
+        }
+        Section("操作のフィードバック") {
+            Toggle("カーソルにリングを表示", isOn: $cursorRing)
+            if UIDevice.current.userInterfaceIdiom == .phone { Toggle("クリック時に振動", isOn: $tapFeedback) }
+            Toggle("切り替え時に操作方法を表示", isOn: $showHint)
         }
         if session == nil || session?.supportsWorkspace == true {
             Section("キーボード") {
@@ -184,6 +205,16 @@ struct ControlPanel: View {
     }
 
     @ViewBuilder private var displaySettings: some View {
+        if session?.isWindows != true {
+            Section {
+                Toggle("マイクを表示", isOn: $showMicrophone)
+                    .accessibilityIdentifier("show-microphone")
+            } header: {
+                Text("操作バー")
+            } footer: {
+                Text("Typeless を使わないときは、マイクを隠すと Dock にアプリを多く表示できます。音声入力中は停止ボタンが表示されます。")
+            }
+        }
         Section {
             if let session, session.supportsWorkspace && session.phoneMode {
                 Toggle("作業領域を広げる", isOn: Binding(get: { session.moreSpace }, set: { session.setMoreSpace($0) }))
@@ -210,17 +241,20 @@ struct ControlPanel: View {
                     .accessibilityIdentifier("start-in-phone-mode")
             }
         } header: {
-            Text("次回の接続")
+            Text("接続時の動作")
         }
     }
 
     private func speed(_ name: String, symbol: String, value: Binding<Double>, id: String) -> some View {
-        VStack(spacing: 6) {
-            HStack {
-                Label(name, systemImage: symbol)
-                Spacer()
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3)) : AnyLayout(HStackLayout())
+        return VStack(alignment: .leading, spacing: 6) {
+            layout {
+                SettingsLabel(title: name, symbol: symbol)
+                if !typeSize.isAccessibilitySize { Spacer() }
                 Text(value.wrappedValue, format: .percent.precision(.fractionLength(0)))
-                    .foregroundStyle(.secondary).monospacedDigit()
+                    .font(.callout.bold())
+                    .foregroundStyle(BridgeStyle.tint).monospacedDigit()
             }
             Slider(value: value, in: 0.25 ... 2.5, step: 0.05)
                 .accessibilityLabel(name)
