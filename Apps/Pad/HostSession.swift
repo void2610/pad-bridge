@@ -636,7 +636,7 @@ final class HostSession {
                 microphoneNotice = nil
                 if !microphone.isRunning, let channel = control {
                     // デバイスの準備を待つ間に指を離したり接続先が変わったら開始しない。
-                    BackgroundAudio.shared.start { [weak self, weak channel] in
+                    BackgroundAudio.shared.start(needsMicrophone: true) { [weak self, weak channel] in
                         guard let self, let channel, channel === control, microphoneRequest == request,
                               isVoiceInputActive, isVoiceInputStartedHere else { return }
                         captureMicrophone(on: channel)
@@ -672,7 +672,11 @@ final class HostSession {
         microphoneRequest &+= 1
         microphone.stop()
         BackgroundAudio.shared.macAudio.setSuppressed(false)
-        if isForeground, !playsMacAudio || isWindows { BackgroundAudio.shared.stop() }
+        if isForeground, !playsMacAudio || isWindows {
+            BackgroundAudio.shared.stop()
+        } else {
+            BackgroundAudio.shared.finishRecording()
+        }
     }
 
     func close() {
@@ -716,7 +720,7 @@ final class HostSession {
         commitAppSwitch()
         resetModifiers()
         send(.releaseHeldInput)
-        if phase == .connected, !isClosed { BackgroundAudio.shared.start() }
+        if isForeground, phase == .connected, !isClosed { BackgroundAudio.shared.prepareForBackground() }
     }
 
     /// バックグラウンドに移っている間は操作用の接続だけ保ち、映像は止めてバッテリーと通信量を抑える。
@@ -724,7 +728,10 @@ final class HostSession {
         self.isForeground = isForeground
         isInteractionActive = isForeground
         updateCursorTracking()
-        if !isForeground {
+        if isForeground {
+            BackgroundAudio.shared.cancelHandoff()
+        } else {
+            if phase == .connected, !isClosed { BackgroundAudio.shared.keepConnectionAlive() }
             resetInputPoint()
             if canvasTask != nil { cancelCanvasRequest() }
         }

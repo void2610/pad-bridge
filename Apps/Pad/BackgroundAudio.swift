@@ -1,8 +1,9 @@
 @preconcurrency import AVFoundation
 import os
 import PadBridgeKit
+import UIKit
 
-/// バックグラウンド移行前に他のアプリのオーディオとミックスして無音の再生を始め、接続を保つ。
+/// バックグラウンド移行前にオーディオセッションを確保し、移行が続いた場合に再生を始める。
 /// 要求があれば、同じエンジンで Mac のオーディオも再生する。
 /// AVAudioSession の有効化や経路変更は、デバイスの応答待ちで数十秒かかることがある。
 /// UI と接続処理を止めない。再生状態とエンジンには必ず queue 上から開始・停止の順に触れる。
@@ -13,8 +14,12 @@ nonisolated final class BackgroundAudio: @unchecked Sendable {
     private static let logger = Logger(subsystem: "dev.void2610.padbridge.pad", category: "audio")
     private let queue = DispatchQueue(label: "dev.void2610.padbridge.pad.playback", qos: .userInitiated)
     private var playback: Playback?
+    private var sessionActive = false
+    private var usesMicrophone = false
     private var isRunning = false
     private var observers: [NSObjectProtocol] = []
+    @MainActor private var pendingStart: DispatchWorkItem?
+    @MainActor private var handoff = UIBackgroundTaskIdentifier.invalid
 
     private init() {}
 
@@ -37,19 +42,77 @@ nonisolated final class BackgroundAudio: @unchecked Sendable {
         }
     }
 
-    func start(ready: (@MainActor @Sendable () -> Void)? = nil) {
+    /// inactive は通知センターの開閉でも発生する。この時点では出力デバイスを起動しない。
+    func prepareForBackground() {
         queue.async { [self] in
-            if !isRunning {
-                if playback == nil {
-                    let graph = Playback(macAudio: macAudio)
-                    playback = graph
-                    observeSystemEvents(engine: graph.engine)
-                }
-                isRunning = true
+            if !sessionActive { applyCategory() }
+        }
+    }
+
+    /// 短いアプリ切り替えのたびに RemoteIO を起動・停止すると、起動が戻らず OS に
+    /// 強制終了されることがある。接続を引き継ぐ間だけ実行時間を確保し、復帰・切断なら取り消す。
+    @MainActor func keepConnectionAlive() {
+        guard pendingStart == nil else { return }
+        let id = UIApplication.shared.beginBackgroundTask(withName: "PadBridge connection handoff") { [weak self] in
+            self?.cancelHandoff()
+        }
+        guard id != .invalid else {
+            start()
+            return
+        }
+        handoff = id
+        let work = DispatchWorkItem { @Sendable [self] in
+            startPlayback()
+            DispatchQueue.main.async { [self] in
+                if handoff == id { cancelHandoff() }
+            }
+        }
+        pendingStart = work
+        queue.asyncAfter(deadline: .now() + 4, execute: work)
+    }
+
+    @MainActor func cancelHandoff() {
+        pendingStart?.cancel()
+        pendingStart = nil
+        if handoff != .invalid {
+            UIApplication.shared.endBackgroundTask(handoff)
+            handoff = .invalid
+        }
+    }
+
+    func start(needsMicrophone: Bool = false, ready: (@MainActor @Sendable () -> Void)? = nil) {
+        queue.async { [self] in
+            // 録音許可を得た音声入力だけが入出力経路を必要とする。再生中のカテゴリ変更で
+            // エンジンが停止することがあるので、録音を始める前に再起動も済ませる。
+            if needsMicrophone, !usesMicrophone {
+                usesMicrophone = true
+                sessionActive = false
+            }
+            startPlayback()
+            if let ready { DispatchQueue.main.async(execute: ready) }
+        }
+    }
+
+    private func startPlayback() {
+        if !sessionActive { applyCategory() }
+        if playback == nil {
+            let graph = Playback(macAudio: macAudio)
+            playback = graph
+            observeSystemEvents(engine: graph.engine)
+        }
+        isRunning = true
+        restartEngine()
+    }
+
+    /// マイクだけを止め、Mac のサウンド再生やバックグラウンドの接続は保つ。
+    func finishRecording() {
+        queue.async { [self] in
+            guard usesMicrophone else { return }
+            usesMicrophone = false
+            if isRunning {
                 applyCategory()
                 restartEngine()
             }
-            if let ready { DispatchQueue.main.async(execute: ready) }
         }
     }
 
@@ -63,29 +126,39 @@ nonisolated final class BackgroundAudio: @unchecked Sendable {
         }
     }
 
-    func stop() {
+    @MainActor func stop() {
+        cancelHandoff()
         queue.async { [self] in
-            guard isRunning else { return }
+            guard isRunning || sessionActive else { return }
+            if isRunning {
+                playback?.player.stop()
+                playback?.engine.stop()
+            }
             isRunning = false
-            playback?.player.stop()
-            playback?.engine.stop()
+            sessionActive = false
+            usesMicrophone = false
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 
     private func applyCategory() {
-        guard isRunning else { return }
         do {
             try setCategory()
             try AVAudioSession.sharedInstance().setActive(true)
+            sessionActive = true
         } catch {
+            sessionActive = false
             Self.logger.error("オーディオセッションを設定できない: \(error, privacy: .public)")
         }
     }
 
     private func setCategory() throws {
-        // Typeless の音声入力でマイクも使うので、録音可能なカテゴリにしておく (切り替えると再生中の無音が止まるため、最初からこれにする)
-        try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+        let session = AVAudioSession.sharedInstance()
+        if usesMicrophone {
+            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+        } else {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
     }
 
     private func restartEngine() {
@@ -112,15 +185,17 @@ nonisolated final class BackgroundAudio: @unchecked Sendable {
                   AVAudioSession.InterruptionType(rawValue: raw) == .ended
             else { return }
             self?.queue.async { [weak self] in
-                self?.applyCategory()
-                self?.restartEngine()
+                guard let self, isRunning else { return }
+                applyCategory()
+                restartEngine()
             }
         })
         // オーディオ系が再構築されると、オーディオセッションの設定も消えてエンジンが停止する
         observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
             self?.queue.async { [weak self] in
-                self?.applyCategory()
-                self?.restartEngine()
+                guard let self, isRunning else { return }
+                applyCategory()
+                restartEngine()
             }
         })
         // 出力先の変更や設定の切り替えでエンジンが停止するので、その都度再起動する
