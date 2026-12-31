@@ -32,6 +32,8 @@ final class HostController {
     static let launchAgentLabel = "dev.void2610.padbridge.host"
     /// LaunchAgent から起動されたか。そうなら、ログイン時の起動も再起動も launchd に任せる。
     let isRunByLaunchAgent = ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == HostController.launchAgentLabel
+    /// 別の Host を見て操作するウィンドウ。開くまで探索も接続もしない。
+    let viewer = ViewerWindowController()
     private var server: HostServer?
     private var permissionTimer: Timer?
 

@@ -1,23 +1,24 @@
 import AVFoundation
 import CoreMedia
-import PadBridgeKit
 
 /// 受信した H.264 を表示レイヤに流す。状態の変更は映像用キュー上に限る。
-nonisolated final class VideoRenderer: @unchecked Sendable {
-    enum Update: Sendable {
+public nonisolated final class VideoRenderer: @unchecked Sendable {
+    public enum Update: Sendable {
         case needsKeyFrame
         case showing(CGSize, VideoRegion, isKeyFrame: Bool)
     }
 
-    let displayLayer = AVSampleBufferDisplayLayer()
+    public let displayLayer = AVSampleBufferDisplayLayer()
     private var stream: ObjectIdentifier?
     private var formatDescription: CMVideoFormatDescription?
     private var waitingForKeyFrame = true
     private var size = CGSize.zero
     private var region: VideoRegion?
 
+    public init() {}
+
     /// 前の接続から遅れて届く映像を混ぜない。新しいキーフレームから描き直す。
-    func reset(stream: ObjectIdentifier?) {
+    public func reset(stream: ObjectIdentifier?) {
         self.stream = stream
         displayLayer.sampleBufferRenderer.flush()
         formatDescription = nil
@@ -26,7 +27,7 @@ nonisolated final class VideoRenderer: @unchecked Sendable {
         region = nil
     }
 
-    func handle(_ message: WireMessage, stream: ObjectIdentifier) -> Update? {
+    public func handle(_ message: WireMessage, stream: ObjectIdentifier) -> Update? {
         guard self.stream == stream else { return nil }
         switch message {
         case let .videoFormat(format):

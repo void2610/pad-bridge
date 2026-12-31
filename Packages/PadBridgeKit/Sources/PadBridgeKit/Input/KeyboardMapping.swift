@@ -4,6 +4,22 @@ public enum KeyboardMapping {
         table[usage]
     }
 
+    /// macOS の仮想キーコード (kVK_*) を USB HID usage に戻す。Mac のキーボードで押したキーを、
+    /// 別の Host へ送るときに使う。同じキーコードに複数の usage が対応する場合は、
+    /// Mac のキーボードにあるキーの側を選ぶ (0x2A は US 配列の \ キーで、非 US の # キー 0x32 ではない)。
+    public static func hidUsage(forMacVirtualKeyCode keyCode: UInt16) -> Int? {
+        reverseTable[keyCode]
+    }
+
+    private static let reverseTable: [UInt16: Int] = {
+        var result: [UInt16: Int] = [:]
+        // usage の小さい順に入れ、先に入ったものを残す。重複は 0x2A (0x31 と 0x32) だけで、小さい 0x31 が正しい側
+        for (usage, keyCode) in table.sorted(by: { $0.key < $1.key }) where result[keyCode] == nil {
+            result[keyCode] = usage
+        }
+        return result
+    }()
+
     public static func isModifier(macVirtualKeyCode keyCode: UInt16) -> Bool {
         (0x36 ... 0x3E).contains(keyCode)
     }
