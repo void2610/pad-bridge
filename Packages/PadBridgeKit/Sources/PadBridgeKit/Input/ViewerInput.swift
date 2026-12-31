@@ -171,6 +171,11 @@ public struct HeldInputTracker: Sendable {
         return heldButtons.remove(button) != nil
     }
 
+    /// 記録からキー 1 つを外す。接続先の OS が変わって修飾キーを離したときに使う。
+    public mutating func removeKey(usage: Int) {
+        heldUsages.remove(usage)
+    }
+
     /// 押したままのものを忘れる。相手側の解放は `releaseHeldInput` が行う。
     public mutating func removeAll() {
         heldUsages = []
