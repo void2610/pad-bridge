@@ -155,7 +155,6 @@ struct ViewerSessionTests {
         session.start()
         try await waitUntil { session.phase == .connected && session.isLocked }
         #expect(session.statusText.contains("ロック"))
-        try await waitUntil { fake.received.contains(.releaseHeldInput) }
         session.sendKey(usage: 0x04, isDown: true, modifiers: [])
         session.sendMouseButton(.left, isDown: true, at: NormalizedPoint(x: 0.5, y: 0.5))
         try await Task.sleep(for: .milliseconds(200))

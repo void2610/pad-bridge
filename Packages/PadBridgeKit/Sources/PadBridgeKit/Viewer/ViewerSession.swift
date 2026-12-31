@@ -209,9 +209,10 @@ public final class ViewerSession {
     /// あとから手元で離されたキーの解放が届いても、`HeldInputTracker` が重複として捨てる。
     public func releaseHeldInput() {
         pendingMouseMove = nil
+        let wasHeld = !heldInput.isEmpty
         heldInput.removeAll()
         commandControlRemapper.reset()
-        guard phase == .connected else { return }
+        guard wasHeld, phase == .connected else { return }
         send(.releaseHeldInput)
     }
 

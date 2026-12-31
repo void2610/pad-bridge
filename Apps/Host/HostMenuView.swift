@@ -17,6 +17,16 @@ struct HostMenuView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
+            HStack {
+                Button("別の Host を操作…") { controller.viewer.showPicker() }
+                if let session = controller.viewer.session {
+                    Text(session.statusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
             if let display = controller.shownDisplayOnPad {
                 Label("iPad に表示中のディスプレイ: \(display)", systemImage: "display")
                     .font(.caption)
