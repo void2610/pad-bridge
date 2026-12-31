@@ -251,8 +251,11 @@ public struct ViewerPressedKeys: Equatable, Sendable {
 
 /// メニューのショートカットとして届いたキーの扱い。
 public enum ViewerKeyEquivalentAction: Equatable, Sendable {
-    /// 相手へ送る。
+    /// 相手へ送る。解放は keyUp で届く (イベントタップがあるとき)。
     case forward
+    /// 押下の直後に解放も送る。タップがないと ⌘ を押している間の keyUp が届かず、
+    /// 同じショートカットの2回目が重複として捨てられるため。
+    case forwardAndRelease
     /// 見る側のウィンドウを閉じるだけにする (Host 自体は終了させない)。
     case closeViewer
     /// 手元で通常どおり処理する。
@@ -262,17 +265,27 @@ public enum ViewerKeyEquivalentAction: Equatable, Sendable {
         keyCode: UInt16,
         rawFlags: UInt64,
         captureEnabled: Bool,
-        canSendInput: Bool
+        canSendInput: Bool,
+        tapActive: Bool
     ) -> ViewerKeyEquivalentAction {
         let flags = ViewerModifierTracker.keyModifiers(fromRawFlags: rawFlags)
         let isCommandOnly = flags == .command
         if captureEnabled, canSendInput {
-            return .forward
+            return tapActive ? .forward : .forwardAndRelease
         }
         // ⌘Q で常駐の Host を終了させない。見る側が前面のときはウィンドウを閉じるだけ
         if keyCode == 0x0C, isCommandOnly {
             return .closeViewer
         }
         return .passThrough
+    }
+}
+
+/// 接続先を選ぶウィンドウでの ⌘Q の扱い。
+/// 常駐の Host 自体を終了させず、選ぶウィンドウを閉じるだけにする
+/// (メニューの「終了」は今までどおり終了する)。
+public enum ViewerPickerKeyEquivalent {
+    public static func shouldClosePicker(keyCode: UInt16, rawFlags: UInt64) -> Bool {
+        keyCode == 0x0C && ViewerModifierTracker.keyModifiers(fromRawFlags: rawFlags) == .command
     }
 }

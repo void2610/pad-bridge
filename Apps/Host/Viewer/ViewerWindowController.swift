@@ -22,6 +22,9 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
 
     weak var screenView: ViewerScreenView?
 
+    /// システムキーを送るイベントタップが設置されているか。
+    var isTapActive: Bool { eventTap.isActive }
+
     private let store = ViewerSavedHostStore()
     private var browser: HostBrowser?
     private var pickerWindow: NSWindow?
@@ -111,7 +114,7 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makePickerWindow() -> NSWindow {
-        let window = NSWindow(
+        let window = ViewerPickerWindow(
             contentRect: NSRect(x: 0, y: 0, width: 540, height: 580),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
@@ -425,5 +428,20 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
 
     @objc private func screenLocked() {
         releaseAndReset()
+    }
+}
+
+/// 接続先を選ぶウィンドウ。⌘Q では常駐の Host 自体を終了させず、このウィンドウを閉じるだけにする。
+/// メニューの「終了」は今までどおり終了する。
+final class ViewerPickerWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if ViewerPickerKeyEquivalent.shouldClosePicker(
+            keyCode: event.keyCode,
+            rawFlags: UInt64(event.modifierFlags.rawValue)
+        ) {
+            close()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }

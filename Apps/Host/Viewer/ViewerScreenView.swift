@@ -198,10 +198,19 @@ final class ViewerScreenView: NSView {
             keyCode: event.keyCode,
             rawFlags: UInt64(event.modifierFlags.rawValue),
             captureEnabled: controller.captureEnabled,
-            canSendInput: session?.canSendInput == true
+            canSendInput: session?.canSendInput == true,
+            tapActive: controller.isTapActive
         ) {
         case .forward:
             controller.handleKeyDown(keyCode: event.keyCode, rawFlags: UInt64(event.modifierFlags.rawValue), isRepeat: event.isARepeat)
+            return true
+        case .forwardAndRelease:
+            // タップがないと ⌘ を押している間の keyUp が届かない。押下の直後に解放も送り、
+            // ⌘ を押したまま同じショートカットを続けても2回目が重複として捨てられないようにする
+            controller.handleKeyDown(keyCode: event.keyCode, rawFlags: UInt64(event.modifierFlags.rawValue), isRepeat: event.isARepeat)
+            if !event.isARepeat {
+                controller.handleKeyUp(keyCode: event.keyCode, rawFlags: UInt64(event.modifierFlags.rawValue))
+            }
             return true
         case .closeViewer:
             window?.close()

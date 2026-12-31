@@ -232,13 +232,24 @@ struct ViewerInputTests {
     @Test func keyEquivalentDecisions() {
         let command: UInt64 = 0x100000 // NSEvent.ModifierFlags.command
         // 送信が有効なら ⌘W も ⌘Q も相手へ送る
-        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0D, rawFlags: command, captureEnabled: true, canSendInput: true) == .forward)
-        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0C, rawFlags: command, captureEnabled: true, canSendInput: true) == .forward)
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0D, rawFlags: command, captureEnabled: true, canSendInput: true, tapActive: true) == .forward)
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0C, rawFlags: command, captureEnabled: true, canSendInput: true, tapActive: true) == .forward)
         // 送信を止めている・送れないときの ⌘Q はウィンドウを閉じるだけ (Host を終了させない)
-        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0C, rawFlags: command, captureEnabled: false, canSendInput: true) == .closeViewer)
-        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0C, rawFlags: command, captureEnabled: true, canSendInput: false) == .closeViewer)
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0C, rawFlags: command, captureEnabled: false, canSendInput: true, tapActive: false) == .closeViewer)
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0C, rawFlags: command, captureEnabled: true, canSendInput: false, tapActive: true) == .closeViewer)
+        // タップがないときは押下の直後に解放も送る (⌘Z ⌘Z の2回目を捨てない)
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x06, rawFlags: command, captureEnabled: true, canSendInput: true, tapActive: false) == .forwardAndRelease)
         // それ以外は手元で処理する
-        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0D, rawFlags: command, captureEnabled: false, canSendInput: false) == .passThrough)
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0D, rawFlags: command, captureEnabled: false, canSendInput: false, tapActive: false) == .passThrough)
+    }
+
+    @Test func pickerCommandQClosesPickerOnly() {
+        let command: UInt64 = 0x100000
+        let commandShift: UInt64 = 0x120000
+        #expect(ViewerPickerKeyEquivalent.shouldClosePicker(keyCode: 0x0C, rawFlags: command))
+        #expect(!ViewerPickerKeyEquivalent.shouldClosePicker(keyCode: 0x0C, rawFlags: commandShift))
+        #expect(!ViewerPickerKeyEquivalent.shouldClosePicker(keyCode: 0x0D, rawFlags: command))
+        #expect(!ViewerPickerKeyEquivalent.shouldClosePicker(keyCode: 0x0C, rawFlags: 0))
     }
 
     @Test func selfPeerAddressRefusal() {
