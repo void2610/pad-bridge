@@ -181,4 +181,79 @@ struct ViewerInputTests {
         #expect(hosts[1].displayName == "192.168.1.20")
         #expect(hosts[0].discoveredHost.nickname == "仕事用")
     }
+
+    @Test func captureGateRequiresSendableInput() {
+        let all = ViewerCaptureGate.shouldInstallTap(
+            isKeyWindow: true, captureEnabled: true, isConnected: true,
+            isLocked: false, canControlInput: true, isVideoShown: true, tapAvailable: true
+        )
+        #expect(all)
+        // ロック中・操作の許可がない・映像がまだ出ていないときはタップを残さない
+        #expect(!ViewerCaptureGate.shouldInstallTap(
+            isKeyWindow: true, captureEnabled: true, isConnected: true,
+            isLocked: true, canControlInput: true, isVideoShown: true, tapAvailable: true
+        ))
+        #expect(!ViewerCaptureGate.shouldInstallTap(
+            isKeyWindow: true, captureEnabled: true, isConnected: true,
+            isLocked: false, canControlInput: false, isVideoShown: true, tapAvailable: true
+        ))
+        #expect(!ViewerCaptureGate.shouldInstallTap(
+            isKeyWindow: true, captureEnabled: true, isConnected: true,
+            isLocked: false, canControlInput: true, isVideoShown: false, tapAvailable: true
+        ))
+        #expect(!ViewerCaptureGate.shouldInstallTap(
+            isKeyWindow: false, captureEnabled: true, isConnected: true,
+            isLocked: false, canControlInput: true, isVideoShown: true, tapAvailable: true
+        ))
+        #expect(!ViewerCaptureGate.shouldInstallTap(
+            isKeyWindow: true, captureEnabled: false, isConnected: true,
+            isLocked: false, canControlInput: true, isVideoShown: true, tapAvailable: true
+        ))
+    }
+
+    @Test func tapEventGateChecksArrivalTime() {
+        #expect(ViewerCaptureGate.shouldHandleTapEvent(isKeyWindow: true, captureEnabled: true, isConnected: true))
+        // キーウィンドウでなくなった後に届いた押下は処理しない
+        #expect(!ViewerCaptureGate.shouldHandleTapEvent(isKeyWindow: false, captureEnabled: true, isConnected: true))
+        #expect(!ViewerCaptureGate.shouldHandleTapEvent(isKeyWindow: true, captureEnabled: false, isConnected: true))
+        #expect(!ViewerCaptureGate.shouldHandleTapEvent(isKeyWindow: true, captureEnabled: true, isConnected: false))
+    }
+
+    @Test func pressedKeysReleaseOnCommandRelease() {
+        var pressed = ViewerPressedKeys()
+        pressed.keyDown(0x08) // C
+        pressed.keyDown(0x09) // V
+        pressed.keyUp(0x09)
+        // ⌘ を離したときに残っている C だけを離す
+        #expect(pressed.commandReleased() == [0x08])
+        #expect(pressed.commandReleased().isEmpty)
+    }
+
+    @Test func keyEquivalentDecisions() {
+        let command: UInt64 = 0x100000 // NSEvent.ModifierFlags.command
+        // 送信が有効なら ⌘W も ⌘Q も相手へ送る
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0D, rawFlags: command, captureEnabled: true, canSendInput: true) == .forward)
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0C, rawFlags: command, captureEnabled: true, canSendInput: true) == .forward)
+        // 送信を止めている・送れないときの ⌘Q はウィンドウを閉じるだけ (Host を終了させない)
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0C, rawFlags: command, captureEnabled: false, canSendInput: true) == .closeViewer)
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0C, rawFlags: command, captureEnabled: true, canSendInput: false) == .closeViewer)
+        // それ以外は手元で処理する
+        #expect(ViewerKeyEquivalentAction.decide(keyCode: 0x0D, rawFlags: command, captureEnabled: false, canSendInput: false) == .passThrough)
+    }
+
+    @Test func selfPeerAddressRefusal() {
+        let identity = ViewerSelfIdentity(
+            bonjourName: "書斎の Mac",
+            names: ["書斎の Mac"],
+            addresses: ["192.168.1.20", "fd00::20"],
+            port: 39610
+        )
+        #expect(identity.refusalReason(forPeerAddress: "192.168.1.20", peerPort: 39610) != nil)
+        #expect(identity.refusalReason(forPeerAddress: "::ffff:192.168.1.20", peerPort: 39610) != nil)
+        #expect(identity.refusalReason(forPeerAddress: "fd00::20%en0", peerPort: 39610) != nil)
+        #expect(identity.refusalReason(forPeerAddress: "127.0.0.1", peerPort: 39610) != nil)
+        // 違うポートは別の Host の可能性があるので断らない
+        #expect(identity.refusalReason(forPeerAddress: "192.168.1.20", peerPort: 39699) == nil)
+        #expect(identity.refusalReason(forPeerAddress: "192.168.1.21", peerPort: 39610) == nil)
+    }
 }

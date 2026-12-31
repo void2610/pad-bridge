@@ -190,6 +190,27 @@ final class ViewerScreenView: NSView {
         controller?.handleFlagsChanged(keyCode: event.keyCode, rawFlags: UInt64(event.modifierFlags.rawValue))
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard let controller else { return super.performKeyEquivalent(with: event) }
+        // 送信が有効なら ⌘W なども相手へ送る。⌘Q で常駐の Host を終了させず、
+        // 送れないときは見る側のウィンドウを閉じるだけにする
+        switch ViewerKeyEquivalentAction.decide(
+            keyCode: event.keyCode,
+            rawFlags: UInt64(event.modifierFlags.rawValue),
+            captureEnabled: controller.captureEnabled,
+            canSendInput: session?.canSendInput == true
+        ) {
+        case .forward:
+            controller.handleKeyDown(keyCode: event.keyCode, rawFlags: UInt64(event.modifierFlags.rawValue), isRepeat: event.isARepeat)
+            return true
+        case .closeViewer:
+            window?.close()
+            return true
+        case .passThrough:
+            return super.performKeyEquivalent(with: event)
+        }
+    }
+
 }
 
 struct ViewerScreenViewRepresentable: NSViewRepresentable {

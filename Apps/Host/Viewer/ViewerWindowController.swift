@@ -29,13 +29,20 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
     private var isPickerOpen = false
     private var isViewerOpen = false
     private var modifierTracker = ViewerModifierTracker()
+    private var pressedKeys = ViewerPressedKeys()
     private let eventTap = ViewerEventTap()
 
     override init() {
         super.init()
         eventTap.onEvent = { [weak self] type, keyCode, flags, isRepeat in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                // 届いた時点で条件を満たすときだけ処理する。キーウィンドウでなくなった後に
+                // 押下が届いて、相手に押しっぱなしが残るのを防ぐ
+                guard let self, ViewerCaptureGate.shouldHandleTapEvent(
+                    isKeyWindow: self.viewerWindow?.isKeyWindow == true,
+                    captureEnabled: self.captureEnabled,
+                    isConnected: self.session?.phase == .connected
+                ) else { return }
                 switch type {
                 case .keyDown: self.handleKeyDown(keyCode: keyCode, rawFlags: flags, isRepeat: isRepeat)
                 case .keyUp: self.handleKeyUp(keyCode: keyCode, rawFlags: flags)
@@ -192,6 +199,7 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
         let session = ViewerSession(
             host: host,
             deviceName: Host.current().localizedName ?? "Mac",
+            selfIdentity: selfIdentity,
             maxVideoSize: { [weak self] in
                 // 要求する最大サイズは表示中の画面の画素数。ウィンドウの大きさでは張り直さない
                 let screen = self?.viewerWindow?.screen ?? NSScreen.main
@@ -269,6 +277,7 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
             // 止めた時点で押したままのものを相手側で離す
             session?.releaseHeldInput()
             modifierTracker.reset()
+            pressedKeys.reset()
         }
         updateTap()
     }
@@ -281,10 +290,12 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
         // リピートは送らない。相手がリピートする
         guard captureEnabled, !isRepeat, let session,
               let usage = KeyboardMapping.hidUsage(forMacVirtualKeyCode: keyCode) else { return }
+        pressedKeys.keyDown(keyCode)
         session.sendKey(usage: usage, isDown: true, modifiers: ViewerModifierTracker.keyModifiers(fromRawFlags: rawFlags))
     }
 
     func handleKeyUp(keyCode: UInt16, rawFlags: UInt64) {
+        pressedKeys.keyUp(keyCode)
         guard captureEnabled, let session,
               let usage = KeyboardMapping.hidUsage(forMacVirtualKeyCode: keyCode) else { return }
         session.sendKey(usage: usage, isDown: false, modifiers: ViewerModifierTracker.keyModifiers(fromRawFlags: rawFlags))
@@ -293,6 +304,16 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
     func handleFlagsChanged(keyCode: UInt16, rawFlags: UInt64) {
         guard captureEnabled, let session else { return }
         session.sendKeyMessages(modifierTracker.flagsChanged(keyCode: keyCode, rawFlags: rawFlags))
+        // タップがないとき AppKit は ⌘ を押している間の keyUp を渡さない。
+        // ⌘ を離したときに残っている普通のキーを離し、相手でリピートし続けるのを防ぐ
+        if !eventTap.isActive,
+           !ViewerModifierTracker.keyModifiers(fromRawFlags: rawFlags).contains(.command) {
+            for pressedKeyCode in pressedKeys.commandReleased() {
+                if let usage = KeyboardMapping.hidUsage(forMacVirtualKeyCode: pressedKeyCode) {
+                    session.sendKey(usage: usage, isDown: false, modifiers: ViewerModifierTracker.keyModifiers(fromRawFlags: rawFlags))
+                }
+            }
+        }
     }
 
     private func synchronizeModifiers() {
@@ -300,13 +321,19 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
         session.sendKeyMessages(modifierTracker.synchronize(rawFlags: UInt64(NSEvent.modifierFlags.rawValue)))
     }
 
-    /// イベントタップは、ウィンドウがキーで、キーの送信が有効で、接続中の間だけ設置する。
+    /// イベントタップは、実際に入力を送れるときだけ設置する。
+    /// ロック中・操作の許可がない・映像がまだ出ていないときに残ると、手元の入力が死んでしまう。
     func updateTap() {
         tapAvailable = AXIsProcessTrusted()
-        let shouldTap = captureEnabled
-            && session?.phase == .connected
-            && viewerWindow?.isKeyWindow == true
-            && tapAvailable
+        let shouldTap = ViewerCaptureGate.shouldInstallTap(
+            isKeyWindow: self.viewerWindow?.isKeyWindow == true,
+            captureEnabled: captureEnabled,
+            isConnected: session?.phase == .connected,
+            isLocked: session?.isLocked == true,
+            canControlInput: session?.hostStatus?.canControlInput == true,
+            isVideoShown: session?.isVideoShown == true,
+            tapAvailable: tapAvailable
+        )
         if shouldTap {
             if !eventTap.start() {
                 tapAvailable = false
@@ -327,6 +354,7 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
     private func releaseAndReset() {
         session?.releaseHeldInput()
         modifierTracker.reset()
+        pressedKeys.reset()
         eventTap.stop()
         screenView?.showCursor()
     }

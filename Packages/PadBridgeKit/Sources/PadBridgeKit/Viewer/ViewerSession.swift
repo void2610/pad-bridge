@@ -41,11 +41,15 @@ public final class ViewerSession {
         case .connecting:
             return "「\(host.displayName)」に接続中…"
         case .reconnecting:
-            return "接続が切れました。再接続しています…"
+            return state.hasConnectedOnce
+                ? "接続が切れました。再接続しています…"
+                : "接続できません。もう一度試しています…"
         case let .busy(deviceName):
             return deviceName.map { "「\($0)」が使用中です" } ?? "別の端末が使用中です"
         case .idleStopped:
             return "使われていないため、接続を手放しました"
+        case .refusedSelf:
+            return "この Mac 自身の Host です"
         case .closed:
             return "切断しました"
         case .connected:
@@ -58,6 +62,12 @@ public final class ViewerSession {
 
     /// 状態の補足。理由が特定できないものは、可能性として示す。
     public var statusNote: String? {
+        if phase == .refusedSelf {
+            return "別の Host を選んでください。"
+        }
+        if phase == .reconnecting, !state.hasConnectedOnce, state.consecutiveFailures >= 4 {
+            return "相手の PadBridge Host が起動しているか、Tailscale が両方でつながっているか確かめてください。"
+        }
         if closedBeforeWelcome, phase == .reconnecting {
             return "相手に接続を断られました。Windows のサービス版では、許可された端末だけが接続できます。"
         }
@@ -72,6 +82,7 @@ public final class ViewerSession {
 
     private static let logger = Logger(subsystem: "dev.void2610.padbridge.kit", category: "viewer")
     private let deviceName: String
+    private let selfIdentity: ViewerSelfIdentity?
     private let maxVideoSize: @MainActor () -> (width: Int, height: Int)
     private let videoQueue = DispatchQueue(label: "dev.void2610.padbridge.viewer.video")
     private var state = ViewerConnectionState()
@@ -90,9 +101,15 @@ public final class ViewerSession {
 
     /// `deviceName` は相手に伝えるこの Mac の名前。`maxVideoSize` は映像を要求する最大サイズで、
     /// 接続のたびに読む (ウィンドウの大きさを変えるたびに張り直さない)。
-    public init(host: DiscoveredHost, deviceName: String, maxVideoSize: @escaping @MainActor () -> (width: Int, height: Int)) {
+    public init(
+        host: DiscoveredHost,
+        deviceName: String,
+        selfIdentity: ViewerSelfIdentity? = nil,
+        maxVideoSize: @escaping @MainActor () -> (width: Int, height: Int)
+    ) {
         self.host = host
         self.deviceName = deviceName
+        self.selfIdentity = selfIdentity
         self.maxVideoSize = maxVideoSize
     }
 
@@ -216,8 +233,9 @@ public final class ViewerSession {
         send(.releaseHeldInput)
     }
 
-    private var canSendInput: Bool {
-        phase == .connected && !isLocked
+    /// いま入力を送れるか。接続済みで、ロックされておらず、相手に操作の許可がある。
+    public var canSendInput: Bool {
+        phase == .connected && !isLocked && hostStatus?.canControlInput == true
     }
 
     private func flushMouseMove() {
@@ -280,6 +298,16 @@ public final class ViewerSession {
                     guard let self, let channel, channel === self.control else { return }
                     switch connectionState {
                     case .ready:
+                        // MagicDNS の別名などで名前の照合をすり抜けても、実際の相手アドレスで
+                        // 自分自身と分かったら hello を送らずに断る (合わせ鏡と注入の回り続けを防ぐ)
+                        if let selfIdentity = self.selfIdentity,
+                           case let .hostPort(peerHost, peerPort) = channel.connection.currentPath?.remoteEndpoint,
+                           selfIdentity.refusalReason(forPeerAddress: "\(peerHost)", peerPort: peerPort.rawValue) != nil {
+                            self.state.refuseSelf()
+                            self.syncPhase()
+                            self.dropConnection()
+                            return
+                        }
                         self.state.connectionReady()
                         self.send(takingOver
                             ? .takeOver(deviceName: self.deviceName)
@@ -350,9 +378,7 @@ public final class ViewerSession {
             syncPhase()
             hostName = name
             isLocked = false
-            if let commit = BuildCommit.current() {
-                send(.buildCommit(commit))
-            }
+            // buildCommit は送らない。相手のメニューに iPad アプリとの不一致と誤って出るため
             updateHostStatus(status)
             startVideoIfNeeded()
         case let .hostStatus(status):

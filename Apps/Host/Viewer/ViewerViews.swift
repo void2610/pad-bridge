@@ -168,6 +168,15 @@ struct ViewerRootView: View {
                 .onChange(of: session.phase) { _, _ in
                     controller.updateTap()
                 }
+                .onChange(of: session.isLocked) { _, _ in
+                    controller.updateTap()
+                }
+                .onChange(of: session.hostStatus) { _, _ in
+                    controller.updateTap()
+                }
+                .onChange(of: session.isVideoShown) { _, _ in
+                    controller.updateTap()
+                }
         } else {
             Text("接続先が選ばれていません")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -240,9 +249,11 @@ struct ViewerRootView: View {
                 Text("切り替えると、いま使っている端末の接続が切れます。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                // Return の既定動作にはしない。入力中に切り替わると、打っていた Return で奪い返してしまう。
+                // 自動でも再試行しない (使っている端末の回線が一瞬切れた隙に奪わないため)
                 HStack {
+                    Button("もう一度試す") { session.reconnect() }
                     Button("この Mac に切り替える") { session.confirmTakeOver() }
-                        .keyboardShortcut(.defaultAction)
                     Button("やめる") { controller.disconnect() }
                 }
             }
@@ -253,7 +264,6 @@ struct ViewerRootView: View {
                 Image(systemName: "moon.zzz.fill").font(.largeTitle)
                 Text(session.statusText).font(.headline)
                 Button("再接続") { session.reconnect() }
-                    .keyboardShortcut(.defaultAction)
             }
             .padding(24)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))

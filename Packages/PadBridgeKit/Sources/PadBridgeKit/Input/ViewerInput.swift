@@ -193,3 +193,86 @@ public enum ViewerEscapeCombo {
         return keyCode == Self.keyCode && modifiers.contains(.control) && modifiers.contains(.option) && !modifiers.contains(.command)
     }
 }
+
+/// イベントタップを設置してよいか、届いたタップのイベントを処理してよいかの判断。
+/// 実際に入力を送れるときだけタップを設置する。送れない間にタップが残ると、
+/// キーが相手にも手元にも届かず、手元の入力が死んでしまう。
+public enum ViewerCaptureGate {
+    public static func shouldInstallTap(
+        isKeyWindow: Bool,
+        captureEnabled: Bool,
+        isConnected: Bool,
+        isLocked: Bool,
+        canControlInput: Bool,
+        isVideoShown: Bool,
+        tapAvailable: Bool
+    ) -> Bool {
+        isKeyWindow && captureEnabled && isConnected && !isLocked && canControlInput && isVideoShown && tapAvailable
+    }
+
+    /// タップのイベントはメインへ非同期で渡る。届いた時点で条件を満たすときだけ処理する
+    /// (キーウィンドウでなくなった後に押下が届いて、相手に押しっぱなしが残るのを防ぐ)。
+    public static func shouldHandleTapEvent(
+        isKeyWindow: Bool,
+        captureEnabled: Bool,
+        isConnected: Bool
+    ) -> Bool {
+        isKeyWindow && captureEnabled && isConnected
+    }
+}
+
+/// タップがないときに keyUp を取りこぼさないための記録。
+/// AppKit は ⌘ を押している間の keyUp をビューへ渡さないので、⌘ を離したときに
+/// 残っている普通のキーをこちらで離す。
+public struct ViewerPressedKeys: Equatable, Sendable {
+    private var keyCodes: Set<UInt16> = []
+
+    public init() {}
+
+    public mutating func keyDown(_ keyCode: UInt16) {
+        keyCodes.insert(keyCode)
+    }
+
+    public mutating func keyUp(_ keyCode: UInt16) {
+        keyCodes.remove(keyCode)
+    }
+
+    /// ⌘ が離された。残っているキーの仮想キーコードを返し、記録を空にする。
+    public mutating func commandReleased() -> [UInt16] {
+        let remaining = keyCodes.sorted()
+        keyCodes.removeAll()
+        return remaining
+    }
+
+    public mutating func reset() {
+        keyCodes.removeAll()
+    }
+}
+
+/// メニューのショートカットとして届いたキーの扱い。
+public enum ViewerKeyEquivalentAction: Equatable, Sendable {
+    /// 相手へ送る。
+    case forward
+    /// 見る側のウィンドウを閉じるだけにする (Host 自体は終了させない)。
+    case closeViewer
+    /// 手元で通常どおり処理する。
+    case passThrough
+
+    public static func decide(
+        keyCode: UInt16,
+        rawFlags: UInt64,
+        captureEnabled: Bool,
+        canSendInput: Bool
+    ) -> ViewerKeyEquivalentAction {
+        let flags = ViewerModifierTracker.keyModifiers(fromRawFlags: rawFlags)
+        let isCommandOnly = flags == .command
+        if captureEnabled, canSendInput {
+            return .forward
+        }
+        // ⌘Q で常駐の Host を終了させない。見る側が前面のときはウィンドウを閉じるだけ
+        if keyCode == 0x0C, isCommandOnly {
+            return .closeViewer
+        }
+        return .passThrough
+    }
+}

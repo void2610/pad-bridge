@@ -37,15 +37,47 @@ struct ViewerSessionTests {
         state.attemptStarted()
         state.connectionReady()
         state.hostBusyBy(deviceName: "iPad")
-        #expect(state.hostBusy() == [.scheduleReconnect(after: .milliseconds(500))])
+        // 使用中は自動で再試行しない。使っている端末の回線が一瞬切れた隙に奪わないため
+        #expect(state.hostBusy() == [])
         #expect(state.phase == .busy(deviceName: "iPad"))
-        // 使用中の表示のまま空きを確認する接続が切れても、確認を続ける
+        #expect(state.disconnected() == [])
+        #expect(state.phase == .busy(deviceName: "iPad"))
+        // 「もう一度試す」は奪わずに試すだけ
+        #expect(state.manualReconnect() == [.connect(takeOver: false)])
+        #expect(state.phase == .connecting)
         state.attemptStarted()
-        #expect(state.disconnected() == [.scheduleReconnect(after: .seconds(1))])
-        #expect(state.phase == .busy(deviceName: "iPad"))
+        state.hostBusyBy(deviceName: "iPad")
+        #expect(state.hostBusy() == [])
         // 確認してから切り替える
         #expect(state.confirmTakeOver() == [.connect(takeOver: true)])
         #expect(state.phase == .connecting)
+    }
+
+    @Test func neverConnectedFailuresAreCounted() {
+        var state = ViewerConnectionState()
+        _ = state.start()
+        #expect(!state.hasConnectedOnce)
+        for _ in 0 ..< 4 {
+            state.attemptStarted()
+            _ = state.disconnected()
+        }
+        #expect(!state.hasConnectedOnce)
+        #expect(state.consecutiveFailures == 4)
+        state.attemptStarted()
+        state.welcomeReceived()
+        #expect(state.hasConnectedOnce)
+        #expect(state.consecutiveFailures == 0)
+    }
+
+    @Test func refusedSelfDoesNotReconnect() {
+        var state = ViewerConnectionState()
+        _ = state.start()
+        state.attemptStarted()
+        state.refuseSelf()
+        #expect(state.phase == .refusedSelf)
+        #expect(state.disconnected() == [])
+        #expect(state.manualReconnect() == [])
+        #expect(state.confirmTakeOver() == [])
     }
 
     @Test func idleTimeoutStopsAutomaticReconnect() {
@@ -139,12 +171,57 @@ struct ViewerSessionTests {
         session.start()
         try await waitUntil { session.phase == .busy(deviceName: "iPad") }
         #expect(session.statusText.contains("iPad"))
-        // 勝手には奪わない
-        try await Task.sleep(for: .milliseconds(300))
+        // 勝手には奪わず、自動でも再試行しない
+        try await Task.sleep(for: .milliseconds(1200))
         #expect(!fake.received.contains { if case .takeOver = $0 { true } else { false } })
+        #expect(fake.received.filter { if case .hello = $0 { true } else { false } }.count == 1)
+        // 「もう一度試す」は奪わずに試すだけ。また使用中になる
+        session.reconnect()
+        try await waitUntil { fake.received.filter { if case .hello = $0 { true } else { false } }.count == 2 }
+        try await waitUntil { session.phase == .busy(deviceName: "iPad") }
         session.confirmTakeOver()
         try await waitUntil { session.phase == .connected }
         #expect(fake.received.contains(.takeOver(deviceName: "この Mac")))
+    }
+
+    @Test func selfHostIsRefusedBeforeHello() async throws {
+        let fake = try await FakeViewerHost(mode: .normal)
+        defer { fake.stop() }
+        guard case let .hostPort(_, port) = fake.endpoint else {
+            Issue.record("偽 Host のポートが取れない")
+            return
+        }
+        // 名前の照合をすり抜けた別名でつないでも、相手アドレスが自分なら hello の前に断る
+        let session = ViewerSession(
+            host: DiscoveredHost(name: "別名の自分", endpoint: fake.endpoint),
+            deviceName: "この Mac",
+            selfIdentity: ViewerSelfIdentity(
+                bonjourName: "書斎の Mac",
+                names: ["書斎の Mac"],
+                addresses: ["127.0.0.1"],
+                port: port.rawValue
+            ),
+            maxVideoSize: { (3024, 1964) }
+        )
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .refusedSelf }
+        #expect(session.statusText.contains("この Mac 自身"))
+        try await Task.sleep(for: .milliseconds(800))
+        // hello を送らず、自動で再接続もしない
+        #expect(fake.received.isEmpty)
+        #expect(session.phase == .refusedSelf)
+    }
+
+    @Test func buildCommitIsNotSent() async throws {
+        let fake = try await FakeViewerHost(mode: .normal)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .connected }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!fake.received.contains { if case .buildCommit = $0 { true } else { false } })
     }
 
     @Test func lockedHostReleasesAndBlocksInput() async throws {

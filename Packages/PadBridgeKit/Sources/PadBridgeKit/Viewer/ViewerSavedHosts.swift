@@ -81,6 +81,34 @@ public struct ViewerSelfIdentity: Sendable {
         return "この Mac 自身のアドレスです。別の Host のアドレスを入力してください。"
     }
 
+    /// TCP がつながった相手がこの Mac 自身の Host なら、断る理由を返す。
+    /// MagicDNS の別名など、名前の照合をすり抜けた接続先でも、実際のアドレスで分かる。
+    /// 自分の画面を操作するとマウス移動の注入が回り続けるので、hello の前に断る。
+    public func refusalReason(forPeerAddress peerAddress: String, peerPort: UInt16) -> String? {
+        guard peerPort == port else { return nil }
+        let peer = Self.normalizedAddress(peerAddress)
+        let isLoopback = peer == "::1" || peer.hasPrefix("127.")
+        let isOwnAddress = addresses.contains { Self.normalizedAddress($0) == peer }
+        guard isLoopback || isOwnAddress else { return nil }
+        return "この Mac 自身の Host です。別の Host を選んでください。"
+    }
+
+    private static func normalizedAddress(_ address: String) -> String {
+        var address = address.lowercased()
+        if address.hasPrefix("["), address.hasSuffix("]") {
+            address = String(address.dropFirst().dropLast())
+        }
+        // インターフェイス名の付いた IPv6 (fe80::1%en0 など) はアドレス部分だけ比べる
+        if let percent = address.firstIndex(of: "%") {
+            address = String(address[..<percent])
+        }
+        // IPv4 を包んだ IPv6 は IPv4 として比べる
+        if address.hasPrefix("::ffff:") {
+            address = String(address.dropFirst("::ffff:".count))
+        }
+        return address
+    }
+
     private static func normalizedName(_ name: String) -> String {
         var name = name.lowercased()
         if name.hasSuffix(".local") { name = String(name.dropLast(".local".count)) }
