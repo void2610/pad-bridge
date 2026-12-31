@@ -108,42 +108,39 @@ final class PadPhoneDock {
 
 struct PhoneDockView: View {
     let dock: PadPhoneDock
-    let openApps: () -> Void
+    let visibleLimit: Int
+
+    private let maxCellWidth: CGFloat = 60
 
     var body: some View {
-        HStack(spacing: 0) {
-            GeometryReader { geometry in
-                // 可視範囲を整数個に等分し、回転後もアプリアイコンの途中で切れないようにする。
-                let count = max(1, Int(geometry.size.width / 44))
-                let cell = geometry.size.width / CGFloat(count)
-                ScrollViewReader { reader in
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 0) {
-                            ForEach(dock.running) { app in
-                                appButton(app, width: cell)
-                                    .id(app.id)
-                            }
+        GeometryReader { geometry in
+            // 左のアプリと右の操作の間に余白を残す。回転後もアイコン単位で止める。
+            let count = min(visibleLimit, max(1, Int(geometry.size.width / 44)))
+            let cell = geometry.size.width / CGFloat(count)
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 0) {
+                        ForEach(dock.running) { app in
+                            appButton(app, width: cell)
+                                .id(app.id)
                         }
-                        .scrollTargetLayout()
                     }
-                    .accessibilityIdentifier("running-apps")
-                    // 狭い Dock でもフリックの速さに合わせて先へ進み、アイコン単位で止める。
-                    .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
-                    .modifier(BarScrollPosition())
-                    .onChange(of: dock.frontmost, initial: true) { _, id in
-                        if let id { reader.scrollTo(id) }
-                    }
-                    .onChange(of: geometry.size.width) { _, _ in
-                        if let id = dock.frontmost { reader.scrollTo(id) }
-                    }
+                    .scrollTargetLayout()
+                }
+                .accessibilityIdentifier("running-apps")
+                // 狭い Dock でもフリックの速さに合わせて先へ進み、アイコン単位で止める。
+                .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+                .onChange(of: dock.frontmost, initial: true) { _, id in
+                    if let id { reader.scrollTo(id) }
+                }
+                .onChange(of: geometry.size.width) { _, _ in
+                    if let id = dock.frontmost { reader.scrollTo(id) }
                 }
             }
-            Button(action: openApps) {
-                RemoteControlLabel(title: "アプリ", symbol: "magnifyingglass")
-            }
-            .accessibilityLabel("Mac のアプリを検索")
         }
         .buttonStyle(.plain)
+        .frame(maxWidth: CGFloat(visibleLimit) * maxCellWidth)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: BridgeStyle.dockHeight)
         .alert("アプリを開けません", isPresented: Binding(get: { dock.launchError != nil }, set: { if !$0 { dock.launchError = nil } })) {
             Button("OK", role: .cancel) {}

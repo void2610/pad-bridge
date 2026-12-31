@@ -52,7 +52,8 @@ struct SessionView: View {
                     if session.showsDock {
                         if session.phoneReady {
                             FloatingControls(model: model, session: session, isTyping: $isTyping, collapsed: $collapsed,
-                                             present: present, showsVoiceControl: showsVoiceControl, docked: true)
+                                             present: present, showsVoiceControl: showsVoiceControl, docked: true,
+                                             controlsAbove: hasSpace)
                                 .frame(height: BridgeStyle.dockHeight)
                         } else {
                             // 画面生成中にはアプリ一覧を要求しない。高さは Dock と同じに保つ。
@@ -69,11 +70,16 @@ struct SessionView: View {
                     }
                 }
                 .ignoresSafeArea(.container, edges: top > 0 && canIgnoreStatusBarInset ? .top : [])
-                // 切り欠きの左右は状態表示のみ。端末を持ち替えずに操作できるようにボタンは Dock に置く。
+                // カメラ左右の余白を使えるときだけ、映像の高さを変えずに入力操作を上端に分ける。
                 if hasSpace, session.showsDock, session.phoneReady {
-                    PhoneStatus(session: session)
-                        .frame(height: top)
-                        .offset(y: -top)
+                    HStack {
+                        RemoteKeyboardButton(session: session, isTyping: $isTyping, present: present)
+                        Spacer(minLength: 156)
+                        TouchModeButton(session: session, showsTitle: true)
+                    }
+                    .padding(.horizontal, 18)
+                    .frame(height: top)
+                    .offset(y: -top)
                 }
             }
             // キーボードが出入りするたびに Mac のディスプレイを作り直さない。
@@ -323,39 +329,5 @@ struct SessionView: View {
             return "Typeless がこの端末のマイクを使用できません。Mac で「画面とシステムオーディオの録音」の設定を開いたので、下の「システムオーディオ録音のみ」の「＋」から Typeless を追加してください。"
         }
         return nil
-    }
-}
-
-private struct PhoneStatus: View {
-    let session: HostSession
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Group {
-                if let app = session.dock.running.first(where: { $0.id == session.dock.frontmost }) {
-                    Text(app.name).fontWeight(.semibold).truncationMode(.tail)
-                } else {
-                    Color.clear
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Color.clear.frame(width: 156)
-            Group {
-                if let delay = session.videoStats?.roundTripMillis {
-                    Label("\(delay) ms", systemImage: "waveform.path.ecg")
-                        .monospacedDigit()
-                        .accessibilityLabel("往復遅延 \(delay) ミリ秒")
-                } else {
-                    Label("専用画面", systemImage: "iphone")
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-        }
-        .font(.caption)
-        .foregroundStyle(.white.opacity(0.86))
-        .lineLimit(1)
-        .dynamicTypeSize(...DynamicTypeSize.xLarge)
-        .padding(.horizontal, 24)
-        .allowsHitTesting(false)
     }
 }

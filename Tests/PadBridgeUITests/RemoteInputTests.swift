@@ -7,9 +7,10 @@ final class RemoteInputTests: XCTestCase {
     private var screen: XCUIElement { app.descendants(matching: .any)["remote-screen"] }
     private var mode: XCUIElement { app.buttons["touch-mode"] }
     private var more: XCUIElement { app.buttons["session-menu"] }
+    private var dock: XCUIElement { app.scrollViews["running-apps"] }
 
     private func start(_ host: LoopbackHost, automatic: Bool = true, textSize: UIContentSizeCategory? = nil,
-                       beforeConnect: (() -> Void)? = nil) throws {
+                       arguments: [String] = [], beforeConnect: (() -> Void)? = nil) throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         let deadline = Date().addingTimeInterval(4)
@@ -28,6 +29,7 @@ final class RemoteInputTests: XCTestCase {
         } else {
             app.launchArguments += ["-directTouchMode", "scroll"]
         }
+        app.launchArguments += arguments
         if let textSize { app.launchArguments += ["-UIPreferredContentSizeCategoryName", textSize.rawValue] }
         app.launch()
         let button = app.buttons[address]
@@ -44,14 +46,8 @@ final class RemoteInputTests: XCTestCase {
     }
 
     private func openPanel() {
-        let panel = app.buttons["control-panel"]
-        if panel.exists {
-            XCTAssertTrue(app.frame.insetBy(dx: -1, dy: -1).contains(panel.frame))
-            panel.tap()
-        } else {
-            more.tap()
-            tap("操作パネル")
-        }
+        more.tap()
+        tap("操作パネル")
         XCTAssertTrue(app.buttons["choose-direct"].waitForExistence(timeout: 4))
     }
 
@@ -280,6 +276,31 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertEqual(numbers, [1, 2, 3, 4, 5, 6])
     }
 
+    func testOpeningSessionMenuCancelsDelayedKeyboard() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop() }
+        try start(host)
+        enterPhoneMode()
+        let field = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+        host.delayNextFocus()
+        field.tap()
+        XCTAssertTrue(host.events.contains { if case .mouseButton(.left, false, _) = $0 { true } else { false } })
+        more.tap()
+        let searchAction = app.buttons["アプリを検索"]
+        XCTAssertTrue(searchAction.waitForExistence(timeout: 4))
+        host.notify(.editableFocus(true))
+        XCTAssertFalse(app.buttons["keyboard-dismiss"].waitForExistence(timeout: 1))
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        XCTAssertTrue(searchAction.isHittable)
+        searchAction.tap()
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
+        search.typeText("Notes")
+        XCTAssertEqual(search.value as? String, "Notes")
+        XCTAssertFalse(host.events.contains { if case .key = $0 { return true }; return false })
+    }
+
     func testAppSearchKeepsFocusWhenMacRepliesLate() throws {
         let host = try LoopbackHost()
         defer { app.terminate(); host.stop() }
@@ -290,7 +311,7 @@ final class RemoteInputTests: XCTestCase {
         host.delayNextFocus()
         field.tap()
         XCTAssertTrue(host.events.contains { if case .mouseButton(.left, false, _) = $0 { true } else { false } })
-        tap("Mac のアプリを検索")
+        openApps()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 4))
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
@@ -348,11 +369,11 @@ final class RemoteInputTests: XCTestCase {
         let landscape = try XCTUnwrap(PhoneCanvas(viewport: screen.frame.size, moreSpace: false))
         XCTAssertGreaterThan(landscape.width, landscape.height)
         XCTAssertEqual(host.canvases, [landscape, landscape])
-        XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 4))
+        XCTAssertTrue(dock.waitForExistence(timeout: 4))
         host.clear()
         XCUIDevice.shared.orientation = .portrait
         XCTAssertTrue(waitUntil { host.canvases == [original] }, "\(original) → \(host.canvases)")
-        XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 4))
+        XCTAssertTrue(dock.waitForExistence(timeout: 4))
         XCTAssertEqual(screen.frame, initialFrame)
         let area = try field(in: photo("restored-portrait"))
         XCTAssertGreaterThan(area.width, screen.frame.width * 0.7)
@@ -699,7 +720,7 @@ final class RemoteInputTests: XCTestCase {
         dismissQuickPathIfNeeded()
         field.typeText(address)
         tap("connect-address")
-        XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 6))
+        XCTAssertTrue(dock.waitForExistence(timeout: 6))
         XCTAssertTrue(waitUntil { host.canvases.count == 1 })
         XCTAssertEqual(host.controlConnections, 1)
         more.tap()
@@ -809,7 +830,7 @@ final class RemoteInputTests: XCTestCase {
             self.tap("panel-done")
         })
         XCTAssertEqual(mode.value as? String, "トラックパッド")
-        XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForExistence(timeout: 5))
+        XCTAssertTrue(dock.waitForExistence(timeout: 5))
         let initial = try XCTUnwrap(PhoneCanvas(viewport: screen.frame.size, moreSpace: false))
         XCTAssertEqual(host.canvases, [initial])
         XCTAssertTrue(host.events.contains(.videoFrameRate(30)))
@@ -1032,24 +1053,114 @@ final class RemoteInputTests: XCTestCase {
     private func enterPhoneMode() {
         more.tap()
         tap("スマホモード")
-        let search = app.buttons["Mac のアプリを検索"]
-        XCTAssertTrue(search.waitForExistence(timeout: 4))
-        XCTAssertTrue(search.isHittable)
-        XCTAssertGreaterThanOrEqual(mode.frame.minY, screen.frame.maxY - 1)
+        XCTAssertTrue(dock.waitForExistence(timeout: 4))
+        XCTAssertTrue(dock.isHittable)
         let keyboard = app.buttons["remote-keyboard"]
-        XCTAssertTrue(keyboard.isHittable)
-        XCTAssertGreaterThanOrEqual(keyboard.frame.minY, screen.frame.maxY - 1)
-        let actions = [search, keyboard, mode, more]
+        let actions = [keyboard, mode, more]
+        let bounds = app.frame.insetBy(dx: -1, dy: -1)
         for action in actions {
+            XCTAssertTrue(action.isHittable)
             XCTAssertGreaterThanOrEqual(action.frame.width, 44)
             XCTAssertGreaterThanOrEqual(action.frame.height, 44)
-            XCTAssertTrue(app.frame.insetBy(dx: -1, dy: -1).contains(action.frame))
-        }
-        for (left, right) in zip(actions, actions.dropFirst()) {
-            XCTAssertLessThanOrEqual(left.frame.maxX, right.frame.minX + 1)
+            XCTAssertTrue(bounds.contains(action.frame))
+            XCTAssertFalse(screen.frame.insetBy(dx: 1, dy: 1).intersects(action.frame))
+            XCTAssertFalse(dock.frame.insetBy(dx: 1, dy: 1).intersects(action.frame))
         }
         XCTAssertGreaterThanOrEqual(more.frame.minY, screen.frame.maxY - 1)
-        XCTAssertTrue(mode.isHittable)
+        if keyboard.frame.maxY <= screen.frame.minY + 1 {
+            XCTAssertLessThanOrEqual(mode.frame.maxY, screen.frame.minY + 1)
+            XCTAssertLessThanOrEqual(keyboard.frame.maxX, bounds.midX - 78)
+            XCTAssertGreaterThanOrEqual(mode.frame.minX, bounds.midX + 78)
+        } else {
+            XCTAssertGreaterThanOrEqual(keyboard.frame.minY, screen.frame.maxY - 1)
+            XCTAssertGreaterThanOrEqual(mode.frame.minY, screen.frame.maxY - 1)
+            XCTAssertLessThanOrEqual(mode.frame.maxX, more.frame.minX + 1)
+        }
+        XCTAssertLessThanOrEqual(keyboard.frame.maxX, mode.frame.minX + 1)
+    }
+
+    private func openApps() {
+        more.tap()
+        tap("アプリを検索")
+    }
+
+    func testCompactDockKeepsOnlyPrimaryControlsAfterRotation() throws {
+        let host = try LoopbackHost()
+        defer { app.terminate(); host.stop(); XCUIDevice.shared.orientation = .portrait }
+        try start(host, arguments: ["-showPinnedActions", "NO", "-showMicrophoneControl", "YES"])
+        let mic = app.buttons["Typeless"]
+        let keyboard = app.buttons["remote-keyboard"]
+        let actions = [mic, keyboard, mode, more]
+        XCTAssertTrue(mic.waitForExistence(timeout: 4))
+        XCTAssertEqual(app.buttons.allElementsBoundByIndex.filter(\.isHittable).count, 5)
+        enterPhoneMode()
+        host.clear()
+
+        func checkDock(_ name: String) throws {
+            XCTAssertTrue(dock.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertTrue(app.buttons["Finder"].wait(for: \.isSelected, toEqual: true, timeout: 4))
+            let video = screen.frame
+            let strip = dock.frame
+            let above = video.minY >= 48 && video.height > video.width
+            let slots = above || video.width >= 480 ? 3 : 2
+            let expected = Array(["Finder", "Safari", "Notes"].prefix(slots))
+            // 枠外のアプリも isHittable になるので、余白は描画と実際のタップでも確かめる。
+            let apps = dock.buttons.allElementsBoundByIndex
+            let names = Set(apps.map(\.label))
+            let controls = app.buttons.allElementsBoundByIndex.filter { $0.isHittable && !names.contains($0.label) }
+            XCTAssertEqual(controls.map(\.label).sorted(), actions.map(\.label).sorted(), name)
+            XCTAssertEqual(controls.filter { $0.frame.midY > video.maxY }.count, above ? 2 : 4, name)
+            let icons = apps.filter {
+                $0.frame.intersects(strip.insetBy(dx: 1, dy: 1))
+            }
+            XCTAssertEqual(icons.map(\.label), expected, name)
+            for icon in icons {
+                XCTAssertTrue(strip.insetBy(dx: -1, dy: -1).contains(icon.frame))
+            }
+            let image = photo(name)
+            let gap = CGRect(x: strip.maxX, y: mic.frame.minY, width: mic.frame.minX - strip.maxX, height: 44)
+            XCTAssertGreaterThanOrEqual(gap.width, 8)
+            XCTAssertLessThan(try brightnessRange(of: gap.insetBy(dx: 3, dy: 6), in: image), 12, name)
+            if gap.width >= 24 {
+                let origin = app.coordinate(withNormalizedOffset: .zero)
+                for distance in [CGFloat(5), min(gap.width / 2, 30)] {
+                    origin.withOffset(CGVector(dx: gap.minX + distance, dy: gap.midY)).tap()
+                }
+                XCTAssertTrue(app.buttons["Finder"].isSelected)
+                XCTAssertFalse(host.events.contains { if case .phoneDock(.activate) = $0 { return true }; return false })
+            }
+            var frames: [CGRect] = []
+            for item in icons + actions {
+                let rect = item.frame
+                XCTAssertTrue(item.isHittable)
+                XCTAssertFalse(item.label.isEmpty)
+                XCTAssertGreaterThanOrEqual(min(rect.width, rect.height), 44)
+                XCTAssertFalse(video.insetBy(dx: 1, dy: 1).intersects(rect))
+                XCTAssertFalse(frames.contains { $0.insetBy(dx: 1, dy: 1).intersects(rect) })
+                frames.append(rect)
+            }
+            XCTAssertEqual(keyboard.frame.maxY <= video.minY + 1, above)
+            XCTAssertEqual(mode.frame.maxY <= video.minY + 1, above)
+            XCTAssertFalse(app.buttons["アプリを検索"].exists)
+            XCTAssertFalse(app.buttons["操作パネル"].exists)
+        }
+
+        try checkDock("compact-portrait")
+        XCUIDevice.shared.orientation = .landscapeRight
+        XCTAssertTrue(waitUntil { self.screen.frame.width > self.screen.frame.height })
+        try checkDock("compact-landscape")
+        XCUIDevice.shared.orientation = .portrait
+        XCTAssertTrue(waitUntil { self.screen.frame.width < self.screen.frame.height })
+        try checkDock("compact-restored")
+        XCTAssertFalse(host.events.contains { if case .mouseButton = $0 { return true }; return false })
+        more.tap()
+        XCTAssertTrue(app.buttons["アプリを検索"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["操作パネル"].isHittable)
+        photo("compact-menu")
+        tap("Enter")
+        XCTAssertTrue(waitUntil {
+            host.events.filter { if case .key = $0 { return true }; return false } == RemoteKeys.tap(usage: 0x28)
+        })
     }
 
     func testHidingMicrophoneExpandsDockAndKeepsVoiceStop() throws {
@@ -1070,26 +1181,30 @@ final class RemoteInputTests: XCTestCase {
         if !mic.exists { setMicrophone(true) }
         XCTAssertTrue(mic.isHittable)
         let initialWidth = apps.frame.width
+        let third = app.buttons["Notes"]
+        let showsThird = third.exists && apps.frame.insetBy(dx: -1, dy: -1).contains(third.frame)
         host.clear()
         setMicrophone(false)
         XCTAssertFalse(mic.exists)
         XCTAssertGreaterThanOrEqual(apps.frame.width, initialWidth + 43)
-        let third = app.buttons["Notes"]
-        XCTAssertTrue(third.isHittable)
-        XCTAssertTrue(apps.frame.insetBy(dx: -1, dy: -1).contains(third.frame))
+        let extra = showsThird ? app.buttons["Settings"] : third
+        XCTAssertTrue(extra.isHittable)
+        XCTAssertTrue(apps.frame.insetBy(dx: -1, dy: -1).contains(extra.frame))
         photo("wide-dock")
-        third.tap()
-        XCTAssertTrue(third.wait(for: \.isSelected, toEqual: true, timeout: 4))
+        extra.tap()
+        XCTAssertTrue(extra.wait(for: \.isSelected, toEqual: true, timeout: 4))
         host.notify(.voiceInputState(isActive: true))
         XCTAssertTrue(mic.waitForExistence(timeout: 4))
         XCTAssertTrue(mic.isHittable)
         host.notify(.voiceInputState(isActive: false))
         XCTAssertTrue(mic.waitForNonExistence(timeout: 4))
-        XCTAssertTrue(third.isHittable)
+        XCTAssertTrue(extra.isHittable)
         setMicrophone(true)
         XCTAssertTrue(mic.isHittable)
         XCTAssertEqual(apps.frame.width, initialWidth, accuracy: 1)
-        XCTAssertTrue(third.isHittable)
+        XCTAssertTrue(extra.isHittable)
+        XCTAssertTrue(extra.isSelected)
+        XCTAssertTrue(apps.frame.insetBy(dx: -1, dy: -1).contains(extra.frame))
         XCTAssertFalse(host.events.contains { if case .voiceInput = $0 { return true }; return false })
         XCTAssertTrue(host.canvases.isEmpty)
     }
@@ -1217,7 +1332,7 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertNotEqual(mode.value as? String, "トラックパッド")
         let safari = app.buttons["Safari"]
         XCTAssertTrue(safari.isHittable)
-        XCTAssertLessThanOrEqual(safari.frame.maxX, app.buttons["Mac のアプリを検索"].frame.minX + 1)
+        XCTAssertLessThanOrEqual(safari.frame.maxX, dock.frame.maxX + 1)
         app.buttons["Safari"].tap()
         XCTAssertTrue(host.events.contains(.phoneDock(.activate(id: "test.Safari"))))
         let tapField = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
@@ -1506,17 +1621,25 @@ final class RemoteInputTests: XCTestCase {
     /// アクセシビリティ上は読めても、バーの白い文字色が明るいシートに漏れると本文が消える。
     /// ラベルの描画範囲内で、上位と下位 1% の外れ値を除いた明度の差を調べる。
     private func checkTextContrast(_ element: XCUIElement, in image: UIImage, file: StaticString = #filePath, line: UInt = #line) throws {
-        let frame = element.frame.insetBy(dx: 2, dy: 2)
-        let crop = frame.applying(CGAffineTransform(scaleX: image.scale, y: image.scale))
-        let sample = try XCTUnwrap(image.cgImage?.cropping(to: crop))
+        let range = try brightnessRange(of: element.frame.insetBy(dx: 2, dy: 2), in: image)
+        XCTAssertGreaterThan(range, 70, "背景と本文を見分けられません \(element.label)", file: file, line: line)
+    }
+
+    private func brightnessRange(of frame: CGRect, in image: UIImage) throws -> Int {
+        // 横向きのスクリーンショットも CGImage の生データは縦長。表示方向に合わせて切り出す。
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        let renderer = UIGraphicsImageRenderer(size: frame.size, format: format)
+        let sample = try XCTUnwrap(renderer.image { _ in
+            image.draw(at: CGPoint(x: -frame.minX, y: -frame.minY))
+        }.cgImage)
         let gray = try XCTUnwrap(CGContext(data: nil, width: sample.width, height: sample.height, bitsPerComponent: 8,
                                            bytesPerRow: sample.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
         gray.draw(sample, in: CGRect(x: 0, y: 0, width: sample.width, height: sample.height))
         let pixels = try XCTUnwrap(gray.data).assumingMemoryBound(to: UInt8.self)
         let sorted = UnsafeBufferPointer(start: pixels, count: sample.width * sample.height).sorted()
         let margin = sorted.count / 100
-        let range = Int(sorted[sorted.count - 1 - margin]) - Int(sorted[margin])
-        XCTAssertGreaterThan(range, 70, "背景と本文を見分けられません \(element.label)", file: file, line: line)
+        return Int(sorted[sorted.count - 1 - margin]) - Int(sorted[margin])
     }
 
     func testSessionMenuCommandsAndWorkspaceSize() throws {
@@ -1582,7 +1705,7 @@ final class RemoteInputTests: XCTestCase {
         photo("large-speed")
         tap("panel-done")
         host.clear()
-        tap("Mac のアプリを検索")
+        openApps()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         let safari = app.buttons["app-row-test.Safari"]
@@ -1593,7 +1716,7 @@ final class RemoteInputTests: XCTestCase {
         photo("large-apps")
         safari.tap()
         XCTAssertTrue(search.waitForNonExistence(timeout: 4))
-        tap("Mac のアプリを検索")
+        openApps()
         XCTAssertTrue(search.waitForExistence(timeout: 4))
         search.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
@@ -1610,7 +1733,7 @@ final class RemoteInputTests: XCTestCase {
         try start(host)
         enterPhoneMode()
         host.clear()
-        tap("Mac のアプリを検索")
+        openApps()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
@@ -1675,7 +1798,7 @@ final class RemoteInputTests: XCTestCase {
         defer { app.terminate(); host.stop(); XCUIDevice.shared.orientation = .portrait }
         try start(host)
         enterPhoneMode()
-        tap("Mac のアプリを検索")
+        openApps()
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
@@ -1689,7 +1812,7 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertTrue(mode.waitForExistence(timeout: 4))
         XCTAssertGreaterThan(screen.frame.width, screen.frame.height)
         XCTAssertTrue(mode.isHittable)
-        XCTAssertTrue(app.buttons["Mac のアプリを検索"].isHittable)
+        XCTAssertTrue(dock.isHittable)
         photo("landscape")
         tap("remote-keyboard")
         let esc = app.descendants(matching: .any)["esc"].firstMatch
@@ -1706,7 +1829,7 @@ final class RemoteInputTests: XCTestCase {
         XCTAssertTrue(more.isHittable)
         more.tap()
         tap("スマホモード")
-        XCTAssertTrue(app.buttons["Mac のアプリを検索"].waitForNonExistence(timeout: 4))
+        XCTAssertTrue(dock.waitForNonExistence(timeout: 4))
         XCTAssertTrue(host.events.contains(.phoneDisplay(nil)))
     }
 

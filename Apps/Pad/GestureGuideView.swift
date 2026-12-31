@@ -41,17 +41,17 @@ struct GestureGuideView: View {
 
     private var sections: [(title: String, items: [Item])] {
         [("指の操作", [
-            Item(gesture: "直接／パッド", action: "タップで切り替え。長押しで直接タップ時のスクロールやドラッグを選択"),
+            Item(gesture: "直接／パッド", action: "水色のボタン（手／矢印）をタップして切り替え。長押しで直接タップ時のスクロールやドラッグを選択"),
             Item(gesture: "直接タップ・スクロール", action: "触れた位置をクリック。1 本指でスクロール"),
             Item(gesture: "直接タップ・ドラッグ", action: "触れた位置をクリック。1 本指でそのままドラッグ"),
             Item(gesture: "トラックパッド", action: "指を滑らせてポインタを移動。どこをタップしてもポインタの位置をクリック"),
         ]), ("操作パネル", [
-            Item(gesture: "操作", action: "キー・編集・アプリ・ブラウザ・移動の 5 種類から選択。キーボードの「編集」からも開けます"),
+            Item(gesture: "その他 → 操作パネル", action: "キー・編集・アプリ・ブラウザ・移動の 5 種類から選択。キーボードの「編集」からも開けます"),
             Item(gesture: "設定", action: "指の速さやスクロールの向き、リングの表示を変更。接続前は歯車から開けます"),
             Item(gesture: "固定バー", action: "よく使う操作を最大 12 個まで選択。「並べ替え」で順番を変更。バーは横にスクロールできます"),
-            Item(gesture: "全体を表示", action: "ピンチで拡大した画面を元の大きさに戻す"),
+            Item(gesture: "その他 → 全体を表示", action: "ピンチで拡大した画面を元の大きさに戻す"),
         ]), ("文字入力", [
-            Item(gesture: "「入力」を長押し", action: "端末での日本語変換や絵文字を使うときは「端末で入力」を選択"),
+            Item(gesture: "キーボードボタンを長押し", action: "端末での日本語変換や絵文字を使うときは「端末で入力」を選択"),
             Item(gesture: "キーボードの上のバー", action: "中央を左右にスワイプして矢印・英数・かなを表示。Esc と Tab は左に固定。右端のボタンで閉じる"),
             Item(gesture: "編集", action: "コピー・ペースト・検索・やり直しなどを接続先で実行"),
             Item(gesture: "編集 → 端末で入力", action: "日本語や絵文字を端末で入力し、「挿入」でまとめて送る。キャンセルすると送らない"),
@@ -61,8 +61,9 @@ struct GestureGuideView: View {
     private static let macSections: [(title: String, items: [Item])] = [
         ("スマホモード", [
             Item(gesture: "その他 → スマホモード", action: "端末の縦横に合わせた専用画面を作成。もう一度選ぶとミラーリングに戻る"),
+            Item(gesture: "キーボードと指の操作", action: "縦向きの iPhone でカメラの左右に余白があれば上端、それ以外は下端に表示"),
             Item(gesture: "Dock", action: "アプリアイコンを左右にスワイプして探す。表示中のアプリには下線が付く"),
-            Item(gesture: "アプリ", action: "起動中のアプリから選ぶか、名前で検索。検索キーで先頭のアプリを開く"),
+            Item(gesture: "その他 → アプリを検索", action: "起動中のアプリから選ぶか、名前で検索。検索キーで先頭のアプリを開く"),
         ]),
         ("指", [
             Item(gesture: "2 回続けてタップ", action: "ダブルクリック"),
@@ -88,12 +89,12 @@ struct GestureGuideView: View {
             Item(gesture: "キーボード上部のバーのペースト", action: "この端末でコピーしたテキストを Mac の入力欄に貼り付ける"),
         ]),
         ("画面の隅のボタン", [
-            Item(gesture: "Enter", action: "Mac の Return キー"),
             Item(gesture: "マイク", action: "タップで Mac の Typeless を開始・終了。長押し中だけ話すこともできます。キーボードの赤いボタンでも停止できます"),
-            Item(gesture: "アプリ切替", action: "⌘Tab。タップごとに次のアプリへ進み、1 秒で確定"),
             Item(gesture: "操作バーを畳む", action: "ミラーリング中は左端のボタンで開閉。畳んだまま好きな隅へドラッグできます"),
         ]),
         ("「…」メニュー", [
+            Item(gesture: "Enter", action: "Mac の Return キー"),
+            Item(gesture: "アプリ切替", action: "⌘Tab。連続して切り替えるときは固定バーに追加し、1 秒以内に続けてタップ"),
             Item(gesture: "画面の選択", action: "Mac にディスプレイが 2 台以上あるとき、「画面と音声」で選択"),
             Item(gesture: "最前面のウィンドウを移動", action: "最前面のウィンドウを選んだディスプレイへ移動し、そのディスプレイを表示"),
             Item(gesture: "Mac の音をこの端末で再生", action: "「画面と音声」で変更。その間 Mac のスピーカーからは再生されない"),
@@ -127,11 +128,11 @@ struct GestureGuideView: View {
             Item(gesture: "キーボード上部のバーのペースト", action: "この端末でコピーしたテキストを PC の入力欄に貼り付ける"),
         ]),
         ("画面の隅のボタン", [
-            Item(gesture: "Enter", action: "PC の Enter キー"),
-            Item(gesture: "アプリ切替", action: "Alt+Tab。タップごとに次のアプリへ進み、1 秒で確定"),
             Item(gesture: "操作バーを畳む", action: "ミラーリング中は左端のボタンで開閉。畳んだまま好きな隅へドラッグできます"),
         ]),
         ("「…」メニュー", [
+            Item(gesture: "Enter", action: "PC の Enter キー"),
+            Item(gesture: "アプリ切替", action: "Alt+Tab。連続して切り替えるときは固定バーに追加し、1 秒以内に続けてタップ"),
             Item(gesture: "画面の選択", action: "PC にディスプレイが 2 台以上あるとき、「画面」で選択"),
             Item(gesture: "最前面のウィンドウを移動", action: "最前面のウィンドウを選んだディスプレイへ移動し、そのディスプレイを表示"),
             Item(gesture: "ショートカット", action: "スタート・Win+E・Win+D・Win+Tab・スクリーンショットを送る"),
