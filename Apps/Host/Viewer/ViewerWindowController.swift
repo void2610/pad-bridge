@@ -216,6 +216,8 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
         captureEnabled = true
         showViewer(activate: activate)
         pickerWindow?.close()
+        // 最初から完全に隠れていると遮蔽の変化が来ないため、始める前に今の状態を渡す
+        applyVideoVisibility()
         session.start()
         updateTap()
     }
@@ -227,6 +229,8 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
         isViewerOpen = true
         updateActivationPolicy()
         show(window, activate: activate)
+        // 出した時点の遮蔽と最小化の状態を渡す (変化の通知だけでは初期状態が漏れる)
+        applyVideoVisibility()
         if activate {
             window.makeFirstResponder(screenView)
         }
@@ -416,13 +420,23 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
 
     func windowDidDeminiaturize(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === viewerWindow else { return }
-        session?.setVideoVisible(true)
+        applyVideoVisibility()
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === viewerWindow else { return }
         // 完全に隠れた間は映像を止め、戻ったら再開する
-        session?.setVideoVisible(window.occlusionState.contains(.visible) && !window.isMiniaturized)
+        applyVideoVisibility()
+    }
+
+    /// 今の遮蔽と最小化の状態を映像の要否へ反映する。同じ状態の繰り返しは
+    /// セッション側で無視されるため、見えている通常の開き方では張り直しは起きない。
+    private func applyVideoVisibility() {
+        guard let window = viewerWindow else { return }
+        session?.setVideoVisible(ViewerVideoVisibility.isVisible(
+            occlusionVisible: window.occlusionState.contains(.visible),
+            isMiniaturized: window.isMiniaturized
+        ))
     }
 
     @objc private func applicationDidResignActive() {

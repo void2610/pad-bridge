@@ -228,6 +228,13 @@ public enum ViewerCaptureGate {
     }
 }
 
+/// 見る側のウィンドウが見えているか。完全に遮蔽されているか最小化中は見えていない。
+public enum ViewerVideoVisibility {
+    public static func isVisible(occlusionVisible: Bool, isMiniaturized: Bool) -> Bool {
+        occlusionVisible && !isMiniaturized
+    }
+}
+
 /// タップがないときに keyUp を取りこぼさないための記録。
 /// AppKit は ⌘ を押している間の keyUp をビューへ渡さないので、⌘ を離したときに
 /// 残っている普通のキーをこちらで離す。

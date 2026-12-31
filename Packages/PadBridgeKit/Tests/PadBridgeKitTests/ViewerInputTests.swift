@@ -219,6 +219,13 @@ struct ViewerInputTests {
         #expect(!ViewerCaptureGate.shouldHandleTapEvent(isKeyWindow: true, captureEnabled: true, isConnected: false))
     }
 
+    @Test func videoVisibilityNeedsOcclusionVisibleAndNotMiniaturized() {
+        #expect(ViewerVideoVisibility.isVisible(occlusionVisible: true, isMiniaturized: false))
+        #expect(!ViewerVideoVisibility.isVisible(occlusionVisible: false, isMiniaturized: false))
+        #expect(!ViewerVideoVisibility.isVisible(occlusionVisible: true, isMiniaturized: true))
+        #expect(!ViewerVideoVisibility.isVisible(occlusionVisible: false, isMiniaturized: true))
+    }
+
     @Test func pressedKeysReleaseOnCommandRelease() {
         var pressed = ViewerPressedKeys()
         pressed.keyDown(0x08) // C

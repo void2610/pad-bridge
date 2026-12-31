@@ -459,6 +459,42 @@ struct ViewerSessionTests {
         #expect(videoHellos.first == .hello(role: .video, deviceName: "", maxVideoWidth: 3024, maxVideoHeight: 1964))
     }
 
+    @Test func videoHiddenBeforeStartDoesNotStartUntilShown() async throws {
+        let fake = try await FakeViewerHost(mode: .normal)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        // 最初から完全に隠れている状態を、始める前に渡す
+        session.setVideoVisible(false)
+        session.start()
+        try await waitUntil { session.phase == .connected }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(!session.isVideoShown)
+        let hellosWhileHidden = fake.received.filter { if case .hello(.video, _, _, _) = $0 { true } else { false } }
+        #expect(hellosWhileHidden.isEmpty)
+        session.setVideoVisible(true)
+        session.setVideoVisible(true)
+        try await waitUntil { session.isVideoShown }
+        let videoHellos = fake.received.filter { if case .hello(.video, _, _, _) = $0 { true } else { false } }
+        #expect(videoHellos.count == 1)
+    }
+
+    @Test func videoVisibleBeforeStartStartsOnce() async throws {
+        let fake = try await FakeViewerHost(mode: .normal)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        // 見えている通常の開き方では、同じ状態を渡しても余分に張り直さない
+        session.setVideoVisible(true)
+        session.setVideoVisible(true)
+        session.start()
+        try await waitUntil { session.isVideoShown }
+        session.setVideoVisible(true)
+        try await Task.sleep(for: .milliseconds(300))
+        let videoHellos = fake.received.filter { if case .hello(.video, _, _, _) = $0 { true } else { false } }
+        #expect(videoHellos.count == 1)
+    }
+
     private func keyMessages(_ fake: FakeViewerHost) -> [ControlMessage] {
         fake.received.filter { if case .key = $0 { true } else { false } }
     }
