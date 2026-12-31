@@ -6,6 +6,7 @@ import SwiftUI
 
 /// 「別の Host を操作」の接続先選びと、見る側のウィンドウを管理する。
 /// 開いていないときは探索も接続もせず、Host のメニューバーだけの見え方も変えない。
+@MainActor
 @Observable
 final class ViewerWindowController: NSObject, NSWindowDelegate {
     private(set) var session: ViewerSession?
@@ -57,8 +58,10 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
     var selfIdentity: ViewerSelfIdentity {
         let name = Host.current().localizedName ?? "Mac"
         var names = [name]
-        if let hostName = Host.current().name {
-            names.append(hostName)
+        // Host.current().name は名前解決で固まることがあるので使わない
+        var hostName = [CChar](repeating: 0, count: 256)
+        if gethostname(&hostName, hostName.count) == 0 {
+            names.append(String(decoding: hostName.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
         }
         return ViewerSelfIdentity(
             bonjourName: name,

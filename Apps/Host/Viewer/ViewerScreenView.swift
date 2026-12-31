@@ -4,6 +4,7 @@ import SwiftUI
 
 /// 相手の映像を表示し、マウスとキーボードの入力を受けるビュー。
 /// 映像の上では手元のカーソルを隠す (相手のカーソルが映像に写るため)。
+@MainActor
 final class ViewerScreenView: NSView {
     weak var controller: ViewerWindowController?
     var session: ViewerSession? {
