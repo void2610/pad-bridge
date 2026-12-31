@@ -166,16 +166,16 @@ struct ViewerRootView: View {
         if let session = controller.session {
             content(session: session)
                 .onChange(of: session.phase) { _, _ in
-                    controller.updateTap()
+                    controller.sessionStateChanged()
                 }
                 .onChange(of: session.isLocked) { _, _ in
-                    controller.updateTap()
+                    controller.sessionStateChanged()
                 }
                 .onChange(of: session.hostStatus) { _, _ in
-                    controller.updateTap()
+                    controller.sessionStateChanged()
                 }
                 .onChange(of: session.isVideoShown) { _, _ in
-                    controller.updateTap()
+                    controller.sessionStateChanged()
                 }
         } else {
             Text("接続先が選ばれていません")

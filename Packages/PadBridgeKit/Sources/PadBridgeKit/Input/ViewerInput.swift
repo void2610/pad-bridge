@@ -155,6 +155,13 @@ public struct HeldInputTracker: Sendable {
 
     public var isEmpty: Bool { heldUsages.isEmpty && heldButtons.isEmpty }
 
+    /// 相手へ押下を送ったままのキー。
+    public var sentUsages: Set<Int> { heldUsages }
+
+    public func isHeld(usage: Int) -> Bool {
+        heldUsages.contains(usage)
+    }
+
     /// このキー操作を相手へ送ってよいか。送る場合は記録も更新する。
     public mutating func recordKey(usage: Int, isDown: Bool) -> Bool {
         if isDown {

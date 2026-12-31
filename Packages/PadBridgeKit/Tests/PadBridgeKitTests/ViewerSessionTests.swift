@@ -244,6 +244,143 @@ struct ViewerSessionTests {
         try await waitUntil { fake.received.contains(.key(usage: 0x04, isDown: true, modifiers: [])) }
     }
 
+    // ロック中に ⌘ を押すと押下は捨てられる。ロックが解けてから C を送るときは、
+    // ⌘ の押下を先に送らないと、⌘ を離しても相手に ⌘ が残る
+    @Test func modifierPressedWhileLockedIsSentBeforeKeyAndReleased() async throws {
+        let fake = try await FakeViewerHost(mode: .locked)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .connected && session.isLocked }
+        session.sendKey(usage: 0xE3, isDown: true, modifiers: [.command])
+        fake.sendToControl(.macScreenLocked(false))
+        try await waitUntil { !session.isLocked }
+        session.sendKey(usage: 0x06, isDown: true, modifiers: [.command])
+        session.sendKey(usage: 0x06, isDown: false, modifiers: [.command])
+        session.sendKey(usage: 0xE3, isDown: false, modifiers: [])
+        try await waitUntil { keyMessages(fake).count >= 4 }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(keyMessages(fake) == [
+            .key(usage: 0xE3, isDown: true, modifiers: [.command]),
+            .key(usage: 0x06, isDown: true, modifiers: [.command]),
+            .key(usage: 0x06, isDown: false, modifiers: [.command]),
+            .key(usage: 0xE3, isDown: false, modifiers: []),
+        ])
+        #expect(heldKeyUsages(fake).isEmpty)
+    }
+
+    @Test func modifierPressedWhileLockedThenDisconnectReleases() async throws {
+        let fake = try await FakeViewerHost(mode: .locked)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        session.start()
+        try await waitUntil { session.phase == .connected && session.isLocked }
+        session.sendKey(usage: 0xE3, isDown: true, modifiers: [.command])
+        fake.sendToControl(.macScreenLocked(false))
+        try await waitUntil { !session.isLocked }
+        session.sendKey(usage: 0x06, isDown: true, modifiers: [.command])
+        try await waitUntil { keyMessages(fake).count >= 2 }
+        session.close()
+        try await waitUntil { fake.received.contains(.releaseHeldInput) }
+        #expect(keyMessages(fake) == [
+            .key(usage: 0xE3, isDown: true, modifiers: [.command]),
+            .key(usage: 0x06, isDown: true, modifiers: [.command]),
+        ])
+        #expect(heldKeyUsages(fake).isEmpty)
+    }
+
+    @Test func modifierPressedWhileLockedThenReleaseHeldInput() async throws {
+        let fake = try await FakeViewerHost(mode: .locked)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .connected && session.isLocked }
+        session.sendKey(usage: 0xE3, isDown: true, modifiers: [.command])
+        fake.sendToControl(.macScreenLocked(false))
+        try await waitUntil { !session.isLocked }
+        session.sendKey(usage: 0x06, isDown: true, modifiers: [.command])
+        try await waitUntil { keyMessages(fake).count >= 2 }
+        session.releaseHeldInput()
+        // 解放のあとに ⌘ を離しても、重複の解放は送らない
+        session.sendKey(usage: 0xE3, isDown: false, modifiers: [])
+        session.sendKey(usage: 0x06, isDown: false, modifiers: [])
+        try await waitUntil { fake.received.contains(.releaseHeldInput) }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(keyMessages(fake) == [
+            .key(usage: 0xE3, isDown: true, modifiers: [.command]),
+            .key(usage: 0x06, isDown: true, modifiers: [.command]),
+        ])
+        #expect(heldKeyUsages(fake).isEmpty)
+    }
+
+    // 修飾キー自身の通知が無く、普通のキーのフラグにだけ ⌘ が付いている場合も対にする
+    @Test func flagOnlyModifierIsPaired() async throws {
+        let fake = try await FakeViewerHost(mode: .normal)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .connected }
+        session.sendKey(usage: 0x06, isDown: true, modifiers: [.command])
+        session.sendKey(usage: 0x06, isDown: false, modifiers: [.command])
+        try await waitUntil { keyMessages(fake).count >= 4 }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(keyMessages(fake) == [
+            .key(usage: 0xE3, isDown: true, modifiers: [.command]),
+            .key(usage: 0x06, isDown: true, modifiers: [.command]),
+            .key(usage: 0x06, isDown: false, modifiers: [.command]),
+            .key(usage: 0xE3, isDown: false, modifiers: []),
+        ])
+        #expect(heldKeyUsages(fake).isEmpty)
+    }
+
+    @Test func flagOnlyModifierOnWindowsIsPairedAsControl() async throws {
+        let fake = try await FakeViewerHost(mode: .windows)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .connected && session.isWindows }
+        session.sendKey(usage: 0x06, isDown: true, modifiers: [.command])
+        session.sendKey(usage: 0x06, isDown: false, modifiers: [.command])
+        try await waitUntil { keyMessages(fake).count >= 4 }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(keyMessages(fake) == [
+            .key(usage: 0xE0, isDown: true, modifiers: [.control]),
+            .key(usage: 0x06, isDown: true, modifiers: [.control]),
+            .key(usage: 0x06, isDown: false, modifiers: [.control]),
+            .key(usage: 0xE0, isDown: false, modifiers: []),
+        ])
+        #expect(heldKeyUsages(fake).isEmpty)
+    }
+
+    // 右 ⌘ の押下が捨てられた場合、代わりに送った左 ⌘ は右 ⌘ の解放で離す
+    @Test func rightModifierPressedWhileLockedIsReleasedByItsOwnRelease() async throws {
+        let fake = try await FakeViewerHost(mode: .locked)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .connected && session.isLocked }
+        session.sendKey(usage: 0xE7, isDown: true, modifiers: [.command])
+        fake.sendToControl(.macScreenLocked(false))
+        try await waitUntil { !session.isLocked }
+        session.sendKey(usage: 0x06, isDown: true, modifiers: [.command])
+        session.sendKey(usage: 0xE7, isDown: false, modifiers: [])
+        session.sendKey(usage: 0x06, isDown: false, modifiers: [])
+        try await waitUntil { keyMessages(fake).count >= 4 }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(keyMessages(fake) == [
+            .key(usage: 0xE3, isDown: true, modifiers: [.command]),
+            .key(usage: 0x06, isDown: true, modifiers: [.command]),
+            .key(usage: 0xE3, isDown: false, modifiers: []),
+            .key(usage: 0x06, isDown: false, modifiers: []),
+        ])
+        #expect(heldKeyUsages(fake).isEmpty)
+    }
+
     @Test func idleTimeoutDoesNotReconnectAutomatically() async throws {
         let fake = try await FakeViewerHost(mode: .idle)
         defer { fake.stop() }
@@ -320,6 +457,26 @@ struct ViewerSessionTests {
         #expect(videoHellos.count == 2)
         // 要求する最大サイズは表示中の画面の画素数
         #expect(videoHellos.first == .hello(role: .video, deviceName: "", maxVideoWidth: 3024, maxVideoHeight: 1964))
+    }
+
+    private func keyMessages(_ fake: FakeViewerHost) -> [ControlMessage] {
+        fake.received.filter { if case .key = $0 { true } else { false } }
+    }
+
+    /// 相手の Host が押したままにしているキーの再現。解放の指示で全部離れる
+    private func heldKeyUsages(_ fake: FakeViewerHost) -> Set<Int> {
+        var held: Set<Int> = []
+        for message in fake.received {
+            switch message {
+            case let .key(usage, isDown, _):
+                if isDown { held.insert(usage) } else { held.remove(usage) }
+            case .releaseHeldInput:
+                held = []
+            default:
+                break
+            }
+        }
+        return held
     }
 
     private func makeSession(_ fake: FakeViewerHost) -> ViewerSession {

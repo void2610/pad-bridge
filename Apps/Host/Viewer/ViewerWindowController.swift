@@ -199,6 +199,7 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
         }
         session?.close()
         modifierTracker.reset()
+        pressedKeys.reset()
         let session = ViewerSession(
             host: host,
             deviceName: Host.current().localizedName ?? "Mac",
@@ -306,7 +307,10 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
 
     func handleFlagsChanged(keyCode: UInt16, rawFlags: UInt64) {
         guard captureEnabled, let session else { return }
-        session.sendKeyMessages(modifierTracker.flagsChanged(keyCode: keyCode, rawFlags: rawFlags))
+        // 送れない間の変化は「送った」と記録しない。送れるようになったときに今の状態へ合わせる
+        if session.canSendInput {
+            session.sendKeyMessages(modifierTracker.flagsChanged(keyCode: keyCode, rawFlags: rawFlags))
+        }
         // タップがないとき AppKit は ⌘ を押している間の keyUp を渡さない。
         // ⌘ を離したときに残っている普通のキーを離し、相手でリピートし続けるのを防ぐ
         if !eventTap.isActive,
@@ -320,8 +324,21 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
     }
 
     private func synchronizeModifiers() {
-        guard captureEnabled, let session, session.phase == .connected else { return }
+        guard captureEnabled, let session, session.canSendInput,
+              viewerWindow?.isKeyWindow == true else { return }
         session.sendKeyMessages(modifierTracker.synchronize(rawFlags: UInt64(NSEvent.modifierFlags.rawValue)))
+    }
+
+    /// 接続・ロック・許可・映像の状態が変わった。送れるようになったら修飾キーを今の状態へ合わせ、
+    /// 送れなくなったら記録を消す (相手側は解放済みなので、記録が残ると合わせ直せない)。
+    func sessionStateChanged() {
+        if session?.canSendInput == true {
+            synchronizeModifiers()
+        } else {
+            modifierTracker.reset()
+            pressedKeys.reset()
+        }
+        updateTap()
     }
 
     /// イベントタップは、実際に入力を送れるときだけ設置する。

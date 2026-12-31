@@ -95,6 +95,10 @@ public final class ViewerSession {
     private var firstFrameTimeout: Task<Void, Never>?
     private var wantsVideo = true
     private var heldInput = HeldInputTracker()
+    /// 普通のキーのフラグにだけ付いていた修飾キーを、代わりに左キーで送った記録。
+    /// 修飾キー自身の押下を送れなかった分 (ロック中など) を、相手に残さないために使う。
+    /// キーは修飾キーの usage、値はその修飾キーを必要としている普通のキーの usage。
+    private var substitutedModifiers: [Int: Set<Int>] = [:]
     private var commandControlRemapper = CommandControlRemapper()
     private var pendingMouseMove: NormalizedPoint?
     private var mouseMoveFlushScheduled = false
@@ -138,6 +142,7 @@ public final class ViewerSession {
             }
         }
         heldInput.removeAll()
+        substitutedModifiers = [:]
         commandControlRemapper.reset()
     }
 
@@ -208,10 +213,122 @@ public final class ViewerSession {
 
     /// キーの押下・解放。Windows では ⌘ を Ctrl として送る。
     /// すでに送った押下・解放の重複は送らない (解放のあとに遅れて届いた解放など)。
+    /// 普通のキーに付く修飾は、その修飾キー自身の押下を先に送ってある状態で送る。
+    /// 修飾キーの押下が送れない間に捨てられていたら、左の修飾キーで代わりに送り、
+    /// 普通のキーを離したときか、本物の修飾キーを離したときに必ず離す。
+    /// 相手の Host はフラグ付きのキーを押すだけでは修飾キーを押したままにしないため、
+    /// これがないと切断や `releaseHeldInput` でも修飾キーが相手に残る。
     public func sendKey(usage: Int, isDown: Bool, modifiers: KeyModifiers) {
         guard canSendInput else { return }
-        guard heldInput.recordKey(usage: usage, isDown: isDown) else { return }
+        if Self.modifier(forUsage: usage) != nil {
+            sendModifierKey(usage: usage, isDown: isDown, modifiers: modifiers)
+        } else if isDown {
+            sendOrdinaryKeyDown(usage: usage, modifiers: modifiers)
+        } else {
+            sendOrdinaryKeyUp(usage: usage, modifiers: modifiers)
+        }
+    }
+
+    private func sendModifierKey(usage: Int, isDown: Bool, modifiers: KeyModifiers) {
+        if isDown {
+            if substitutedModifiers.removeValue(forKey: usage) != nil {
+                // 代わりに送った押下がそのまま本物の押下になる。二度は送らない
+                return
+            }
+            guard heldInput.recordKey(usage: usage, isDown: true) else { return }
+            emitKey(usage: usage, isDown: true, modifiers: modifiers)
+            // 反対側を代わりに送っていたら、本物が押されたのでそちらは離す
+            if let substituted = substitutedUsage(forSameModifierAs: usage) {
+                substitutedModifiers.removeValue(forKey: substituted)
+                if heldInput.recordKey(usage: substituted, isDown: false) {
+                    emitKey(usage: substituted, isDown: false, modifiers: modifiers)
+                }
+            }
+        } else {
+            // 代わりに送った分は、本物の解放で離す (左右が入れ替わっていても同じ)
+            let target = substitutedModifiers[usage] != nil ? usage : substitutedUsage(forSameModifierAs: usage)
+            if let target {
+                substitutedModifiers.removeValue(forKey: target)
+                if heldInput.recordKey(usage: target, isDown: false) {
+                    emitKey(usage: target, isDown: false, modifiers: modifiers)
+                }
+                return
+            }
+            guard heldInput.recordKey(usage: usage, isDown: false) else { return }
+            emitKey(usage: usage, isDown: false, modifiers: modifiers)
+        }
+    }
+
+    private func sendOrdinaryKeyDown(usage: Int, modifiers: KeyModifiers) {
+        guard !heldInput.isHeld(usage: usage) else { return }
+        var sentModifiers = Self.modifiers(ofUsages: heldInput.sentUsages)
+        for (modifier, modifierUsage) in Self.leftModifierUsages where modifiers.contains(modifier) {
+            if let substituted = substitutedUsage(forModifier: modifier) {
+                substitutedModifiers[substituted, default: []].insert(usage)
+                sentModifiers.insert(modifier)
+            } else if !sentModifiers.contains(modifier) {
+                guard heldInput.recordKey(usage: modifierUsage, isDown: true) else { continue }
+                substitutedModifiers[modifierUsage] = [usage]
+                sentModifiers.insert(modifier)
+                emitKey(usage: modifierUsage, isDown: true, modifiers: sentModifiers)
+            }
+        }
+        guard heldInput.recordKey(usage: usage, isDown: true) else { return }
+        emitKey(usage: usage, isDown: true, modifiers: modifiers)
+    }
+
+    private func sendOrdinaryKeyUp(usage: Int, modifiers: KeyModifiers) {
+        guard heldInput.recordKey(usage: usage, isDown: false) else { return }
+        emitKey(usage: usage, isDown: false, modifiers: modifiers)
+        // 代わりに送った修飾キーは、それを必要とする普通のキーが全部離れたら離す
+        var remaining = Self.modifiers(ofUsages: heldInput.sentUsages)
+        for (modifier, modifierUsage) in Self.leftModifierUsages.reversed() {
+            guard var dependents = substitutedModifiers[modifierUsage], dependents.contains(usage) else { continue }
+            dependents.remove(usage)
+            if dependents.isEmpty {
+                substitutedModifiers.removeValue(forKey: modifierUsage)
+                remaining.remove(modifier)
+                if heldInput.recordKey(usage: modifierUsage, isDown: false) {
+                    emitKey(usage: modifierUsage, isDown: false, modifiers: remaining)
+                }
+            } else {
+                substitutedModifiers[modifierUsage] = dependents
+            }
+        }
+    }
+
+    private func emitKey(usage: Int, isDown: Bool, modifiers: KeyModifiers) {
         send(commandControlRemapper.map(.key(usage: usage, isDown: isDown, modifiers: modifiers), isWindows: isWindows))
+    }
+
+    private func substitutedUsage(forModifier modifier: KeyModifiers) -> Int? {
+        substitutedModifiers.keys.first { Self.modifier(forUsage: $0) == modifier }
+    }
+
+    private func substitutedUsage(forSameModifierAs usage: Int) -> Int? {
+        guard let modifier = Self.modifier(forUsage: usage) else { return nil }
+        return substitutedUsage(forModifier: modifier)
+    }
+
+    /// 修飾キーの左側の usage。代わりに送るときは左を使う。
+    private static let leftModifierUsages: [(KeyModifiers, Int)] = [
+        (.control, 0xE0), (.option, 0xE2), (.shift, 0xE1), (.command, 0xE3),
+    ]
+
+    private static func modifier(forUsage usage: Int) -> KeyModifiers? {
+        switch usage {
+        case 0xE0, 0xE4: .control
+        case 0xE1, 0xE5: .shift
+        case 0xE2, 0xE6: .option
+        case 0xE3, 0xE7: .command
+        default: nil
+        }
+    }
+
+    private static func modifiers(ofUsages usages: Set<Int>) -> KeyModifiers {
+        usages.reduce(into: KeyModifiers()) { result, usage in
+            if let modifier = modifier(forUsage: usage) { result.insert(modifier) }
+        }
     }
 
     public func sendKeyMessages(_ messages: [ControlMessage]) {
@@ -228,6 +345,7 @@ public final class ViewerSession {
         pendingMouseMove = nil
         let wasHeld = !heldInput.isEmpty
         heldInput.removeAll()
+        substitutedModifiers = [:]
         commandControlRemapper.reset()
         guard wasHeld, phase == .connected else { return }
         send(.releaseHeldInput)
@@ -343,6 +461,7 @@ public final class ViewerSession {
         welcomeTimeout = nil
         pendingMouseMove = nil
         heldInput.removeAll()
+        substitutedModifiers = [:]
         commandControlRemapper.reset()
         hostName = nil
         hostStatus = nil
@@ -412,8 +531,13 @@ public final class ViewerSession {
             commandControlRemapper.releaseHeldCommand().forEach(send)
             heldInput.removeKey(usage: 0xE3)
             heldInput.removeKey(usage: 0xE7)
+            substitutedModifiers.removeValue(forKey: 0xE3)
         }
         hostStatus = status
+        if !status.canControlInput {
+            // 操作の許可が無くなったら、押したままのものを相手側で離す
+            releaseHeldInput()
+        }
         if status.canCaptureScreen {
             startVideoIfNeeded()
         } else {
