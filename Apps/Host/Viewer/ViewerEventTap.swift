@@ -42,12 +42,13 @@ nonisolated final class ViewerEventTap: @unchecked Sendable {
         self.tap = tap
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         // タップの処理でメインスレッドを止めないよう、専用スレッドのランループで受ける
+        let context = TapThreadContext(tap: tap, source: source)
         let thread = Thread { [weak self] in
             guard let self else { return }
             let runLoop = CFRunLoopGetCurrent()
             lock.withLock { self.runLoop = runLoop }
-            CFRunLoopAddSource(runLoop, source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
+            CFRunLoopAddSource(runLoop, context.source, .commonModes)
+            CGEvent.tapEnable(tap: context.tap, enable: true)
             CFRunLoopRun()
         }
         thread.name = "dev.void2610.padbridge.viewer.event-tap"
@@ -92,5 +93,16 @@ nonisolated final class ViewerEventTap: @unchecked Sendable {
         default:
             return Unmanaged.passUnretained(event)
         }
+    }
+}
+
+/// 専用スレッドへタップとソースを渡すためだけの入れ物。使うのはそのスレッドだけ。
+private nonisolated final class TapThreadContext: @unchecked Sendable {
+    let tap: CFMachPort
+    let source: CFRunLoopSource?
+
+    init(tap: CFMachPort, source: CFRunLoopSource?) {
+        self.tap = tap
+        self.source = source
     }
 }
