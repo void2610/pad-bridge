@@ -263,6 +263,64 @@ public struct ViewerPressedKeys: Equatable, Sendable {
     }
 }
 
+/// 送信待ちのマウス移動を最新の 1 件だけにまとめる。
+/// まだ送信完了が届いていない移動がある間に来た移動は、送らずに最新の位置だけ残す。
+/// 送信完了は OS の送信バッファへ渡った時点のことで、相手へ届いた時点ではない。
+/// 保証できるのは、手元の送信待ちに移動を溜めないことまでで、バッファへ渡った分が
+/// 相手へ届くまでの遅れまでは消せない。
+public struct ViewerMouseMoveCoalescer: Sendable {
+    /// まだ送っていない最新の位置。
+    public private(set) var pending: NormalizedPoint?
+    /// 送ったが、まだ送信完了が届いていない件数。押下などの前の flush は送信中でも
+    /// 送るので、複数件が同時に未完了になりうる。真偽値では数えられない。
+    public private(set) var inFlightCount = 0
+
+    public init() {}
+
+    /// 移動が来た。未送信の分は最新の位置で置き換える。
+    public mutating func offer(_ point: NormalizedPoint) {
+        pending = point
+    }
+
+    /// 通常の送信で送ってよい位置。未完了の送信があれば送らず、最新の位置だけ残す。
+    public mutating func takeForSend() -> NormalizedPoint? {
+        guard inFlightCount == 0, let point = pending else { return nil }
+        pending = nil
+        inFlightCount += 1
+        return point
+    }
+
+    /// 押下・解放・スクロール・キー・ディスプレイ切り替えの前に、最後の位置を必ず送るための取り出し。
+    /// 未完了の送信があっても順序を保つため送る (その分は送信待ちに並ぶが、押す・離すなどの回数だけに限られる)。
+    public mutating func takeForFlush() -> NormalizedPoint? {
+        guard let point = pending else { return nil }
+        pending = nil
+        inFlightCount += 1
+        return point
+    }
+
+    /// 送っていた移動の送信が完了した。未完了が 0 件になったときだけ、残っている最新の位置を次に送る。
+    public mutating func sendCompleted() -> NormalizedPoint? {
+        if inFlightCount > 0 {
+            inFlightCount -= 1
+        }
+        guard inFlightCount == 0 else { return nil }
+        return takeForSend()
+    }
+
+    /// 未送信の位置だけを捨てる。生きている接続での取り消し (解放など) に使う。
+    /// 未完了の送信の件数は保ち、その完了で 1 件ずつ減らす。
+    public mutating func discardPending() {
+        pending = nil
+    }
+
+    /// 未送信の位置も未完了の件数も捨てる。接続を手放す・張り替えるときだけに使う。
+    public mutating func reset() {
+        pending = nil
+        inFlightCount = 0
+    }
+}
+
 /// メニューのショートカットとして届いたキーの扱い。
 public enum ViewerKeyEquivalentAction: Equatable, Sendable {
     /// 相手へ送る。解放は keyUp で届く (イベントタップがあるとき)。

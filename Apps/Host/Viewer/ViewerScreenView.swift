@@ -3,7 +3,8 @@ import PadBridgeKit
 import SwiftUI
 
 /// 相手の映像を表示し、マウスとキーボードの入力を受けるビュー。
-/// 映像の上では手元のカーソルを隠す (相手のカーソルが映像に写るため)。
+/// 手元のカーソルは映像の上でも常に出す。相手のカーソルは映像の中に遅れて写るので、
+/// 隠すと回線の遅れがそのまま手元のカーソルの遅れに見えてしまう。
 @MainActor
 final class ViewerScreenView: NSView {
     weak var controller: ViewerWindowController?
@@ -15,13 +16,11 @@ final class ViewerScreenView: NSView {
                     layer?.addSublayer(session.renderer.displayLayer)
                 }
                 needsLayout = true
-                refreshCursor()
             }
         }
     }
 
     private var pressedButtons: Set<MouseButton> = []
-    private var isCursorHidden = false
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { false }
@@ -64,49 +63,10 @@ final class ViewerScreenView: NSView {
         ))
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil {
-            showCursor()
-        }
-    }
-
-    // MARK: - カーソル
-
-    /// 映像の上では手元のカーソルを隠し、外れたら必ず戻す。
-    func refreshCursor(at point: NSPoint? = nil) {
-        let point = point ?? window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) } ?? .zero
-        let shouldHide = window?.isKeyWindow == true
-            && session?.phase == .connected
-            && session?.isVideoShown == true
-            && videoRect.contains(point)
-        if shouldHide, !isCursorHidden {
-            NSCursor.hide()
-            isCursorHidden = true
-        } else if !shouldHide {
-            showCursor()
-        }
-    }
-
-    func showCursor() {
-        guard isCursorHidden else { return }
-        NSCursor.unhide()
-        isCursorHidden = false
-    }
-
     // MARK: - マウス
-
-    override func mouseEntered(with event: NSEvent) {
-        refreshCursor(at: convert(event.locationInWindow, from: nil))
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        showCursor()
-    }
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        refreshCursor(at: point)
         guard let normalized = ViewerGeometry.normalizedPoint(point, in: videoRect) else { return }
         session?.sendMouseMove(normalized)
     }
@@ -148,7 +108,6 @@ final class ViewerScreenView: NSView {
                   let normalized = ViewerGeometry.normalizedPoint(point, in: videoRect, clamp: true) else { return }
             session?.sendMouseButton(button, isDown: false, at: normalized)
         }
-        refreshCursor(at: point)
     }
 
     private func drag(_ event: NSEvent) {
@@ -157,7 +116,6 @@ final class ViewerScreenView: NSView {
         // 外へ出ても端に丸めてドラッグを続ける
         guard let normalized = ViewerGeometry.normalizedPoint(point, in: videoRect, clamp: true) else { return }
         session?.sendMouseMove(normalized)
-        refreshCursor(at: point)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -240,6 +198,5 @@ struct ViewerScreenViewRepresentable: NSViewRepresentable {
             view.session = session
         }
         view.needsLayout = true
-        view.refreshCursor()
     }
 }

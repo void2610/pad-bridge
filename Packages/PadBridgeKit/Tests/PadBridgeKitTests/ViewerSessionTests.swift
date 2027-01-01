@@ -143,6 +143,58 @@ struct ViewerSessionTests {
         ])
     }
 
+    @Test func hundredMouseMovesCoalesceToLatestBeforeButton() async throws {
+        let fake = try await FakeViewerHost(mode: .normal)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .connected }
+        for index in 0 ..< 100 {
+            session.sendMouseMove(NormalizedPoint(x: Double(index) / 100, y: 0.5))
+        }
+        let last = NormalizedPoint(x: 0.99, y: 0.5)
+        session.sendMouseButton(.left, isDown: true, at: last)
+        session.sendMouseButton(.left, isDown: false, at: last)
+        try await waitUntil {
+            fake.received.contains(.mouseButton(.left, isDown: false, at: last))
+        }
+        let input = fake.received.filter { message in
+            switch message {
+            case .mouseMove, .mouseButton: true
+            default: false
+            }
+        }
+        // 移動 100 件は最新の 1 件だけになり、押下・解放の順は保たれる
+        #expect(input == [
+            .mouseMove(last),
+            .mouseButton(.left, isDown: true, at: last),
+            .mouseButton(.left, isDown: false, at: last),
+        ])
+    }
+
+    @Test func selectDisplayFlushesPendingMouseMoveFirst() async throws {
+        let fake = try await FakeViewerHost(mode: .normal)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .connected && session.shownDisplayID == 1 }
+        // 未送信の位置を残したままディスプレイを切り替える
+        let point = NormalizedPoint(x: 0.25, y: 0.75)
+        session.sendMouseMove(point)
+        session.selectDisplay(2)
+        try await waitUntil { fake.received.contains(.selectDisplay(id: 2)) }
+        let input = fake.received.filter { message in
+            switch message {
+            case .mouseMove, .selectDisplay: true
+            default: false
+            }
+        }
+        // 古い位置が新しいディスプレイに当たらないよう、移動が先に届く
+        #expect(input == [.mouseMove(point), .selectDisplay(id: 2)])
+    }
+
     @Test func releaseHeldInputIgnoresLateReleases() async throws {
         let fake = try await FakeViewerHost(mode: .normal)
         defer { fake.stop() }
