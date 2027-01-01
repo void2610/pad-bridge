@@ -33,12 +33,14 @@ public final class MessageChannel: Sendable {
         connection.start(queue: queue)
     }
 
-    public func send(_ message: WireMessage) {
+    /// `completion` は OS の送信バッファへ渡った時点で呼ばれる (相手へ届いた時点ではない)。
+    public func send(_ message: WireMessage, completion: (@Sendable () -> Void)? = nil) {
         let encoded: (type: UInt32, payload: Data)
         do {
             encoded = try message.encoded()
         } catch {
             assertionFailure("エンコードできないメッセージ: \(error)")
+            completion?()
             return
         }
         let framerMessage = NWProtocolFramer.Message(padBridgeMessageType: encoded.type)
@@ -46,6 +48,7 @@ public final class MessageChannel: Sendable {
         pendingSends.withLock { $0 += 1 }
         connection.send(content: encoded.payload, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] _ in
             self?.pendingSends.withLock { $0 -= 1 }
+            completion?()
         })
     }
 

@@ -365,7 +365,6 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
         } else {
             eventTap.stop()
         }
-        screenView?.refreshCursor()
     }
 
     func openAccessibilitySettings() {
@@ -374,13 +373,12 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// 押したままのものを離して、タップとカーソルを戻す。
+    /// 押したままのものを離して、タップを止める。
     private func releaseAndReset() {
         session?.releaseHeldInput()
         modifierTracker.reset()
         pressedKeys.reset()
         eventTap.stop()
-        screenView?.showCursor()
     }
 
     // MARK: - ウィンドウとアプリの状態
@@ -445,7 +443,6 @@ final class ViewerWindowController: NSObject, NSWindowDelegate {
 
     @objc private func applicationWillTerminate() {
         eventTap.stop()
-        screenView?.showCursor()
         session?.close()
     }
 

@@ -100,7 +100,7 @@ public final class ViewerSession {
     /// キーは修飾キーの usage、値はその修飾キーを必要としている普通のキーの usage。
     private var substitutedModifiers: [Int: Set<Int>] = [:]
     private var commandControlRemapper = CommandControlRemapper()
-    private var pendingMouseMove: NormalizedPoint?
+    private var mouseMoves = ViewerMouseMoveCoalescer()
     private var mouseMoveFlushScheduled = false
 
     /// `deviceName` は相手に伝えるこの Mac の名前。`maxVideoSize` は映像を要求する最大サイズで、
@@ -184,15 +184,43 @@ public final class ViewerSession {
     // MARK: - 入力
 
     /// マウスの移動。短時間に何度も届いたら最後の位置だけを送り、押下・解放との順序は保つ。
+    /// 送信が完了するまでの間に来た移動も最新の 1 件だけ残し、回線が遅いときに
+    /// 送信待ちへ溜まって手を止めたあとも相手のカーソルが動き続けないようにする。
     public func sendMouseMove(_ point: NormalizedPoint) {
         guard canSendInput else { return }
-        pendingMouseMove = point
+        mouseMoves.offer(point)
         guard !mouseMoveFlushScheduled else { return }
         mouseMoveFlushScheduled = true
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 self?.mouseMoveFlushScheduled = false
-                self?.flushMouseMove()
+                self?.sendPendingMouseMove()
+            }
+        }
+    }
+
+    /// 送信中でなければ、残っている最新の位置を送る。
+    private func sendPendingMouseMove() {
+        guard canSendInput, let point = mouseMoves.takeForSend() else { return }
+        transmitMouseMove(point)
+    }
+
+    private func transmitMouseMove(_ point: NormalizedPoint) {
+        guard let channel = control else {
+            mouseMoves.reset()
+            return
+        }
+        channel.send(.control(.mouseMove(point))) { [weak self, weak channel] in
+            Task { @MainActor in
+                // 張り替えたあとの接続の完了で、新しい接続の送信待ちを進めない
+                guard let self, let channel, self.control === channel else { return }
+                guard self.canSendInput else {
+                    self.mouseMoves.reset()
+                    return
+                }
+                if let next = self.mouseMoves.sendCompleted() {
+                    self.transmitMouseMove(next)
+                }
             }
         }
     }
@@ -220,6 +248,7 @@ public final class ViewerSession {
     /// これがないと切断や `releaseHeldInput` でも修飾キーが相手に残る。
     public func sendKey(usage: Int, isDown: Bool, modifiers: KeyModifiers) {
         guard canSendInput else { return }
+        flushMouseMove()
         if Self.modifier(forUsage: usage) != nil {
             sendModifierKey(usage: usage, isDown: isDown, modifiers: modifiers)
         } else if isDown {
@@ -342,7 +371,7 @@ public final class ViewerSession {
     /// 押したままのキーとボタンを相手側で離す。非アクティブ・閉じる・ロック・スリープなどで呼ぶ。
     /// あとから手元で離されたキーの解放が届いても、`HeldInputTracker` が重複として捨てる。
     public func releaseHeldInput() {
-        pendingMouseMove = nil
+        mouseMoves.reset()
         let wasHeld = !heldInput.isEmpty
         heldInput.removeAll()
         substitutedModifiers = [:]
@@ -356,11 +385,10 @@ public final class ViewerSession {
         phase == .connected && !isLocked && hostStatus?.canControlInput == true
     }
 
+    /// 押下・解放・スクロール・キーの前に、最後の位置を必ず送る。
     private func flushMouseMove() {
-        guard let point = pendingMouseMove else { return }
-        pendingMouseMove = nil
-        guard canSendInput else { return }
-        send(.mouseMove(point))
+        guard canSendInput, let point = mouseMoves.takeForFlush() else { return }
+        transmitMouseMove(point)
     }
 
     private func send(_ message: ControlMessage) {
@@ -459,7 +487,7 @@ public final class ViewerSession {
     private func dropConnection() {
         welcomeTimeout?.cancel()
         welcomeTimeout = nil
-        pendingMouseMove = nil
+        mouseMoves.reset()
         heldInput.removeAll()
         substitutedModifiers = [:]
         commandControlRemapper.reset()
