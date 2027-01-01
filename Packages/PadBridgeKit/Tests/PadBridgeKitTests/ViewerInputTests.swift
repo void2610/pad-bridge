@@ -280,6 +280,63 @@ struct ViewerInputTests {
         #expect(coalescer.sendCompleted() == nil)
     }
 
+    @Test func mouseMoveFlushWhileSendingWaitsForAllCompletions() {
+        var coalescer = ViewerMouseMoveCoalescer()
+        let a = NormalizedPoint(x: 0.1, y: 0.1)
+        let b = NormalizedPoint(x: 0.2, y: 0.2)
+        let c = NormalizedPoint(x: 0.3, y: 0.3)
+        let d = NormalizedPoint(x: 0.4, y: 0.4)
+        // A を送信中に、押下などの前の flush で B も送る。未完了は 2 件
+        coalescer.offer(a)
+        #expect(coalescer.takeForSend() == a)
+        coalescer.offer(b)
+        #expect(coalescer.takeForFlush() == b)
+        #expect(coalescer.inFlightCount == 2)
+        // その間に来た移動は最新の 1 件だけ残る
+        coalescer.offer(c)
+        coalescer.offer(d)
+        #expect(coalescer.takeForSend() == nil)
+        // A の完了だけでは次を送らない (B がまだ未完了)
+        #expect(coalescer.sendCompleted() == nil)
+        #expect(coalescer.inFlightCount == 1)
+        #expect(coalescer.pending == d)
+        // B の完了で最新だけを送る
+        #expect(coalescer.sendCompleted() == d)
+        #expect(coalescer.inFlightCount == 1)
+        #expect(coalescer.pending == nil)
+        #expect(coalescer.sendCompleted() == nil)
+        #expect(coalescer.inFlightCount == 0)
+    }
+
+    @Test func mouseMoveDiscardPendingKeepsInFlightCount() {
+        var coalescer = ViewerMouseMoveCoalescer()
+        let a = NormalizedPoint(x: 0.1, y: 0.1)
+        let b = NormalizedPoint(x: 0.2, y: 0.2)
+        let c = NormalizedPoint(x: 0.3, y: 0.3)
+        let d = NormalizedPoint(x: 0.4, y: 0.4)
+        let e = NormalizedPoint(x: 0.5, y: 0.5)
+        coalescer.offer(a)
+        #expect(coalescer.takeForSend() == a)
+        coalescer.offer(b)
+        #expect(coalescer.takeForFlush() == b)
+        // 生きている接続での取り消し: 未送信の C だけ捨て、未完了 2 件は保つ
+        coalescer.offer(c)
+        coalescer.discardPending()
+        #expect(coalescer.pending == nil)
+        #expect(coalescer.inFlightCount == 2)
+        // 取り消しのあとに来た移動も、未完了が全部終わるまでは送らない
+        coalescer.offer(d)
+        #expect(coalescer.takeForSend() == nil)
+        #expect(coalescer.sendCompleted() == nil)
+        #expect(coalescer.sendCompleted() == d)
+        #expect(coalescer.sendCompleted() == nil)
+        // 余分な完了が来ても件数は負にならず、次の移動はそのまま送れる
+        #expect(coalescer.sendCompleted() == nil)
+        #expect(coalescer.inFlightCount == 0)
+        coalescer.offer(e)
+        #expect(coalescer.takeForSend() == e)
+    }
+
     @Test func mouseMoveCoalescerResetDropsPending() {
         var coalescer = ViewerMouseMoveCoalescer()
         coalescer.offer(NormalizedPoint(x: 0.1, y: 0.1))
@@ -287,7 +344,9 @@ struct ViewerInputTests {
         coalescer.offer(NormalizedPoint(x: 0.2, y: 0.2))
         coalescer.reset()
         #expect(coalescer.pending == nil)
+        #expect(coalescer.inFlightCount == 0)
         #expect(coalescer.sendCompleted() == nil)
+        #expect(coalescer.inFlightCount == 0)
         // 切断後の新しい移動はそのまま送れる
         coalescer.offer(NormalizedPoint(x: 0.3, y: 0.3))
         #expect(coalescer.takeForSend() == NormalizedPoint(x: 0.3, y: 0.3))

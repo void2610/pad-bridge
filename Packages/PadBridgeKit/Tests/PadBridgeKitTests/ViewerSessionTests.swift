@@ -173,6 +173,28 @@ struct ViewerSessionTests {
         ])
     }
 
+    @Test func selectDisplayFlushesPendingMouseMoveFirst() async throws {
+        let fake = try await FakeViewerHost(mode: .normal)
+        defer { fake.stop() }
+        let session = makeSession(fake)
+        defer { session.close() }
+        session.start()
+        try await waitUntil { session.phase == .connected && session.shownDisplayID == 1 }
+        // 未送信の位置を残したままディスプレイを切り替える
+        let point = NormalizedPoint(x: 0.25, y: 0.75)
+        session.sendMouseMove(point)
+        session.selectDisplay(2)
+        try await waitUntil { fake.received.contains(.selectDisplay(id: 2)) }
+        let input = fake.received.filter { message in
+            switch message {
+            case .mouseMove, .selectDisplay: true
+            default: false
+            }
+        }
+        // 古い位置が新しいディスプレイに当たらないよう、移動が先に届く
+        #expect(input == [.mouseMove(point), .selectDisplay(id: 2)])
+    }
+
     @Test func releaseHeldInputIgnoresLateReleases() async throws {
         let fake = try await FakeViewerHost(mode: .normal)
         defer { fake.stop() }
